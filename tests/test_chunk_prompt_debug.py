@@ -57,6 +57,13 @@ def render():
     )
 
 
+def chunk_request(name, *, question="What executed?"):
+    return runtime.chunk_request(
+        plan=PLAN, chunk={**CHUNK, "task_id": name}, question=question, csv_evidence=CSV,
+        output_name=name + ".txt", metadata={"stage": "chunk"},
+    )
+
+
 def result(task, output, status="succeeded"):
     return AgentResult(
         task_id=task.task_id,
@@ -69,49 +76,39 @@ def result(task, output, status="succeeded"):
     )
 
 
+def streaming_work(source_id):
+    chunk = coordinator._streaming_chunk(
+        [{
+            "unit_id": source_id, "revision": source_id, "source_id": source_id,
+            "segment_id": "segment", "artifact": "Artifact.Test",
+            "compatibility_key": "Artifact.Test/profile", "row_count": 1, "input_tokens": 10,
+            "rows": [{"_SourceRef": "S0001-R1", "Command": "synthetic"}],
+        }],
+        analysis_id="analysis",
+    )
+    return next(coordinator.iter_streaming_chunk_work(
+        [chunk], source_aliases={source_id: {**SOURCES["source-1"], "scope_id": source_id}},
+        scope_type="hunt", scope_id="H.1", analysis_id="analysis", question="What executed?",
+        limits=LIMITS.as_dict(), encoding_name=LIMITS.token_encoding,
+    ))
+
+
 class ChunkPromptDebugTests(unittest.TestCase):
-    def test_cli_defaults_and_positive_count(self):
-        for parser in (command.build_parser(),):
-            self.assertEqual(
-                parser.parse_args(["--client-id", "C.1"]).debug_chunk_prompts, 0
-            )
-            self.assertEqual(
-                parser.parse_args(
-                    ["--client-id", "C.1", "--debug"]
-                ).debug_chunk_prompts,
-                0,
-            )
-            self.assertEqual(
-                parser.parse_args(
-                    ["--client-id", "C.1", "--debug-chunk-prompts"]
-                ).debug_chunk_prompts,
-                1,
-            )
-            self.assertEqual(
-                parser.parse_args(
-                    ["--client-id", "C.1", "--debug-chunk-prompts=3"]
-                ).debug_chunk_prompts,
-                3,
-            )
-            for invalid in ("0", "-1", "invalid"):
+    def test_cli_distinguishes_omitted_bare_zero_and_positive_count(self):
+        routes = [
+            (command.build_parser().parse_args, ["--client-id", "C.1"]),
+            (hunt.parse_args, ["analyze", "--id", "test", "--hunt-id", "H.1"]),
+        ]
+        for parse, base in routes:
+            for options, expected in [
+                ([], None), (["--debug"], None), (["--debug-chunk-prompts"], 1),
+                (["--debug-chunk-prompts=3"], 3), (["--debug-chunk-prompts", "0"], 0),
+            ]:
+                with self.subTest(base=base, options=options):
+                    self.assertEqual(parse(base + options).debug_chunk_prompts, expected)
+            for invalid in ("-1", "invalid"):
                 with self.assertRaises(SystemExit):
-                    parser.parse_args(
-                        ["--client-id", "C.1", "--debug-chunk-prompts", invalid]
-                    )
-        self.assertEqual(
-            hunt.parse_args(
-                [
-                    "analyze",
-                    "--id",
-                    "test",
-                    "--hunt-id",
-                    "H.1",
-                    "--debug-chunk-prompts",
-                    "2",
-                ]
-            ).debug_chunk_prompts,
-            2,
-        )
+                    parse(base + ["--debug-chunk-prompts", invalid])
         with self.assertRaises(SystemExit):
             hunt.parse_args(
                 ["analyze", "--snapshot", "snapshot.json", "--debug-chunk-prompts"]
@@ -192,9 +189,13 @@ class ChunkPromptDebugTests(unittest.TestCase):
     def test_empty_run_creates_nothing_and_reruns_preserve_previous_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with prompt_debug.session(root, 1) as empty:
+            with prompt_debug.session(root, None) as empty:
                 pass
-            self.assertEqual(empty.summary()["saved_count"], 0)
+            summary = empty.summary()
+            self.assertTrue(summary["capture_all"])
+            self.assertEqual(summary["requested_limit"], 0)
+            self.assertEqual((summary["saved_count"], summary["rendered_count"]), (0, 0))
+            self.assertEqual(summary["directory"], "")
             self.assertEqual(list(root.iterdir()), [])
             with prompt_debug.session(root, 1) as first:
                 render()
@@ -337,7 +338,7 @@ class ChunkPromptDebugTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             with prompt_debug.session(Path(directory), 1) as dump:
-                task = AgentRequest("task-1", render(), "chunk.txt", {"stage": "chunk"})
+                task = chunk_request("task-1")
                 accepted, _ = asyncio.run(
                     runtime._validated_pool_async(
                         [task],
@@ -346,7 +347,7 @@ class ChunkPromptDebugTests(unittest.TestCase):
                         validate=validate,
                     )
                 )
-            self.assertEqual(accepted["task-1"], {"accepted": True})
+            self.assertEqual(accepted[task.task_id], {"accepted": True})
             manifest = json.loads((dump.directory / "manifest.json").read_text())
             attempts = manifest["prompts"][0]["attempts"]
             self.assertEqual(manifest["schema_version"], 2)
@@ -369,35 +370,43 @@ class ChunkPromptDebugTests(unittest.TestCase):
     def test_response_limit_excludes_uncaptured_chunks_and_synthesis(self):
         with tempfile.TemporaryDirectory() as directory:
             with prompt_debug.session(Path(directory), 1) as dump:
-                first = AgentRequest("first", render(), "1.txt", {"stage": "chunk"})
-                second = AgentRequest("second", render(), "2.txt", {"stage": "chunk"})
+                first = chunk_request("first")
+                second = chunk_request("second")
                 synthesis = AgentRequest(
                     "synthesis", first.prompt, "s.txt", {"stage": "host-synthesis"}
                 )
                 asyncio.run(
                     runtime._validated_pool_async(
-                        [synthesis, first, second],
+                        [synthesis, second, first],
                         max_concurrency=1,
                         execute=lambda task: result(task, task.task_id),
                         validate=lambda *_: {"accepted": True},
                     )
                 )
-                with mock.patch.object(
-                    prompt_debug.hashlib,
-                    "sha256",
-                    side_effect=AssertionError("unneeded hash"),
-                ):
-                    self.assertIsNone(prompt_debug.track_task(second))
+                self.assertNotIn("debug_prompt_index", second.metadata)
             files = list(dump.directory.glob("*.response.txt"))
             self.assertEqual(len(files), 1)
-            self.assertEqual(files[0].read_text(), "first")
+            self.assertEqual(files[0].read_text(), first.task_id)
+
+    def test_reused_render_cannot_claim_later_call_with_the_same_task_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with prompt_debug.session(Path(directory), 1) as dump:
+                cached = chunk_request("same")
+                scheduled = chunk_request("same")
+                self.assertEqual((cached.task_id, cached.prompt), (scheduled.task_id, scheduled.prompt))
+                asyncio.run(runtime._validated_pool_async(
+                    [scheduled], max_concurrency=1, execute=lambda task: result(task, "END"),
+                    validate=lambda *_: {"accepted": True},
+                ))
+            self.assertEqual(dump.summary()["saved_count"], 1)
+            self.assertEqual(dump.records[0]["attempts"], [])
 
     def test_concurrent_responses_remain_paired_when_completion_order_changes(self):
         async def run_tasks(tasks):
             second_completed = asyncio.Event()
 
             async def execute(task):
-                if task.task_id == "first":
+                if task.task_id == tasks[0].task_id:
                     await second_completed.wait()
                 else:
                     second_completed.set()
@@ -413,17 +422,7 @@ class ChunkPromptDebugTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with prompt_debug.session(Path(directory), 2) as dump:
                 tasks = [
-                    AgentRequest(
-                        name,
-                        runtime.render_chunk_prompt(
-                            plan=PLAN,
-                            chunk=CHUNK,
-                            question=name,
-                            csv_evidence=CSV,
-                        ),
-                        name + ".txt",
-                        {"stage": "chunk"},
-                    )
+                    chunk_request(name, question=name)
                     for name in ("first", "second")
                 ]
                 asyncio.run(run_tasks(tasks))
@@ -438,9 +437,7 @@ class ChunkPromptDebugTests(unittest.TestCase):
                 tempfile.TemporaryDirectory() as directory,
             ):
                 with prompt_debug.session(Path(directory), 1) as dump:
-                    task = AgentRequest(
-                        "task", render(), "chunk.txt", {"stage": "chunk"}
-                    )
+                    task = chunk_request("task")
                     asyncio.run(
                         runtime._validated_pool_async(
                             [task],
@@ -460,23 +457,40 @@ class ChunkPromptDebugTests(unittest.TestCase):
                         attempt["response_bytes"], 0 if status == "succeeded" else None
                     )
 
+    def test_streaming_identical_prompts_bind_to_selected_source_in_reverse_execution_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with prompt_debug.session(root, 1) as dump:
+                first, second = (streaming_work(source) for source in ("collection-a", "collection-b"))
+                self.assertEqual(first["task"].prompt, second["task"].prompt)
+                selected_id = first["task"].task_id
+                self.assertNotEqual(selected_id, second["task"].task_id)
+                for work in (second, first):
+                    runner = SimpleNamespace(run=lambda task, **kwargs: result(task, task.task_id, "failed"))
+                    asyncio.run(coordinator._execute_streaming_chunk_work_async(
+                        work, runner=runner, workdir=root, runtime_dir=root,
+                    ))
+            record, = dump.records
+            attempt, = record["attempts"]
+            self.assertEqual(set(record["source_aliases"]), {"collection-a"})
+            self.assertEqual(record["task_id"], selected_id)
+            self.assertEqual((dump.directory / attempt["response_file"]).read_text(), selected_id)
+
+    def test_streaming_response_disk_error_is_reported_without_retrying_or_misclassifying(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = SimpleNamespace(run=mock.Mock(side_effect=lambda task, **kw: result(task, "END")))
+            with prompt_debug.session(root, 1) as dump:
+                work = streaming_work("source-a")
+                with mock.patch.object(prompt_debug, "_write_new", side_effect=OSError("disk full")), \
+                     self.assertRaisesRegex(OSError, "disk full"):
+                    asyncio.run(coordinator._execute_streaming_chunk_work_async(
+                        work, runner=runner, workdir=root, runtime_dir=root,
+                    ))
+            runner.run.assert_called_once()
+            self.assertEqual(dump.summary()["response_count"], 0)
+
     def test_streaming_retry_saves_rejected_and_accepted_outputs(self):
-        chunk = coordinator._streaming_chunk(
-            [
-                {
-                    "unit_id": "u1",
-                    "revision": "rev1",
-                    "source_id": "source-1",
-                    "segment_id": "s1",
-                    "artifact": "Artifact.Test",
-                    "compatibility_key": "Artifact.Test/profile",
-                    "row_count": 1,
-                    "input_tokens": 10,
-                    "rows": [{"_SourceRef": "S0001-R1", "Command": "test"}],
-                }
-            ],
-            analysis_id="a1",
-        )
         sent = []
 
         async def execute(task, **_kwargs):
@@ -490,18 +504,7 @@ class ChunkPromptDebugTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             with prompt_debug.session(Path(directory), 1) as dump:
-                work = next(
-                    coordinator.iter_streaming_chunk_work(
-                        [chunk],
-                        source_aliases=SOURCES,
-                        scope_type="hunt",
-                        scope_id="H.1",
-                        analysis_id="a1",
-                        question="What executed?",
-                        limits=LIMITS.as_dict(),
-                        encoding_name=LIMITS.token_encoding,
-                    )
-                )
+                work = streaming_work("source-1")
                 outcome = asyncio.run(
                     coordinator._execute_streaming_chunk_work_async(
                         work,

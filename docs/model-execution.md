@@ -22,7 +22,9 @@ settings are saved. Enter starts AI setup; No skips it.
 `setup configure` setting flags select targeted, non-interactive configuration and
 do not open the AI wizard. Python dependencies must already be installed. No
 repository `.env` is required; process environment and optional credential dotenv
-files can override saved profiles. Inspect `vraptor ai config` for sources.
+files can override saved profiles. Use `vraptor ai config` for a terminal summary of the route and credential source.
+`vraptor ai test` adds the inference result. Both commands accept `--format summary`
+and `--format json`. Use `-v` or `--verbose` for the full JSON report. Redirected output defaults to full JSON for scripts.
 
 ```sh
 ./vraptor ai setup
@@ -501,6 +503,11 @@ Unknown keys, invalid types, missing references and credential-bearing endpoint
 URLs fail validation. Secrets stay in the selected credential dotenv, root `.env`
 or process environment. Standard
 credentials and explicit `api_key_env` references are hydrated only after routing.
+An imported Codex route uses its configured `env_key`, even when a standard
+provider key is also present. If that configured variable is missing, resolution
+fails instead of falling back to a different key.
+`AI_SKILLS_ANALYST_AGENT_API_KEY_ENV` takes precedence over the imported
+binding; a Codex source profile cannot set `api_key_env` itself.
 
 When several models actually share a connection, add an optional `[connections]`
 table to the same version-2 document:
@@ -591,6 +598,16 @@ startup environment or mutate global environment between requests.
 | OpenAI / `codex_app_server` | Native Codex managed login | Installed Codex |
 | Anthropic / `api` | `ANTHROPIC_API_KEY` or explicit reference | `vraptor[anthropic]` |
 | Anthropic / `claude_agent_sdk` | Native Claude-managed login | `vraptor[claude]` |
+
+Provider IDs select runtime adapters; Codex model-provider IDs and `name` labels
+may be custom gateway names. When importing a Codex route with a configured
+`base_url` and `wire_api = "responses"`, vraptor uses the OpenAI adapter for that
+OpenAI-compatible endpoint, regardless of the custom ID or display label. For
+example, `azure_openai_via_bifrost` can remain the Codex provider ID when its
+table defines the Bifrost endpoint and Responses protocol. Recognized `azure` or
+`azure_openai` routes continue to use the Azure adapter and retain endpoint
+normalization: a resource URL gains `/openai/v1/`, and an existing
+`/openai/v1` path is preserved with a trailing slash.
 
 The repository requirements install the Python API/Claude extras; standalone
 installations can install only the extras they need. Azure uses deployment names.

@@ -55,10 +55,11 @@ Case-bound live commands require
   server-side roles and effective permissions for live readiness
 
 For live server-only readiness, `readiness.scope.verification_method` is
-`environment_only`. `target_visible=false` and `matched_client_count=0` report
-an empty visible inventory without invalidating server readiness. A positive
-count from this bounded check is not a fleet census. Explicit target checks and
-dead-disk readiness continue to require `target_visible=true`.
+`environment_only`. The summary reports server reachability, verified API
+permissions and that fleet size was not assessed. `target_visible` records
+whether the bounded sample saw a client. Older site receipts may include a
+`matched_client_count` of zero or one from that sample. Explicit target checks
+and dead-disk readiness retain their match counts and require `target_visible=true`.
 
 The manifest is authoritative after setup. A supplied server profile must
 match it, and an explicit API client must match its recorded credential and

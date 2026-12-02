@@ -38,6 +38,7 @@ from vraptor.artifacts import profiles as artifact_profiles
 from vraptor.analyze import flow as flow_analysis
 from vraptor.analyze import coordinator as flow_analysis_coordinator
 from vraptor.analyze import stack_review as generic_stack_review
+from vraptor.analyze import prompt_debug
 from vraptor.hunt import operations as hunting
 from vraptor.artifacts import persistence as persistence_policy
 from vraptor.logging import operations as operation_log
@@ -3866,7 +3867,13 @@ def analyze_autoruns_streaming_workflow(
                 use_case=use_case,
             ),
             execution=analyst_execution,
+            capture_scope={
+                "stage": "autoruns_focused_stack", "hunt_id": hunt_id, "artifact": artifact,
+                "org_id": str(getattr(api, "org_id", "") or "root"), "query_sha256": query_hash,
+            },
         )
+    except prompt_debug.PromptCaptureError:
+        raise
     except Exception as exc:
         operation_log.emit("autoruns_review_failed", level="error",
                            stage="autoruns_ai_review", error_code="autoruns_classification_failed",
@@ -4391,12 +4398,19 @@ def analyze_generic_streaming_stack_workflow(
                 f"{represented_rows} row(s), expected {remaining}."
             )
 
+    capture_scope = {
+        "hunt_id": hunt_id,
+        "artifact": artifact,
+        "org_id": str(getattr(api, "org_id", "") or "root"),
+        "stack_id": signature_id,
+    }
     result = generic_stack_review.review_streaming_groups(
         (
             scoped_groups()
             if selected_scope is not None and not dynamic
             else aggregate_groups()
         ),
+        capture_scope=capture_scope,
         workdir=paths["root"],
         question=question,
         maximum_evidence_tokens=max_review_tokens,
@@ -4522,6 +4536,7 @@ def analyze_generic_streaming_stack_workflow(
         )
     followup_result = generic_stack_review.review_enriched_groups(
         enriched_groups,
+        capture_scope=capture_scope,
         workdir=paths["root"],
         question=question,
         maximum_evidence_tokens=max_review_tokens,
@@ -7146,6 +7161,7 @@ def review_rmm_metadata_streaming(
     max_review_tokens: int,
     token_encoding: str | None,
     analyst_execution: ResolvedAgentExecution | None = None,
+    org_id: str = "",
 ) -> None:
     """Add advisory RMM AI results without creating a review CSV or part files."""
 
@@ -7156,7 +7172,7 @@ def review_rmm_metadata_streaming(
         for item in review_items
         if str(item.get("review_id") or "")
     }
-    for _artifact, artifact_state in dict(state.get("artifacts") or {}).items():
+    for artifact, artifact_state in dict(state.get("artifacts") or {}).items():
         if not isinstance(artifact_state, dict):
             continue
         queue = [
@@ -7214,6 +7230,10 @@ def review_rmm_metadata_streaming(
                     token_encoding or token_budget.token_encoding_name()
                 ),
                 execution=analyst_execution,
+                capture_scope={
+                    "stage": "autoruns_rmm_advisory", "hunt_id": state["hunt_id"],
+                    "artifact": artifact, "org_id": org_id,
+                },
             )
             manifest = dict(result.get("manifest") or {})
             artifact_state["rmm_ai_review"] = manifest
@@ -7240,6 +7260,8 @@ def review_rmm_metadata_streaming(
                 public = public_by_id.get(review_id)
                 if public is not None:
                     public["ai_review"] = copy.deepcopy(advisory)
+        except prompt_debug.PromptCaptureError:
+            raise
         except Exception as exc:
             artifact_state["rmm_ai_review"] = {
                 "enabled": True,
@@ -8186,6 +8208,7 @@ def analyze_live_hunt(
         max_review_tokens=max_review_tokens,
         token_encoding=token_encoding,
         analyst_execution=analyst_execution,
+        org_id=str(getattr(api, "org_id", "") or "root"),
     )
     if not skip_ai and synthesis_mode == "full":
         publish_progress("finding_consolidation", force=True)

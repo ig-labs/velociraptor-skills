@@ -324,7 +324,9 @@ Operational and AI inspection use matching commands:
 | Built-in defaults | `vraptor config --view defaults` | `vraptor ai config --view defaults` |
 | Configure | `vraptor setup configure` | `vraptor ai setup` |
 
-Both inspection commands print JSON and default to `--view effective`.
+Both inspection commands default to `--view effective`. `vraptor config` prints
+JSON. `vraptor ai config` shows a summary in a terminal and prints JSON when
+piped. Use `--format json` or `-v` for the full AI configuration in a terminal.
 See [operational configuration](../CONFIG.md) for connection selectors and sources.
 
 The first profile becomes the default. When adding or updating a different profile,
@@ -438,7 +440,7 @@ installation do not run it automatically.
 To test OpenAI inference separately:
 
 ```sh
-vraptor ai test
+vraptor ai test --format json
 ```
 
 This sends one synthetic request to the selected model and may incur provider

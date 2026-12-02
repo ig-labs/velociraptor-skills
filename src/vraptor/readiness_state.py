@@ -248,11 +248,15 @@ def build_state(
         "server_reachable": bool(verification.get("server_reachable")),
         "target_visible": bool(verification.get("target_visible")),
         "scope": scope,
-        "matched_client_count": int(
+    }
+    if mode == "live_remote" and scope_type == "environment_only":
+        if readiness["server_reachable"] and (verification.get("api_user_provisioning") or {}).get("status") == "verified":
+            readiness["summary"] = "Server reachable. API permissions verified. Fleet size not assessed."
+    else:
+        readiness["matched_client_count"] = int(
             verification.get("matched_client_count")
             or (len(targets) if targets else 0)
-        ),
-    }
+        )
     # Exact host/mapped-client modes retain one bounded target. Live site
     # readiness deliberately does not persist a fleet client inventory.
     if mode != "live_remote" and targets:

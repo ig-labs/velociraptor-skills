@@ -138,10 +138,11 @@ class AgentDiagnosticsTest(unittest.TestCase):
                 self.assertFalse(payload["model_output_persisted"])
 
     def test_invalid_request_records_safe_400_diagnostics(self):
+        message = "Agent prompt exceeds maximum input tokens (98765 > 4321)."
         failure = AgentProviderException(
             AgentError(
                 classification="invalid_request",
-                message="azure_openai invalid_request (HTTP 400)",
+                message=message,
                 provider_status=400,
                 request_id="req-400",
                 provider_error_code="invalid_parameter",
@@ -169,6 +170,9 @@ class AgentDiagnosticsTest(unittest.TestCase):
             payload = json.loads(debug_path.read_text(encoding="utf-8"))
             attempt = payload["provider_attempts"][0]
 
+        self.assertNotIn("error", attempt)
+        self.assertNotIn(message, json.dumps(payload))
+        self.assertNotIn("local_input_limit_failures", payload)
         self.assertEqual(result.provider_status, 400)
         self.assertEqual(attempt["provider_status"], 400)
         self.assertEqual(attempt["error_classification"], "invalid_request")

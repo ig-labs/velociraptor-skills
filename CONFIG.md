@@ -79,7 +79,8 @@ references, not secret values; a repository `.env` is optional.
 Operational precedence, highest first: explicit arguments, process environment,
 selected credential `.env`, repository `.env`, shared `~/.codex/.env`, TOML,
 then defaults. Investigation-local `.env` files are not loaded. If saved settings
-appear ignored, inspect their sources with the configuration commands above.
+appear ignored, run `./vraptor config` for operational sources or
+`./vraptor ai config -v` for AI sources.
 
 ## Export and deploy current settings
 

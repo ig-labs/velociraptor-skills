@@ -40,22 +40,41 @@ def add_synthesis_argument(parser: argparse.ArgumentParser) -> None:
 
 def add_prompt_debug_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--debug-chunk-prompts", nargs="?", const=1, default=0, type=positive_int,
+        "--debug-chunk-prompts", nargs="?", const=1, default=None, type=non_negative_int,
         metavar="N",
         help=(
-            "Explicitly export up to N standard chunk prompts and their AI responses, "
-            "including evidence, under the case debug/chunk-prompts directory. Flag alone "
-            "saves one; omitted saves none. Separate from metadata-only --debug."
+            "Export up to N evidence-review chunks per command across artifacts and hunts, "
+            "including stack, Autoruns and DetectRaptor parts. Save exact prompts, returned responses and "
+            "review retries under the case debug/chunk-prompts directory. The flag alone "
+            "saves one chunk. Use 0 for all rendered chunks. Omit to disable capture. "
+            "--debug retains metadata only."
         ),
     )
     parser.add_argument(
         "--keep-failed-chunk-evidence", action="store_true",
         help=(
             "Explicitly export the prompts, raw AI responses and validator messages of "
-            "chunks that fail every attempt, including evidence, under the case "
+            "standard chunks or --profile autoruns parts that fail every attempt under the case "
             "debug/failed-chunks directory. The default failed-chunk record holds no "
             "evidence values or model output."
         ),
+    )
+
+
+def prompt_capture_limit(args: argparse.Namespace) -> int | None:
+    """Translate CLI values to the writer's limit: 0 disables it, None removes the cap."""
+    requested = getattr(args, "debug_chunk_prompts", None)
+    if requested is None:
+        return 0
+    return None if requested == 0 else requested
+
+
+def add_fresh_autoruns_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--fresh-autoruns-review", action="store_true",
+        help="With --profile autoruns and a capture flag, review existing hunt results with fresh "
+             "model calls. Bypasses classification reuse and preserves canonical hunt files. "
+             "Skips GoldenDB synchronization.",
     )
 
 

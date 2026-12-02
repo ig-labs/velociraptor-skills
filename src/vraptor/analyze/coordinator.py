@@ -1756,7 +1756,8 @@ def validation_debug_attempt(
     elif failure_type == "executor_error":
         safe_error = "executor raised an exception"
     else:
-        safe_error = _bounded_debug_text(error)
+        # Provider and executor messages can quote evidence from the request.
+        safe_error = "analysis attempt failed"
     record: dict[str, Any] = {
         "chunk_id": str(event.get("chunk_id") or ""),
         "ordinal": int(manifest.get("ordinal") or 0),
@@ -1768,7 +1769,7 @@ def validation_debug_attempt(
         "failure_type": failure_type,
         "error": safe_error,
     }
-    if failure_type == "executor_error":
+    if not failure_type.endswith("validation_failed"):
         record["error_sha256"] = _debug_hash(error)
         record["error_length"] = len(error)
     if _SAFE_DEBUG_IDENTIFIER.fullmatch(stage):
@@ -2782,14 +2783,11 @@ def iter_streaming_chunk_work(
             "manifest": manifest,
             "chunk": validation_chunk,
             "artifact_task": artifact_task,
-            "task": AgentRequest(
-                task_id=f"{public_chunk['task_id']}-chunk-0",
-                prompt=collection_analysis_runtime.render_chunk_prompt(
-                    plan=plan,
-                    chunk=public_chunk,
-                    question=question,
-                    csv_evidence=csv_evidence,
-                ),
+            "task": collection_analysis_runtime.chunk_request(
+                plan=plan,
+                chunk=public_chunk,
+                question=question,
+                csv_evidence=csv_evidence,
                 output_name=f"chunk-{ordinal:06d}-{chunk_id}.txt",
                 metadata={
                     "stage": "chunk",
@@ -2877,7 +2875,7 @@ async def _execute_streaming_chunk_work_async(
     chunk = dict(work["chunk"])
     source_rows = dict(work["source_rows"])
     task = base_task
-    debug_index = prompt_debug.track_task(base_task)
+    debug_index = base_task.metadata.get("debug_prompt_index")
     final_error = "chunk analysis failed"
     final_diagnostics: list[dict[str, Any]] = []
     attempt_failures: list[dict[str, Any]] = []
@@ -3040,6 +3038,8 @@ async def _execute_streaming_chunk_work_async(
                     )
                 release_ephemeral_payload()
                 return outcome
+        except prompt_debug.PromptCaptureError:
+            raise
         except Exception as exc:  # executor failures must become bounded outcomes
             if run is None or inspect.isawaitable(run):
                 prompt_debug.response(

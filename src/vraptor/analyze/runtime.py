@@ -175,13 +175,14 @@ def model_visible_csv(csv_evidence: str) -> tuple[str, list[str]]:
     return output.getvalue().rstrip("\n"), selectable
 
 
-def render_chunk_prompt(
+def _render_and_capture_chunk(
     *,
     plan: dict[str, Any],
     chunk: dict[str, Any],
     question: str,
     csv_evidence: str,
-) -> str:
+    task_id: str | None = None,
+) -> tuple[str, int | None]:
     artifact = str(chunk["artifact"])
     chunk_index = int(chunk["task_chunk_index"])
     chunk_count = int(chunk["task_chunk_count"])
@@ -283,8 +284,29 @@ def render_chunk_prompt(
         f"{visible_csv}\n"
         "--- CSV EVIDENCE END ---"
     )
-    prompt_debug.capture(prompt, plan=plan, chunk=chunk, csv_evidence=csv_evidence)
+    index = prompt_debug.capture(prompt, plan=plan, chunk=chunk, csv_evidence=csv_evidence, task_id=task_id)
+    return prompt, index
+
+
+def render_chunk_prompt(*, plan: dict, chunk: dict, question: str, csv_evidence: str) -> str:
+    prompt, _ = _render_and_capture_chunk(plan=plan, chunk=chunk, question=question, csv_evidence=csv_evidence)
     return prompt
+
+
+def chunk_request(
+    *, plan: dict, chunk: dict, question: str, csv_evidence: str, output_name: str, metadata: dict,
+) -> AgentRequest:
+    """Bind the exact rendered chunk to its source-specific worker identity."""
+    task_id = f"{chunk['task_id']}-chunk-{chunk['task_chunk_index']}"
+    prompt, index = _render_and_capture_chunk(
+        plan=plan, chunk=chunk, question=question, csv_evidence=csv_evidence, task_id=task_id,
+    )
+    return AgentRequest(
+        task_id=task_id,
+        prompt=prompt,
+        output_name=output_name,
+        metadata=metadata if index is None else {**metadata, "debug_prompt_index": index},
+    )
 
 
 def bounded_synthesis_chunks(
@@ -756,7 +778,7 @@ async def _validated_pool_async(
         attempt_prompts: list[str] = []
         correction_defects: list[dict[str, Any]] = []
         current_task = base_task
-        debug_index = prompt_debug.track_task(base_task)
+        debug_index = base_task.metadata.get("debug_prompt_index")
         inputs = {
             "input_sha256": recovery.fingerprint(base_task.prompt),
             **dict(base_task.metadata.get("chunk_inputs") or {}),
@@ -1761,14 +1783,11 @@ async def execute_analysis_workload_async(
         )
     )
     chunk_tasks = (
-        AgentRequest(
-            task_id=f"{chunk['task_id']}-chunk-{chunk['task_chunk_index']}",
-            prompt=render_chunk_prompt(
-                plan=plan,
-                chunk=chunk,
-                question=question,
-                csv_evidence=chunk_csv[index],
-            ),
+        chunk_request(
+            plan=plan,
+            chunk=chunk,
+            question=question,
+            csv_evidence=chunk_csv[index],
             output_name=(
                 f"chunk-{index:04d}-{str(chunk['task_id']).removeprefix('artifact-task-')}.txt"
             ),

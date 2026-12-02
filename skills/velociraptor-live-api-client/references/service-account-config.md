@@ -83,6 +83,25 @@ missing YAML; it neither creates accounts nor verifies live readiness. Use it on
 after the account step above. A helper's `ready` manifest denotes completed file
 retrieval, not an authenticated account. `api_roles` records expected roles only.
 
+## SSH authentication recovery
+
+For host-key verification failures, verify the expected fingerprint through a
+trusted source before updating the known-hosts file selected by provisioning.
+For a rejected key offer or signed request, verify the selected remote user and
+the key or certificate authorized for that account.
+
+If SSH accepted the offer but could not sign, check access to the local private
+key or signing agent. For a passphrase-protected key, use the configured path
+in one of these commands in your own terminal:
+
+- macOS Keychain: `/usr/bin/ssh-add --apple-use-keychain <configured-key>`
+- Agent only: `ssh-add <configured-key>`
+
+Keep the passphrase in the terminal prompt. Run the SSH `true` command printed
+by setup with the same agent available to provisioning. It uses the selected
+identity, destination and strict host-key settings. After it exits successfully,
+rerun the original setup command.
+
 ## Credential generation and retrieval
 
 Prefer `vraptor config fetch-api --server-profile NAME --provision-api --force`

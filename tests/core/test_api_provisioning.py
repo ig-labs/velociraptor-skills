@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import shlex
 import sys
 import textwrap
 from pathlib import Path
@@ -344,7 +345,8 @@ def test_remote_bootstrap_keeps_key_remote_and_returns_only_receipt(tmp_path, mo
     selected = args()
     selected.bootstrap_api_config, selected.bootstrap_api_user = "/secure/admin.yaml", "bootstrap-admin"
     receipt = {"status": "created", "api_user": "selected", "org_id": "root", "ca_sha256": "a" * 64}
-    run = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(receipt)))
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(receipt),
+                                            stderr="debug1: get_agent_identities: agent contains no identities\n"))
     monkeypatch.setattr(provisioning.subprocess, "run", run)
     assert provisioning.prepare_account(selected, snapshot(tmp_path)) == receipt
     command = run.call_args.args[0]
@@ -353,6 +355,66 @@ def test_remote_bootstrap_keeps_key_remote_and_returns_only_receipt(tmp_path, mo
     assert json.loads(run.call_args.kwargs["input"])["bootstrap_path"] == "/secure/admin.yaml"
     assert not list(tmp_path.iterdir())
     assert run.call_count == 1
+
+
+KEY = "/keys/operator's test key"
+OFFER = f"debug1: Offering public key: {KEY} ED25519-CERT explicit\n"
+SENT = "debug3: send packet: type 50\n"
+REJECTED = "debug3: receive packet: type 51\n"
+ACCEPTED = f"debug3: receive packet: type 60\ndebug1: Server accepts key: {KEY} ED25519-CERT explicit\n"
+EMPTY_AGENT = "debug1: get_agent_identities: ssh_fetch_identitylist: agent contains no identities\n"
+DENIED = "debug1: No more authentication methods to try.\noperator@host: Permission denied (publickey).\n"
+
+
+@pytest.mark.parametrize("trace,reason,unlock", [
+    ("Host key verification failed.\n", "host-key verification failed", False),
+    (DENIED, "does not establish the cause", False),
+    (EMPTY_AGENT + DENIED, "does not establish the cause", False),
+    (OFFER + f"debug1: Server accepts key: {KEY} ED25519-CERT explicit\n" + DENIED,
+     "does not establish the cause", False),
+    (EMPTY_AGENT + OFFER + SENT + ACCEPTED + DENIED, "did not send a signed request", True),
+    (OFFER + SENT + ACCEPTED + "sign_and_send_pubkey: signing failed for ED25519 from agent: agent refused operation\n"
+     + DENIED, "Local SSH signing failed", True),
+    (OFFER + SENT + REJECTED + DENIED, "server rejected the configured identity", False),
+    (OFFER + SENT + ACCEPTED + SENT + REJECTED + DENIED, "server rejected the configured identity", False),
+    (OFFER + SENT + ACCEPTED + SENT + REJECTED + 'Authenticated using "publickey" with partial success.\n'
+     + DENIED, "does not establish the cause", False),
+    (OFFER + SENT + ACCEPTED + "debug1: Offering public key: /other/key ED25519\n" + SENT + REJECTED
+     + DENIED, "does not establish the cause", False),
+])
+def test_ssh_failure_reports_evidence_and_exact_retry_probe(tmp_path, monkeypatch, trace, reason, unlock):
+    selected = args(bootstrap_api_config="/secure/admin.yaml", bootstrap_api_user="bootstrap-admin")
+    config = snapshot(tmp_path)
+    config.values["ssh_key"] = KEY
+    known_hosts = tmp_path / "lab_known_hosts"
+    known_hosts.touch()
+    run = Mock(return_value=SimpleNamespace(returncode=255, stdout="", stderr="private banner\n" + trace))
+    monkeypatch.setattr(provisioning.subprocess, "run", run)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    with pytest.raises(RuntimeError) as error:
+        provisioning.prepare_account(selected, config)
+    message = str(error.value)
+    assert reason in message
+    assert "private banner" not in message
+    assert (shlex.join(["/usr/bin/ssh-add", "--apple-use-keychain", KEY]) in message) == unlock
+    assert (shlex.join(["ssh-add", KEY]) in message) == unlock
+    probe = shlex.split(message.split("Verify from your terminal: ")[1].splitlines()[0])
+    run.assert_called_once()
+    assert probe == [*run.call_args.args[0][:-1], "true"]
+    assert probe[-2] == "root@192.0.2.10"
+    assert all(option in probe for option in (
+        "StrictHostKeyChecking=yes", "IdentitiesOnly=yes", "BatchMode=yes",
+        f"UserKnownHostsFile={known_hosts}", "GlobalKnownHostsFile=/dev/null", KEY))
+
+
+def test_signing_guidance_outside_macos_and_after_authentication(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    trace = OFFER + SENT + ACCEPTED + DENIED
+    message = provisioning.ssh_failure_guidance(trace, ["ssh", "server"], KEY)
+    assert shlex.join(["ssh-add", KEY]) in message
+    assert "--apple-use-keychain" not in message
+    assert provisioning.ssh_failure_guidance("Authenticated to server using publickey.\n" + trace,
+                                             ["ssh", "server"], KEY) is None
 
 
 @pytest.mark.parametrize("failure", ["transport", "identity", "org", "missing_ca", "native_failure"])

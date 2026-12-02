@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -320,3 +321,41 @@ def test_claude_shared_budgets_reach_planning_and_runner(
             client=object(),
         )
     assert runner.limits == effective.runtime_limits()
+
+
+@pytest.mark.parametrize(
+    "tty, args, summary",
+    [
+        (True, [], True),
+        (False, [], False),
+        (False, ["--format", "summary"], True),
+        (True, ["--format", "json"], False),
+        (True, ["-v"], False),
+    ],
+)
+def test_config_and_test_display_formats(tty, args, summary, monkeypatch, capsys):
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: tty)
+    config = command.agent_cli.application_defaults_payload()
+    assert command.main(["--view", "defaults", *args]) == 0
+    output = capsys.readouterr().out
+    if summary:
+        assert output.startswith("Profile: ")
+        assert config["execution"]["effective"]["model"] in output
+    else:
+        assert json.loads(output) == config
+
+    failure = {
+        "configuration": config,
+        "inference": "failed",
+        "error_classification": "authentication",
+        "issues": ["Synthetic check failed"],
+    }
+    monkeypatch.setattr(manage, "inspect_or_test", mock.AsyncMock(return_value=(failure, 1)))
+    assert manage.main("test", args) == 1
+    output = capsys.readouterr().out
+    if summary:
+        assert "Inference: failed" in output
+        assert "Failure: authentication" in output
+        assert "Issue: Synthetic check failed" in output
+    else:
+        assert json.loads(output) == failure

@@ -22,7 +22,8 @@ Results carry `ai_review_status: skipped` and `review_complete: false`.
 Preparation is not a clean finding or completed AI review, even when zero rows
 remain. Run the command without `--skip-ai` to perform normal AI review.
 For host preparation, add `--debug-chunk-prompts [N]` to explicitly retain
-up to N rendered prompts without making model calls (one when N is omitted).
+all prepared prompts with 0, up to N with a positive count, or one with the flag
+alone. The preview makes no model calls.
 The [prompt export contract](chunk-prompt-debug.md) describes the evidence-bearing
 files and limitations; hunt preparation may render no standard prompts.
 Generic streaming preparation does not advance the reviewed cursor or replace

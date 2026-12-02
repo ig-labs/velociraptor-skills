@@ -113,7 +113,7 @@ AI configuration (selected by default). It saves operational settings in
 A repository `.env` is optional. Use a selected credential file or process
 environment for provider keys; `config/example.env` is a reference for optional
 overrides. Existing environment/dotenv overrides take precedence over saved TOML;
-inspect `./vraptor config` and `./vraptor ai config` to see effective sources.
+inspect `./vraptor config` and `./vraptor ai config -v` to see effective sources.
 Never commit credentials or Velociraptor API-client YAML.
 
 `utils/install.sh` installs the OpenAI, Anthropic and Claude Agent SDKs

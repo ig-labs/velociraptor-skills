@@ -62,9 +62,10 @@ greyware, or security-tooling context only when requested or materially relevant
 
 ## Validation, retry, and debug
 
-For explicit prompt inspection, `--debug-chunk-prompts [N]` exports up to N
-standard chunk prompts (one when enabled without a count), including evidence,
-under the case debug directory. When AI runs, raw responses and correction
+For explicit prompt inspection, `--debug-chunk-prompts [N]` exports all rendered
+prompts with 0, the first N with a positive count, or one with the flag alone.
+Prompts include evidence and are saved under the case debug directory.
+When AI runs, raw responses and correction
 retry prompts/responses are saved beside each captured prompt with validation
 status. Host `--skip-ai` supports model-free prompt
 preparation. This is separate from value-free `--debug`; follow the shared

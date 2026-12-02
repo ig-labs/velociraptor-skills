@@ -38,6 +38,7 @@ tests/test_autoruns_diagnostics.py	tests/test_autoruns_diagnostics.py	file
 tests/test_autoruns_regex.py	tests/test_autoruns_regex.py	file
 tests/test_autoruns_unicode_contract.py	tests/test_autoruns_unicode_contract.py	file
 tests/test_collection_analysis.py	tests/test_collection_analysis.py	file
+tests/test_collection_artifact_prompt_capture.py	tests/test_collection_artifact_prompt_capture.py	file
 tests/test_hunt_flow_inventory.py	tests/test_hunt_flow_inventory.py	file
 tests/test_hunt_workflow.py	tests/test_hunt_workflow.py	file
 tests/test_live_hunt_analysis.py	tests/test_live_hunt_analysis.py	file

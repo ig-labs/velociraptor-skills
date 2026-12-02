@@ -6,15 +6,17 @@ import io
 import json
 import tempfile
 import sqlite3
+import stat
 from dataclasses import replace
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from vraptor.autoruns import dedup_ai as dedup
 from vraptor.autoruns import golden
 from vraptor.autoruns import regex_store as db
 from vraptor.autoruns import review
+from vraptor.analyze import prompt_debug
 from vraptor.analyze import host as collection_analysis
 from vraptor.analyze import source as review_source
 from vraptor.hunt import command as hunt_workflow
@@ -136,6 +138,259 @@ class DedupAiTest(unittest.TestCase):
         self.assertEqual(expanded["result_review"], "complete")
         self.assertIn("frequent.exe", seen[-1])
         self.assertEqual(len(seen), 2)
+
+    def test_capture_limit_counts_parts_and_pairs_every_attempt(self):
+        source = self.export(extra_rows=[row(image=f"fixture-{i}-ä.exe") for i in range(12)])
+        sent = []
+        malformed = "MALFORMED-ü\r\nEND\r\n"
+        def execute_part(*, prompt, workdir):
+            sent.append(prompt)
+            return (malformed if len(sent) == 1 else "END\n"), {}
+
+        with prompt_debug.session(self.root, 1, keep_failed=True) as dump:
+            result = self.run_review(source, "limited", execute_part, maximum_evidence_tokens=48,
+                                     execution=_test_execution(max_concurrency=1))
+        manifest = json.loads((dump.directory / "manifest.json").read_bytes())
+        total = result["manifest"]["part_count"]
+        self.assertGreater(total, 1)
+        self.assertEqual((manifest["saved_count"], manifest["attempt_count"], manifest["response_count"]), (1, 2, 2))
+        self.assertEqual(manifest["autoruns"]["total_parts"], total)
+        self.assertEqual(manifest["autoruns"]["started_parts"], total)
+        self.assertEqual(manifest["autoruns"]["review_csv_sha256"], json.loads(source.read_text())["review_csv_sha256"])
+        part, = manifest["prompts"]
+        self.assertEqual(part["part_number"], 1)
+        self.assertEqual(part["first_reference"], "1")
+        self.assertEqual(int(part["last_reference"]), part["row_count"])
+        self.assertIn("hunt:H.test", part["persistence"]["source_ids"])
+        self.assertEqual([a["validation_status"] for a in part["attempts"]], ["rejected", "accepted"])
+        for index, attempt in enumerate(part["attempts"]):
+            for field, value in (("prompt", sent[index]), ("response", (malformed, "END\n")[index])):
+                raw = (dump.directory / attempt[field + "_file"]).read_bytes()
+                self.assertEqual(raw, value.encode())
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), attempt[field + "_sha256"])
+        self.assertFalse((self.root / "debug/failed-chunks").exists())
+        for path in (self.root / "debug").rglob("*"):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700 if path.is_dir() else 0o600)
+        self.assertNotIn("PRIVATE_HOST", sent[0])
+
+    def test_failed_only_retains_exhausted_part_outside_prompt_limit(self):
+        source = self.export(extra_rows=[row(image=f"sample{i}.exe") for i in range(8)])
+        calls = []
+        def fail_next_part(*, prompt, workdir):
+            calls.append(prompt)
+            if len(calls) == 1:
+                return "END", {}
+            if len(calls) == 2:
+                return "invalid-ü\nEND", {}
+            raise dedup.ai.AutorunsCallError("provider API request failed: fixture", "timeout", None)
+
+        with self.assertRaisesRegex(RuntimeError, "part 2 failed"), prompt_debug.session(self.root, 1, keep_failed=True) as dump:
+            self.run_review(source, "failed", fail_next_part, maximum_evidence_tokens=48,
+                            execution=_test_execution(max_concurrency=1))
+        self.assertEqual(len(dump.records), 1)
+        failed = dump.failed_evidence.directory
+        manifest = json.loads((failed / "manifest.json").read_bytes())
+        self.assertEqual(manifest["saved_count"], 1)
+        part, = manifest["chunks"]
+        self.assertEqual(part["part"]["part_number"], 2)
+        self.assertEqual([a["runner_status"] for a in part["attempts"]], ["succeeded", "timeout"])
+        files = {}
+        for record in part["files"]:
+            path = failed / record["file"]
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            raw = path.read_bytes()
+            self.assertEqual(len(raw), record["bytes"])
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), record["sha256"])
+            files[record["attempt"], record["kind"]] = raw.decode()
+        self.assertEqual(files[1, "response"], "invalid-ü\nEND")
+        self.assertIn("unsupported record", files[1, "error"])
+        self.assertEqual([files[i, "prompt"] for i in (1, 2)], calls[1:])
+        self.assertNotIn((2, "response"), files)
+        self.assertEqual(stat.S_IMODE(failed.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((failed / "manifest.json").stat().st_mode), 0o600)
+
+    def test_cache_hit_and_fresh_capture_preserve_saved_publication(self):
+        source = self.export()
+        self.run_review(source, "saved", Mock(return_value=("END", {})))
+        root = self.root / "hunts/H.test"
+        (root / "assessment-hunt.md").write_text("caller owned")
+        never = Mock(side_effect=AssertionError("unexpected model call"))
+        with prompt_debug.session(self.root, 100, keep_failed=True) as dump:
+            self.assertTrue(self.run_review(source, "hit", never)["cache_hit"])
+        never.assert_not_called()
+        self.assertEqual(dump.summary()["saved_count"], 0)
+        self.assertEqual(dump.autoruns["total_parts"], 1)
+        self.assertEqual(dump.autoruns["started_parts"], 0)
+        self.assertEqual(dump.autoruns["cache_status"], "hit")
+        self.assertFalse((self.root / "debug").exists())
+
+        def snapshot():
+            return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        original = snapshot()
+        fresh = Mock(return_value=("POTENTIAL_GOLDEN\t1\tFresh fixture\nEND", {}))
+        with prompt_debug.session(self.root, 1) as rerun:
+            result = self.run_review(source, "fresh", fresh, fresh_review=True)
+        fresh.assert_called_once()
+        self.assertFalse(result["canonical_analysis_written"])
+        self.assertTrue(rerun.autoruns["matching_saved_review"])
+        self.assertEqual((rerun.autoruns["cache_status"], result["manifest"]["potential_golden_count"]), ("bypassed", 1))
+        self.assertEqual(original, snapshot())
+        with self.assertRaises(RuntimeError), prompt_debug.session(self.root, keep_failed=True) as only_failed:
+            self.run_review(source, "fresh-failed", Mock(return_value=("", {})), fresh_review=True)
+        self.assertIsNone(only_failed.directory)
+        failed = only_failed.failed_evidence.directory
+        self.assertEqual(len(list(failed.glob("*.response.txt"))), 2)
+        self.assertTrue(all(p.read_bytes() == b"" for p in failed.glob("*.response.txt")))
+        self.assertEqual(original, snapshot())
+
+    def test_autoruns_provider_failure_debug_preserves_structured_fields(self):
+        from tests.test_agent_diagnostics import FakeAdapter
+        from vraptor.agent import runtime as agent_runtime
+
+        source = self.export(max_total_rows=20)
+        message = "Synthetic provider echoed a private Autoruns value"
+        failure = agent_runtime.AgentProviderException(agent_runtime.AgentError(
+            "authentication", message, provider_status=401, request_id="req-autoruns-401",
+        ))
+        execution = _test_execution()
+        runner = agent_runtime.ApiAgentRunner(FakeAdapter(execution, failure), persist_runtime_files=False)
+        args = hunt_workflow.parse_args([
+            "analyze", "--id", "fixture", "--case-root", str(self.root),
+            "--hunt-id", "H.test", "--artifact", golden.DEFAULT_AUTORUNS_ARTIFACT,
+            "--profile", "autoruns", "--autoruns-golden-db", str(self.database),
+            "--no-autoruns-golden-sync", "--debug",
+        ])
+        with (
+            patch.object(hunt_workflow, "resolve_api_client", return_value=self.root / "api.yaml"),
+            patch.object(hunt_workflow, "resolve_agent_execution", return_value=execution),
+            patch.object(hunt_workflow, "VeloApiClient"),
+            patch.object(hunt_workflow.generic, "query_single_hunt", return_value={"artifacts": [args.artifact[0]]}),
+            patch.object(review, "run", return_value={"stats_json": str(source)}),
+            patch.object(dedup.ai, "_review_runner", return_value=runner),
+            self.assertRaises(RuntimeError),
+        ):
+            hunt_workflow.command_autoruns(args)
+        path = self.root / "fixture/hunts/H.test/analysis" / hunt_workflow.flow_analysis_coordinator.VALIDATION_DEBUG_FILENAME
+        text = path.read_text()
+        debug = json.loads(text)
+        self.assertEqual(debug["status"], "failed")
+        self.assertTrue(debug["provider_attempts"])
+        for attempt in debug["provider_attempts"]:
+            self.assertEqual(attempt["provider_status"], 401)
+            self.assertEqual(attempt["provider_request_id"], "req-autoruns-401")
+            self.assertNotIn("error", attempt)
+        self.assertNotIn(message, text)
+
+    def test_existing_hunt_cli_metadata_only_then_isolated_fresh_capture(self):
+        from vraptor import cli
+        api = Mock(org_id="root")
+        stream = execute([row("PRIVATE_HOST", image=f"PRIVATE_SOURCE_{i}.exe") for i in range(6)], cap=10,
+                         config=db.load(self.database), vql_file=dedup.template(), max_total_rows=20)
+        api.query_batches.side_effect = [iter([stream]) for _ in range(3)]
+        runner = Mock()
+        success = Mock(status="succeeded", output="END\n", usage={})
+        runner.run = AsyncMock(return_value=success)
+        case = self.root / "fixture"
+        root = case / "hunts/H.test"
+        argv = ["--hunt-id", "H.test", "--id", "fixture", "--case-root", str(self.root),
+                "--profile", "autoruns", "--artifact", golden.DEFAULT_AUTORUNS_ARTIFACT,
+                "--autoruns-golden-db", str(self.database), "--max-review-tokens", "48",
+                "--debug", "--no-progress", "--json"]
+        with (
+            patch.object(hunt_workflow, "validate_live_engagement", return_value=None),
+            patch.object(hunt_workflow, "resolve_api_client", return_value=self.root / "api.yaml"),
+            patch.object(hunt_workflow, "resolve_agent_execution", return_value=_test_execution()),
+            patch.object(hunt_workflow, "VeloApiClient") as client,
+            patch.object(hunt_workflow.generic, "query_single_hunt", return_value={"artifacts": [golden.DEFAULT_AUTORUNS_ARTIFACT]}),
+            patch.object(dedup.ai, "_review_runner", return_value=runner),
+            patch.object(golden, "publish_database", side_effect=AssertionError("no GoldenDB upload")),
+            patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            client.return_value.__enter__.return_value = api
+            self.assertEqual(cli.analyze(argv), 0)
+            parts = runner.run.await_count
+            self.assertGreater(parts, 1)
+            self.assertFalse((case / "debug").exists())
+            metadata, = (root / "analysis").glob("*validation-debug.json")
+            self.assertFalse(json.loads(metadata.read_text())["prompts_persisted"])
+            self.assertNotIn("PRIVATE_SOURCE", metadata.read_text())
+            stdout.seek(0)
+            stdout.truncate()
+            runner.run.reset_mock()
+            self.assertEqual(cli.analyze(argv + ["--debug-chunk-prompts", "0"]), 0)
+            cached = json.loads(stdout.getvalue())["debug_chunk_prompts"]
+            self.assertTrue(cached["capture_all"])
+            self.assertEqual((cached["saved_count"], cached["rendered_count"], cached["directory"]), (0, 0, ""))
+            self.assertEqual((cached["autoruns"]["cache_status"], cached["autoruns"]["total_parts"]), ("hit", parts))
+            runner.run.assert_not_awaited()
+            (root / "assessment-hunt.md").write_text("caller assessment")
+            before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            stdout.seek(0)
+            stdout.truncate()
+            runner.run.side_effect = [
+                Mock(status="failed", output="returned partial response\n", error="fixture", usage={}),
+                *([success] * parts),
+            ]
+            self.assertEqual(cli.analyze(argv + ["--fresh-autoruns-review", "--debug-chunk-prompts", "0",
+                                                 "--keep-failed-chunk-evidence"]), 0)
+            payload = json.loads(stdout.getvalue())
+        self.assertEqual(runner.run.await_count, parts + 1)
+        self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file()})
+        summary = payload["debug_chunk_prompts"]
+        self.assertEqual(summary["requested_limit"], 0)
+        self.assertTrue(summary["capture_all"])
+        self.assertEqual((summary["saved_count"], summary["response_count"], summary["attempt_count"]),
+                         (parts, parts + 1, parts + 1))
+        self.assertEqual(summary["autoruns"]["total_parts"], parts)
+        self.assertEqual(payload["debug_failed_chunks"]["saved_count"], 0)
+        debug_file = Path(summary["autoruns"]["validation_debug_file"])
+        self.assertEqual(stat.S_IMODE(debug_file.stat().st_mode), 0o600)
+        self.assertNotIn("returned partial response", debug_file.read_text())
+        self.assertFalse(json.loads(debug_file.read_text())["model_output_persisted"])
+        directory = Path(summary["directory"])
+        records = json.loads((directory / "manifest.json").read_bytes())["prompts"]
+        self.assertEqual(len(records), parts)
+        self.assertEqual(len(list(directory.glob("chunk-*.prompt.txt"))), parts)
+        self.assertEqual(len(list(directory.glob("chunk-*.response.txt"))), parts + 1)
+        failed, accepted = records[0]["attempts"]
+        self.assertEqual((failed["runner_status"], failed["validation_status"]), ("failed", "not_run"))
+        self.assertEqual((directory / failed["response_file"]).read_bytes(), b"returned partial response\n")
+        self.assertEqual(accepted["validation_status"], "accepted")
+
+    def test_capture_write_failure_does_not_retry_model_or_replace_state(self):
+        source = self.export()
+        result = self.run_review(source, "original", Mock(return_value=("END", {})))
+        state = Path(result["report_json"]).read_bytes()
+        executor = Mock(return_value=("END", {}))
+        save = prompt_debug._write_new
+        def fail_response(path, data):
+            if path.name.endswith(".response.txt"):
+                raise OSError("capture disk failure")
+            return save(path, data)
+
+        with self.assertRaisesRegex(OSError, "capture disk failure"), prompt_debug.session(self.root, 1) as dump, \
+                patch.object(prompt_debug, "_write_new", side_effect=fail_response):
+            self.run_review(source, "fresh", executor, fresh_review=True)
+        executor.assert_called_once()
+        self.assertEqual(dump.summary()["response_count"], 0)
+        self.assertTrue((dump.directory / "manifest.json").exists())
+        self.assertEqual(state, Path(result["report_json"]).read_bytes())
+
+    def test_autoruns_capture_cli_rejects_incompatible_fresh_modes(self):
+        argv = ["analyze", "--id", "test", "--hunt-id", "H.test", "--artifact", golden.DEFAULT_AUTORUNS_ARTIFACT]
+        for options in (["--fresh-autoruns-review", "--debug-chunk-prompts"],
+                        ["--profile", "autoruns", "--fresh-autoruns-review", "--debug"],
+                        ["--profile", "autoruns", "--fresh-autoruns-review", "--keep-failed-chunk-evidence", "--skip-ai"]):
+            with self.subTest(options=options), self.assertRaises(SystemExit):
+                hunt_workflow.parse_args(argv + options)
+        args = hunt_workflow.parse_args(argv + ["--profile", "autoruns", "--fresh-autoruns-review", "--debug",
+                                                "--debug-chunk-prompts", "100000", "--keep-failed-chunk-evidence"])
+        self.assertEqual((args.debug_chunk_prompts, args.stack_max_total_rows), (100000, 20))
+        unlimited = hunt_workflow.parse_args(argv + ["--profile", "autoruns", "--fresh-autoruns-review",
+                                                      "--debug-chunk-prompts=0"])
+        self.assertEqual(unlimited.debug_chunk_prompts, 0)
+        with self.assertRaises(SystemExit):
+            hunt_workflow.parse_args(["analyze", "--snapshot", "fixture.json", "--debug-chunk-prompts=0"])
 
     def test_all_stacks_excluded_does_not_call_model(self):
         executor = Mock(side_effect=AssertionError("AI must not run"))

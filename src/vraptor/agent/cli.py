@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sys
 from typing import Any
 
 from vraptor.analyze import limits as analysis_limits
@@ -231,3 +233,34 @@ def application_defaults_payload() -> dict[str, Any]:
         view="defaults",
         credentials=credentials,
     )
+
+
+def add_display_format(parser: argparse.ArgumentParser) -> None:
+    display = parser.add_mutually_exclusive_group()
+    display.add_argument("-v", "--verbose", dest="format", action="store_const", const="json",
+                         help="Show verbose output (the full JSON report).")
+    display.add_argument("--format", choices=("summary", "json"),
+                        help="Display a short summary or the full JSON. Pipes default to JSON.")
+
+
+def print_ai_report(payload: dict, format_name: str | None) -> None:
+    if format_name == "json" or (format_name is None and not sys.stdout.isatty()):
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    config = payload.get("configuration", payload)
+    route = config["execution"]["effective"]
+    if "inference" in payload:
+        print("Inference:", payload["inference"])
+        if payload.get("error_classification"):
+            print("Failure:", payload["error_classification"])
+        for issue in payload["issues"]:
+            print("Issue:", issue)
+    print("Profile:", route["execution_profile"] or config["view"])
+    print("Route:", route["provider"], "/", route["model"], "(" + route["protocol"] + ")")
+    for credential in config["credentials"]:
+        source = credential.get("source") or {}
+        print("Configured credential:", credential["variable"])
+        if source:
+            print("Resolved source:", source.get("name"), "from", source.get("location") or source.get("kind"))
+        if "present" in credential:
+            print("Credential present:", "yes" if credential["present"] else "no")

@@ -203,7 +203,9 @@ class EngagementStateTest(unittest.TestCase):
                         query.assert_called_once()
                         self.assertEqual(state["status"], "ready")
                         self.assertEqual(state["readiness"]["target_visible"], bool(rows))
-                        self.assertEqual(state["readiness"]["matched_client_count"], len(rows))
+                        self.assertNotIn("matched_client_count", state["readiness"])
+                        self.assertEqual(state["readiness"]["summary"],
+                                         "Server reachable. API permissions verified. Fleet size not assessed.")
                         path = engagement_state.state_path(root, "EXAMPLE38")
                         engagement_state.publish(path, state)
                         engagement_state.validate(path=path, engagement_id="EXAMPLE38",

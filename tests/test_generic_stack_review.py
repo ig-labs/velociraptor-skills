@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import hashlib
 import io
 import json
 import os
@@ -10,7 +11,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from vraptor.agent.config import ResolvedAgentExecution, ResolvedAgentRoute
-from vraptor.analyze import stack_review as generic_stack_review
+from vraptor.analyze import cli_arguments, prompt_debug, stack_review as generic_stack_review
+from vraptor.hunt import command as hunt_command
 from vraptor.hunt import live
 
 ARTIFACT = "DetectRaptor.Windows.Detection.Evtx"
@@ -1250,6 +1252,107 @@ class GenericStackReviewTest(unittest.TestCase):
                 for vql, _env, _kwargs in api.calls
             )
         )
+
+    def test_stack_capture_shares_limit_across_aggregate_and_followup_retries(self):
+        api = StreamingStackApi(group_count=2)
+        api.org_id = "org-fixture"
+        for capture_args, expected_count in (([], 0), (["--debug-chunk-prompts", "1"], 1),
+                                       (["--debug-chunk-prompts", "0"], 2)):
+            args = hunt_command.parse_args([
+                "analyze", "--id", "IR1", "--hunt-id", "H.stack", "--analysis-mode", "stack", *capture_args,
+            ])
+            with self.subTest(capture_args=capture_args), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                calls = []
+                def execute(*, prompt, **kwargs):
+                    if len(calls) % 2 == 0:
+                        reply = "malformed ü\r\nEND\r\n"
+                    elif "second pass" in prompt:
+                        group, = csv.DictReader(io.StringIO(prompt.rsplit("CSV:\n", 1)[1]))
+                        reply = followup_response([dict(group_id=group["GroupId"], disposition="notable",
+                            severity="low", summary="Fixture original row.", reason="Fixture reason.")])
+                    else:
+                        reply = flag_response([dict(row_id=1, disposition="notable", severity="low",
+                                                    reason="Retrieve fixture row.")])
+                    calls.append((prompt, reply))
+                    return reply, {}
+
+                with (
+                    prompt_debug.session(root, cli_arguments.prompt_capture_limit(args)) as dump,
+                    mock.patch.object(generic_stack_review.autoruns_ai_review, "run_agent_text_async",
+                                      side_effect=execute),
+                ):
+                    live.analyze_live_hunt(
+                        api, investigation_id="IR1", hunt_row={"hunt_id": "H.stack", "state": "FINISHED"},
+                        request=artifact_request(GENERIC_STACK_ARTIFACT), hunt_root=root / "hunts/H.stack",
+                        autoruns_ai_review_enabled=True,
+                    )
+                self.assertEqual(len(calls), 4)
+                if not capture_args:
+                    self.assertFalse((root / "debug").exists())
+                    continue
+                manifest = json.loads((dump.directory / "manifest.json").read_text())
+                self.assertEqual(manifest["requested_limit"], args.debug_chunk_prompts)
+                self.assertEqual(manifest["capture_all"], args.debug_chunk_prompts == 0)
+                self.assertEqual((manifest["saved_count"], manifest["response_count"]), (expected_count, 2 * expected_count))
+                self.assertEqual((manifest["rendered_count"], manifest["attempt_count"]), (2, 2 * expected_count))
+                self.assertEqual([p["stage"] for p in manifest["prompts"]], ["stack_aggregate", "stack_followup"][:expected_count])
+                for part_index, part in enumerate(manifest["prompts"]):
+                    self.assertEqual(part["org_id"], "org-fixture")
+                    self.assertEqual(part["persistence"]["source_ids"], [f"artifact:{GENERIC_STACK_ARTIFACT}", "hunt:H.stack"])
+                    self.assertEqual([a["validation_status"] for a in part["attempts"]], ["rejected", "accepted"])
+                    for attempt_index, attempt in enumerate(part["attempts"]):
+                        prompt, reply = calls[2 * part_index + attempt_index]
+                        for key, expected in (("prompt", prompt), ("response", reply)):
+                            raw = (dump.directory / attempt[key + "_file"]).read_bytes()
+                            self.assertEqual(raw, expected.encode())
+                            self.assertEqual(hashlib.sha256(raw).hexdigest(), attempt[key + "_sha256"])
+
+    def test_exhausted_validation_keeps_model_text_out_of_cli_errors(self):
+        marker = "PRIVATE_MODEL_TEXT"
+        cases = [
+            (generic_stack_review.review_streaming_groups, f"{marker}\nEND", "unsupported_record"),
+            (generic_stack_review.review_enriched_groups,
+             f"ASSESSMENT\t{marker}\tnotable\tlow\tsummary\treason\nEND", "unknown_or_duplicate_group_id"),
+        ]
+        for review, reply, category in cases:
+            for capture in (False, True):
+                with self.subTest(category=category, capture=capture), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    case = root / "IR1"
+                    case.mkdir()
+                    runner = mock.Mock(return_value=(reply, {}))
+
+                    def analyze(args):
+                        return review(
+                            [{"artifact": PSLIST_ARTIFACT, "count": 1, "group_id": "fixture-group"}],
+                            workdir=case, question="Fixture", executor=runner,
+                            capture_scope={"hunt_id": args.hunt_id, "artifact": PSLIST_ARTIFACT},
+                        )
+
+                    with (
+                        mock.patch.object(hunt_command, "validate_live_engagement", return_value=None),
+                        mock.patch.object(hunt_command, "command_analyze", side_effect=analyze),
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                    ):
+                        code = hunt_command.main([
+                            "analyze", "--id", "IR1", "--case-root", str(root), "--hunt-id", "H.synthetic",
+                            "--analysis-mode", "stack", "--no-progress",
+                            *(["--debug-chunk-prompts", "0"] if capture else []),
+                        ], existing_only=True)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(runner.call_count, 2)
+                    self.assertIn(f"part 1 failed after retry: {category}", stderr.getvalue())
+                    self.assertNotIn(marker, stderr.getvalue())
+                    if capture:
+                        manifest_file, = (case / "debug/chunk-prompts").glob("*/manifest.json")
+                        part, = json.loads(manifest_file.read_bytes())["prompts"]
+                        self.assertEqual([a["validation_status"] for a in part["attempts"]], ["rejected", "rejected"])
+                        for attempt in part["attempts"]:
+                            path = manifest_file.parent / attempt["response_file"]
+                            self.assertEqual(path.read_bytes(), reply.encode())
+                    else:
+                        self.assertFalse((case / "debug").exists())
 
     def test_small_ai_enabled_hunt_still_runs_complete_stack_analysis(self):
         api = StreamingStackApi(group_count=20)

@@ -55,4 +55,11 @@ does not run during offline-only documentation, local saved-evidence review, or
 process status/stop operations. It never authorizes endpoint detections or hunts
 by itself and does not imply all DetectRaptor artifacts support dead disks.
 
-This is a required skill workflow, not a newly implemented automatic CLI hook.
+Adapters can enable `vraptor setup start --require-detectraptor`. Shared setup
+then performs the read-only catalog query with the operational API credential
+before publishing ready. Resume retains this requirement and queries again.
+`readiness.detectraptor` records the check time, organization and status.
+A successful query includes the artifact count. An empty result returns
+`bootstrap_required` and setup remains `needs_attention`. Continue at step 3
+and resume setup after the import. A failed query returns `query_failed`;
+resolve the query error before attempting an import.

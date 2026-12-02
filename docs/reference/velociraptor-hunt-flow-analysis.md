@@ -399,8 +399,8 @@ It atomically replaces
 run. Schema-2 manifests are capped at 512 attempt records and 1 MiB, with total
 and truncated counts. Every provider-backed lane retains safe resolved
 provider/model/protocol and field sources, request-option presence, stage timing,
-usage, retries, HTTP status/error code/parameter, provider request ID, recovered
-first-attempt errors, structured tactic/reference diagnostics, response hashes,
+usage, retries, HTTP status/error code/parameter, provider request ID, failure classifications for recovered
+first attempts, structured tactic/reference diagnostics, response hashes,
 and synthesis status. Specialized lanes additionally retain bounded value-free
 artifact status, counts, hashes, and Autoruns candidate publication status.
 
@@ -408,10 +408,10 @@ Valid `Sxxxx-R<number>` references may be stored. Unknown tactic strings and
 malformed references are hashed because they may contain copied evidence values.
 Prompts, source rows, model output, raw provider payloads, raw stderr, event logs,
 and runtime files remain transient by default. The separate explicit
-`--debug-chunk-prompts [N]` option retains standard chunk prompts, their returned
-AI responses/correction retries and a provenance manifest outside the analysis
-tree; see [prompt exports](chunk-prompt-debug.md). `--keep-failed-chunk-evidence`
-retains the same material only for chunks that fail every attempt.
+`--debug-chunk-prompts [N]` option retains exact prompts, returned responses
+and retries with a provenance manifest. Use 0 for every rendered part, including
+DetectRaptor and Autoruns, or a positive N for the first N. See [prompt exports](chunk-prompt-debug.md). `--keep-failed-chunk-evidence`
+retains exhausted standard chunks or dedicated Autoruns profile parts.
 Neither option changes the contents of this value-free validation manifest.
 `last_validation_debug` in the compact state
 identifies the debug run, path, final status, timestamp, and file hash. A later

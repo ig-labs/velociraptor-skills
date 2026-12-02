@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -16,6 +17,7 @@ from vraptor.agent.config import ResolvedAgentExecution
 from vraptor.agent.config import ResolvedAgentRoute
 from vraptor.agent.runtime import AgentRequest
 from vraptor.agent.runtime import AgentResult
+from vraptor import cli
 from vraptor.analyze import chunk_repair
 from vraptor.analyze import limits as analysis_limits
 from vraptor.analyze import prompt_debug
@@ -265,6 +267,104 @@ class CollectionAnalysisIntegrationTest(unittest.TestCase):
             multi_refs,
             ["S0001-R1", "S0001-R2", "S0001-R3", "S0001-R4"],
         )
+
+    def test_public_collection_flow_and_request_capture_share_one_limit(self):
+        multi_flow = self.fixture["artifacts"][0]["flow_id"]
+        request = self.fixture["request_id"]
+        spec = ResolvedAgentExecution(route=ResolvedAgentRoute(
+            provider="openai", model="fixture-model", protocol="responses", max_concurrency=3,
+        ))
+        policy = collection_analysis_cli.artifact_policy.build_artifact_policy(profiles=self.profiles())
+        limits = replace(TEST_LIMITS, maximum_evidence_tokens_per_item=200)
+        cases = [
+            (["collect", "analyze", "--collection-type", "triage"], 2, False, None, None),
+            (["analyze", "--flow", multi_flow], 1, True, multi_flow, None),
+            (["analyze", "--request", request], 2, True, None, request),
+            (["collect", "analyze", "--collection-type", "triage"], 0, False, None, None),
+            (["analyze", "--flow", multi_flow], 0, True, multi_flow, None),
+            (["analyze", "--request", request], 0, True, None, request),
+            (["collect", "analyze", "--collection-type", "triage"], None, False, None, None),
+            (["collect", "analyze", "--request-id", request, "--skip-ai"], 0, False, None, request),
+            (["collect", "analyze", "--request-id", request, "--plan-only"], 0, False, None, request),
+        ]
+        for argv, limit, existing, flow_id, request_id in cases:
+            with self.subTest(argv=argv, limit=limit), tempfile.TemporaryDirectory() as directory:
+                case_root = Path(directory)
+                payload = self.payload()
+                if flow_id:
+                    payload["artifact_flows"] = [item for item in payload["artifact_flows"] if item["flow_id"] == flow_id]
+                    payload["requested_artifacts"] = [item["artifact"] for item in payload["artifact_flows"]]
+                payload.update(target_collection_type="triage", all_artifacts_expected_complete=True)
+                exchanges: dict[str, list[tuple[str, str]]] = {}
+
+                def execute(task, **_kwargs):
+                    self.assertEqual(task.metadata["stage"], "chunk")
+                    history = exchanges.setdefault(task.task_id, [])
+                    output = "RESULT\tno_reportable_findings\nEND\n" if history else "invalid fixture response\n"
+                    history.append((task.prompt, output))
+                    return AgentResult(task_id=task.task_id, status="succeeded", output=output,
+                                       output_file="", events_file="", manifest_file="", elapsed_seconds=0.01)
+
+                context = SimpleNamespace(case_root=case_root, engagement_id=payload["investigation_id"],
+                                          server_profile="fixture", api_client=case_root / "api.yaml",
+                                          state_path=case_root / "engagement.json")
+                runner = mock.Mock()
+                runner.run.side_effect = execute
+                with (
+                    mock.patch.object(collection_analysis_cli.engagement_context, "resolve", return_value=context),
+                    mock.patch.object(collection_analysis_cli.collection, "CASE_ROOT", case_root),
+                    mock.patch.object(collection_analysis_cli, "VeloApiClient") as client,
+                    mock.patch.object(collection_analysis_cli, "start_collection", return_value=(
+                        payload["hostname"], payload, "reused_existing_flows", None,
+                    )) as start,
+                    mock.patch.object(collection_analysis_cli.artifact_policy, "load_artifact_policy", return_value=policy),
+                    mock.patch.object(collection_analysis_cli.analysis_limits, "resolve_analysis_limits", return_value=limits),
+                    mock.patch.object(collection_analysis_cli, "resolve_agent_execution", return_value=spec),
+                    mock.patch.object(collection_analysis_cli, "create_agent_runner", return_value=runner),
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+                ):
+                    client.return_value.__enter__.return_value = PaginatedFixtureApi(self.fixture, page_size=2)
+                    capture_flags = [] if limit is None else ["--debug-chunk-prompts", str(limit)]
+                    code = cli.main([*argv, "--case-root", directory, "--id", context.engagement_id,
+                                     "--client", payload["client_id"], *capture_flags,
+                                     "--synthesis", "none", "--format", "json", "--no-progress"])
+                self.assertEqual(code, 0, stdout.getvalue())
+                selected = start.call_args.args[1]
+                self.assertEqual((selected.existing_only, getattr(selected, "flow_id", None), selected.request_id),
+                                 (existing, flow_id, request_id))
+                result = json.loads(stdout.getvalue())
+                if limit is None:
+                    self.assertNotIn("debug_chunk_prompts", result)
+                    self.assertFalse((case_root / context.engagement_id / "debug").exists())
+                    continue
+                summary = result["debug_chunk_prompts"]
+                preview = "--skip-ai" in argv or "--plan-only" in argv
+                total = result["chunk_count"] if preview else len(exchanges)
+                self.assertEqual(summary["rendered_count"], total)
+                self.assertGreater(total, max(1, limit))
+                expected = limit or total
+                if limit == 0:
+                    self.assertTrue(summary["capture_all"])
+                    self.assertEqual(summary["requested_limit"], 0)
+                self.assertEqual((summary["saved_count"], summary["response_count"]),
+                                 (expected, 0 if preview else 2 * expected))
+                path = Path(summary["directory"])
+                self.assertEqual(path.parent, case_root.resolve() / context.engagement_id / "debug/chunk-prompts")
+                records = json.loads((path / "manifest.json").read_bytes())["prompts"]
+                self.assertEqual(len(records), expected)
+                for record in records:
+                    self.assertEqual(record["request_id"], payload["request_id"])
+                    flow = next(item["flow_id"] for item in payload["artifact_flows"] if item["artifact"] == record["artifact"])
+                    self.assertEqual({item["flow_id"] for item in record["source_aliases"].values()}, {flow})
+                    if preview:
+                        self.assertFalse(exchanges)
+                        self.assertEqual(record["attempts"], [])
+                        self.assertTrue((path / record["file"]).read_bytes())
+                        continue
+                    self.assertEqual([a["validation_status"] for a in record["attempts"]], ["rejected", "accepted"])
+                    saved = [((path / a["prompt_file"]).read_bytes(), (path / a["response_file"]).read_bytes())
+                             for a in record["attempts"]]
+                    self.assertEqual(saved, [(p.encode(), r.encode()) for p, r in exchanges[record["task_id"]]])
 
     def test_full_mocked_collect_analyze_workflow_retries_and_publishes(self):
         api = PaginatedFixtureApi(self.fixture, page_size=2)

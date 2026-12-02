@@ -769,7 +769,15 @@ class ApiAgentRunner:
             request.prompt,
             self.limits.token_encoding if self.limits else None,
         )
+        diagnostics = agent_diagnostics.current_session()
         if self.limits and input_tokens > self.limits.maximum_input_tokens:
+            if diagnostics is not None:
+                diagnostics.record_input_limit(
+                    task_id=request.task_id,
+                    stage=request.metadata.get("stage") or "analysis",
+                    actual_prompt_tokens=input_tokens,
+                    maximum_input_tokens=self.limits.maximum_input_tokens,
+                )
             raise RuntimeError(
                 "Agent prompt exceeds maximum input tokens "
                 f"({input_tokens} > {self.limits.maximum_input_tokens})."
@@ -782,7 +790,6 @@ class ApiAgentRunner:
             output_token_limit is not None
             and capabilities.request_output_token_limit
         )
-        diagnostics = agent_diagnostics.current_session()
         if diagnostics is not None:
             diagnostics.record_request(
                 request,

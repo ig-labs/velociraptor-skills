@@ -1,4 +1,4 @@
-"""Explicit, bounded export of chunk prompts and responses for inspection."""
+"""Opt-in export of evidence-review chunk prompts and responses."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
 
-from vraptor.artifacts.persistence import authorize_persistence
+from vraptor.artifacts.persistence import PersistencePolicyError, authorize_persistence
 from vraptor.analyze.limits import MAX_CORRECTION_ATTEMPTS
 
 _active: ContextVar[PromptDump | None] = ContextVar("chunk_prompt_dump", default=None)
@@ -26,13 +26,17 @@ _failed: ContextVar[FailedChunkEvidence | None] = ContextVar(
 )
 
 
+class PromptCaptureError(OSError):
+    """An explicitly requested export could not be written."""
+
+
 def _write_new(path: Path, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
 
 
-def _new_debug_directory(case_dir: Path, name: str) -> Path:
+def new_debug_directory(case_dir: Path, name: str) -> Path:
     root = case_dir.resolve()
     for part in ("debug", name):
         root = root / part
@@ -46,19 +50,23 @@ def _new_debug_directory(case_dir: Path, name: str) -> Path:
 class PromptDump:
     """One shared limit across all artifacts and asynchronous tasks in a command."""
 
-    def __init__(self, case_dir: Path, limit: int):
-        if limit < 0:
+    def __init__(self, case_dir: Path, limit: int | None):
+        if limit is not None and limit < 0:
             raise ValueError("chunk prompt limit must not be negative")
         self.case_dir = case_dir
         self.limit = limit
+        self.rendered_count = 0
         self.directory: Path | None = None
         self.records: list[dict[str, Any]] = []
-        self._unbound_count = 0
+        self.autoruns: dict[str, Any] | None = None
+        self.failed_evidence: FailedChunkEvidence | None = None
         self._lock = threading.Lock()
 
-    def capture(self, prompt: str, plan: dict, chunk: dict, csv_evidence: str) -> None:
+    def capture(self, prompt: str, plan: dict, chunk: dict, csv_evidence: str,
+                *, task_id: str | None = None) -> int | None:
         with self._lock:
-            if len(self.records) >= self.limit:
+            self.rendered_count += 1
+            if self.limit is not None and len(self.records) >= self.limit:
                 return
             # Resolve only the sources present in this chunk, not the entire run.
             refs = [
@@ -70,46 +78,41 @@ class PromptDump:
                 for key, value in (plan.get("source_aliases") or {}).items()
                 if value.get("alias") in aliases
             }
-            authorization = authorize_persistence(
-                "interoperability_export",
-                source_ids=sources,
-                raw_rows=True,
-                explicit_export=True,
-                bounded=True,
-            )
-            if self.directory is None:
-                self.directory = _new_debug_directory(self.case_dir, "chunk-prompts")
-            name = f"chunk-{len(self.records) + 1:03d}.prompt.txt"
-            data = prompt.encode("utf-8")
-            record = {
-                "file": name,
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "bytes": len(data),
+            return self._save_prompt(prompt, {
+                **({"task_id": task_id} if task_id is not None else {}),
                 "artifact": chunk["artifact"],
                 "request_id": plan["request_id"],
+                "stage": "chunk",
                 "chunk_index": chunk["task_chunk_index"],
                 "chunk_count": chunk["task_chunk_count"],
                 "row_count": len(refs),
                 "first_reference": refs[0] if refs else "",
                 "last_reference": refs[-1] if refs else "",
                 "source_aliases": sources,
-                "persistence": authorization,
-                "attempts": [],
-            }
-            _write_new(self.directory / name, data)
-            self.records.append(record)
-            self._unbound_count += 1
+            }, sources)
 
-    def track_task(self, task: Any) -> int | None:
+    def _save_prompt(self, prompt: str, fields: dict, sources) -> int:
+        authorization = authorize_persistence(
+            "interoperability_export", source_ids=sources,
+            raw_rows=True, explicit_export=True, bounded=True,
+        )
+        if self.directory is None:
+            self.directory = new_debug_directory(self.case_dir, "chunk-prompts")
+        index = len(self.records)
+        name = f"chunk-{index + 1:03d}.prompt.txt"
+        data = prompt.encode("utf-8")
+        _write_new(self.directory / name, data)
+        self.records.append({
+            **fields, "file": name, "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data), "persistence": authorization, "attempts": [],
+        })
+        return index
+
+    def capture_part(self, prompt: str, fields: dict, source_ids: list[str]) -> int | None:
         with self._lock:
-            if not self._unbound_count:
-                return None
-            fingerprint = hashlib.sha256(task.prompt.encode("utf-8")).hexdigest()
-            for index, record in enumerate(self.records):
-                if record["sha256"] == fingerprint and "task_id" not in record:
-                    record["task_id"] = task.task_id
-                    self._unbound_count -= 1
-                    return index
+            self.rendered_count += 1
+            if self.limit is None or len(self.records) < self.limit:
+                return self._save_prompt(prompt, fields, source_ids)
         return None
 
     def response(
@@ -167,14 +170,18 @@ class PromptDump:
 
     def summary(self) -> dict[str, Any]:
         return {
-            "requested_limit": self.limit,
+            "requested_limit": 0 if self.limit is None else self.limit,
+            "capture_all": self.limit is None,
+            "rendered_count": self.rendered_count,
             "saved_count": len(self.records),
+            "attempt_count": sum(len(record["attempts"]) for record in self.records),
             "response_count": sum(
                 bool(attempt["response_file"])
                 for record in self.records
                 for attempt in record["attempts"]
             ),
             "directory": str(self.directory) if self.directory else "",
+            **({"autoruns": self.autoruns} if self.autoruns else {}),
         }
 
     def finish(self) -> None:
@@ -182,7 +189,7 @@ class PromptDump:
             manifest = {
                 "schema_version": 2,
                 **self.summary(),
-                "capture_stage": "rendered_chunk_prompt",
+                "capture_stage": "autoruns_part" if self.autoruns else "rendered_chunk_prompt",
                 "note": "Raw responses are untrusted model output. Rendering or response capture does not prove completed review.",
                 "prompts": self.records,
             }
@@ -190,14 +197,17 @@ class PromptDump:
                 self.directory / "manifest.json",
                 (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
             )
-        if self.limit:
+        if self.limit != 0:
+            selection = "all requested" if self.limit is None else f"limit {self.limit}"
+            count = (autoruns_count(self.records, self.autoruns) if self.autoruns
+                     else f"{len(self.records)}/{self.rendered_count} rendered chunks")
             print(
-                f"Chunk prompt debug: saved {len(self.records)}/{self.limit} prompts, "
+                f"Chunk prompt debug: saved {count} ({selection}), "
                 f"{self.summary()['response_count']} responses"
                 + (
                     f" in {self.directory}"
                     if self.directory
-                    else " (no chunk prompts rendered)"
+                    else " (no prompt files)"
                 ),
                 file=sys.stderr,
                 flush=True,
@@ -211,6 +221,7 @@ class FailedChunkEvidence:
         self.case_dir = case_dir
         self.directory: Path | None = None
         self.records: list[dict[str, Any]] = []
+        self.autoruns: dict[str, Any] | None = None
         self._lock = threading.Lock()
 
     def save(
@@ -220,6 +231,7 @@ class FailedChunkEvidence:
         prompts: list[str],
         record: dict[str, Any],
         source_ids: list[str],
+        part: dict | None = None,
     ) -> dict[str, Any]:
         authorization = authorize_persistence(
             "interoperability_export",
@@ -230,7 +242,7 @@ class FailedChunkEvidence:
         )
         with self._lock:
             if self.directory is None:
-                self.directory = _new_debug_directory(self.case_dir, "failed-chunks")
+                self.directory = new_debug_directory(self.case_dir, "failed-chunks")
             prefix = f"failed-{len(self.records) + 1:03d}"
             files: list[dict[str, Any]] = []
             history = list(record.get("attempt_history") or [])
@@ -238,10 +250,10 @@ class FailedChunkEvidence:
                 item = dict(history[attempt - 1]) if attempt <= len(history) else {}
                 for kind, text in (
                     ("prompt", prompt),
-                    ("response", str(dict(item.get("run") or {}).get("output") or "")),
+                    ("response", dict(item.get("run") or {}).get("output")),
                     ("error", str(item.get("error") or "")),
                 ):
-                    if not text:
+                    if not text and not (part and kind == "response" and text == ""):
                         continue
                     name = f"{prefix}.attempt-{attempt:03d}.{kind}.txt"
                     data = text.encode("utf-8")
@@ -256,8 +268,19 @@ class FailedChunkEvidence:
                         }
                     )
             reference = {"directory": str(self.directory), "files": files}
-            self.records.append({"key": key, **reference, "persistence": authorization})
+            entry = {"key": key, **reference, "persistence": authorization}
+            if part:
+                entry.update(part=part, attempts=[
+                    {"attempt": attempt, "runner_status": item["runner_status"],
+                     "validation_status": item["validation_status"]}
+                    for attempt, item in enumerate(history, 1)
+                ])
+            self.records.append(entry)
             return reference
+
+    def summary(self) -> dict[str, Any]:
+        return {"saved_count": len(self.records), "directory": str(self.directory or ""),
+                **({"autoruns": self.autoruns} if self.autoruns else {})}
 
     def finish(self) -> None:
         if self.directory is not None:
@@ -266,25 +289,71 @@ class FailedChunkEvidence:
                 "capture_stage": "failed_chunk",
                 "note": "Raw responses are untrusted model output. Prompts contain evidence rows.",
                 "chunks": self.records,
+                **(self.summary() if self.autoruns else {}),
             }
             _write_new(
                 self.directory / "manifest.json",
                 (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
             )
-            print(
-                f"Failed chunk evidence: saved {len(self.records)} chunks in {self.directory}",
-                file=sys.stderr,
-                flush=True,
-            )
+        if self.directory or self.autoruns:
+            count = (autoruns_count(self.records, self.autoruns) if self.autoruns
+                     else f"{len(self.records)} chunks")
+            location = f" in {self.directory}" if self.directory else ""
+            print(f"Failed chunk evidence: saved {count}{location}", file=sys.stderr, flush=True)
+
+
+def autoruns_count(records: list, scope: dict) -> str:
+    total = scope["total_parts"]
+    denominator = str(total) if total is not None else f"unknown ({scope['started_parts']} started)"
+    return f"{len(records)}/{denominator} Autoruns parts, cache {scope['cache_status']}"
+
+
+class AutorunsCapture:
+    """Attach one streaming classification's source and part counts to its exports."""
+
+    def __init__(self, scope: dict, dump: PromptDump | None, failed: FailedChunkEvidence | None):
+        self.scope = scope
+        self.dump = dump
+        self.failed = failed
+        self.source_ids = [f"hunt:{scope['hunt_id']}", f"artifact:{scope['artifact']}"]
+        for writer in (dump, failed):
+            if writer is not None:
+                writer.autoruns = scope
+
+    def start_part(self, prompt: str, fields: dict) -> int | None:
+        self.scope["started_parts"] += 1
+        if self.dump:
+            return self.dump.capture_part(prompt, fields, self.source_ids)
+        return None
+
+
+def autoruns_capture(**scope) -> AutorunsCapture | None:
+    dump, failed = _active.get(), _failed.get()
+    if dump is None and failed is None:
+        return None
+    return AutorunsCapture(dict(scope, started_parts=0), dump, failed)
+
+
+def capture_part(prompt: str, *, fields: dict, source_ids: list[str]) -> int | None:
+    """Reserve a slot for a native review part with its authoritative sources."""
+    dump = _active.get()
+    if dump is None or not source_ids:
+        return None
+    try:
+        return dump.capture_part(prompt, fields, source_ids)
+    except (OSError, ValueError, PersistencePolicyError) as exc:
+        raise PromptCaptureError(str(exc)) from exc
 
 
 @contextmanager
 def session(
-    case_dir: Path, limit: int = 0, *, keep_failed: bool = False,
+    case_dir: Path, limit: int | None = 0, *, keep_failed: bool = False,
 ) -> Iterator[PromptDump]:
+    """Use zero for a disabled writer and None for an explicitly uncapped run."""
     dump = PromptDump(case_dir, limit)
     evidence = FailedChunkEvidence(case_dir) if keep_failed else None
-    token = _active.set(dump if limit else None)
+    dump.failed_evidence = evidence
+    token = _active.set(dump if limit != 0 else None)
     failed_token = _failed.set(evidence)
     try:
         yield dump
@@ -303,19 +372,17 @@ def capture_failed_chunk(
     evidence = _failed.get()
     if evidence is None:
         return None
-    return evidence.save(key=key, prompts=prompts, record=record, source_ids=source_ids)
+    try:
+        return evidence.save(key=key, prompts=prompts, record=record, source_ids=source_ids)
+    except (OSError, ValueError, PersistencePolicyError) as exc:
+        raise PromptCaptureError(str(exc)) from exc
 
 
-def capture(prompt: str, *, plan: dict, chunk: dict, csv_evidence: str) -> None:
+def capture(prompt: str, *, plan: dict, chunk: dict, csv_evidence: str,
+            task_id: str | None = None) -> int | None:
     dump = _active.get()
     if dump is not None:
-        dump.capture(prompt, plan, chunk, csv_evidence)
-
-
-def track_task(task: Any) -> int | None:
-    dump = _active.get()
-    if dump is not None and task.metadata.get("stage") == "chunk":
-        return dump.track_task(task)
+        return dump.capture(prompt, plan, chunk, csv_evidence, task_id=task_id)
     return None
 
 
@@ -329,7 +396,10 @@ def response(
 ) -> None:
     dump = _active.get()
     if dump is not None and index is not None:
-        dump.response(index, attempt, prompt, output, status)
+        try:
+            dump.response(index, attempt, prompt, output, status)
+        except (OSError, ValueError) as exc:
+            raise PromptCaptureError(str(exc)) from exc
 
 
 def validation(index: int | None, attempt: int, status: str) -> None:

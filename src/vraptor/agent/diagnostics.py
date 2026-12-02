@@ -50,7 +50,7 @@ def _safe_identifier(value: Any) -> str:
 
 
 def _safe_error_text(value: Any) -> str:
-    """Retain normalized provider errors while rejecting obvious payload text."""
+    """Normalize exception text before fingerprinting a failed stage."""
 
     text = " ".join(str(value or "").split())[:MAX_TEXT_CHARS]
     if not text:
@@ -96,7 +96,6 @@ def _mapping(value: Any) -> dict[str, Any]:
             "status",
             "elapsed_seconds",
             "attempt_count",
-            "error",
             "error_classification",
             "provider_status",
             "provider_error_code",
@@ -212,6 +211,25 @@ class DebugSession(AbstractContextManager["DebugSession"]):
         with _REGISTRY_LOCK:
             if _SESSIONS_BY_PATH.get(self.path) is self:
                 _SESSIONS_BY_PATH.pop(self.path, None)
+
+    def record_input_limit(
+        self, *, task_id: str, stage: str, actual_prompt_tokens: int, maximum_input_tokens: int
+    ) -> None:
+        """Record a local budget rejection before any provider attempt exists."""
+        with self.lock:
+            failures = self.payload.setdefault("local_input_limit_failures", [])
+            if len(failures) < MAX_VALIDATION_FAILURES:
+                failures.append({
+                    "task_id": _safe_identifier(task_id),
+                    "stage": _safe_identifier(stage),
+                    "actual_prompt_tokens": actual_prompt_tokens,
+                    "maximum_input_tokens": maximum_input_tokens,
+                })
+            else:
+                self.payload["local_input_limit_failures_truncated"] = (
+                    self.payload.get("local_input_limit_failures_truncated", 0) + 1
+                )
+            self.flush()
 
     def record_request(
         self,
@@ -383,9 +401,6 @@ class DebugSession(AbstractContextManager["DebugSession"]):
             request_id = _safe_identifier(raw.get("request_id"))
             if request_id:
                 record["provider_request_id"] = request_id
-            error = _safe_error_text(raw.get("error"))
-            if error:
-                record["error"] = error
             self.flush()
 
     def record_stage(self, name: str, *, status: str, **metadata: Any) -> None:
@@ -505,6 +520,14 @@ class DebugSession(AbstractContextManager["DebugSession"]):
     def flush(self) -> None:
         with self.lock:
             payload = self._render()
+            local_failures = payload.get("local_input_limit_failures")
+            while local_failures and len(
+                (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            ) > MAX_FILE_BYTES:
+                local_failures.pop()
+                payload["local_input_limit_failures_truncated"] = (
+                    payload.get("local_input_limit_failures_truncated", 0) + 1
+                )
             while payload["provider_attempts"] and len(
                 (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
             ) > MAX_FILE_BYTES:

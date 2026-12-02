@@ -104,6 +104,54 @@ def test_missing_config_does_not_trigger_ssh_or_slack(workstation, monkeypatch):
     assert saved(workstation)["status"] == "needs_attention"
 
 
+@pytest.mark.parametrize("mode", ["live-remote", "remote-deaddisk"])
+def test_required_catalog_uses_operational_org_and_rechecks_on_resume(workstation, monkeypatch, mode):
+    from unittest.mock import MagicMock
+
+    api = workstation / "operational.yaml"
+    client = MagicMock()
+    query = client.return_value.__enter__.return_value.query
+    query.side_effect = [[], RuntimeError("sensitive native diagnostic"), [{"unexpected": "row"}],
+                         [{"name": "DetectRaptor.Windows.Example"}]]
+    monkeypatch.setattr(readiness, "VeloApiClient", client)
+    monkeypatch.setattr(setup, "_acquire", Mock())
+    def verified(args, *unused, **kwargs):
+        return {**ready(args), "server": {"org_id": "O.selected"}, "readiness": {"server_reachable": True}}
+    monkeypatch.setattr(readiness, "command_live_remote", verified)
+    monkeypatch.setattr(readiness, "verify_mapped_readiness", verified)
+    monkeypatch.setattr(readiness, "validate_api_client_security", Mock())
+    monkeypatch.setattr(lifecycle, "ensure_mapping", Mock(return_value={}))
+    flags = []
+    if mode == "remote-deaddisk":
+        evidence = workstation / "disk.E01"
+        evidence.touch()
+        flags = ["--evidence-path", str(evidence)]
+    assert invoke(workstation, "start", "--mode", mode, "--org-id", "O.selected",
+                  "--api-client", str(api), "--require-detectraptor", *flags) == 1
+    result = saved(workstation)
+    check = result["readiness"]["detectraptor"]
+    assert check["status"] == "bootstrap_required" and check["artifact_count"] == 0 and check["checked_at"]
+    assert result["status"] == "needs_attention" and "Server.Import.Extras" in result["next_step_hint"]
+    assert invoke(workstation, "status") == 0
+    query.assert_called_once()
+    for error in ("RuntimeError", "invalid_catalog_row"):
+        assert invoke(workstation, "resume") == 1
+        result = saved(workstation)
+        check = result["readiness"]["detectraptor"]
+        assert result["status"] == "needs_attention" and check["status"] == "query_failed"
+        assert check["error_type"] == error and "artifact_count" not in check
+        assert "Server.Import.Extras" not in result["next_step_hint"] and "sensitive" not in str(result)
+    assert invoke(workstation, "resume") == 0
+    result = saved(workstation)
+    check = result["readiness"]["detectraptor"]
+    assert result["status"] == "ready" and check["status"] == "verified"
+    assert check["artifact_count"] == 1 and check["org_id"] == "O.selected"
+    assert client.call_count == query.call_count == 4
+    assert all(call.args == (api,) and call.kwargs == {"org_id": "O.selected"} for call in client.call_args_list)
+    assert all(call.args == ("SELECT name FROM artifact_definitions() WHERE name =~ '^DetectRaptor[.]'",)
+               for call in query.call_args_list)
+
+
 def test_start_and_resume_print_ai_setup_note_without_running_wizard(workstation, monkeypatch, capsys):
     from vraptor.agent import manage
     import shlex

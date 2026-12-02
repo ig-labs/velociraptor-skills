@@ -81,12 +81,11 @@ deterministic preparation without an AI assessment; follow the
 [synthesis contract](../../docs/reference/analysis-synthesis.md) for saved-summary execution and
 specialized-path limits.
 
-For explicitly requested inspection of standard streamed chunk prompts, use
-`--debug-chunk-prompts [N]` (one when enabled without a count). It exports
-evidence-bearing prompts and their returned AI responses/correction retries
-outside the analysis tree, separately from metadata-only `--debug`; see the
-[prompt export contract](../../docs/reference/chunk-prompt-debug.md)
-for supported paths and zero-capture cases.
+Use `--debug-chunk-prompts 0` for every rendered part across selected hunts,
+including DetectRaptor and Autoruns, with responses and retries. A positive N
+captures the first N parts. The flag alone captures one.
+For a cached Autoruns profile add `--fresh-autoruns-review` to preserve saved hunt
+files. For provider errors and local input limits, see [`--debug` diagnostics](../../docs/reference/chunk-prompt-debug.md).
 
 **AI analyst settings:** inspect with `vraptor ai config` and `vraptor ai doctor`; run-only overrides include `--model`, `--reasoning-effort`, `--execution-profile`, `--ai-config-file`, `--max-input-tokens` and `--max-output-tokens` ([full list](../../docs/model-execution.md#analysis-model-overrides)). Setup: [AI analyst configuration](../velociraptor-engagement-setup/references/configuration.md#ai-analyst-configuration). Budgets and execution: [model execution](../../docs/model-execution.md).
 

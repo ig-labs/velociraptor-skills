@@ -68,7 +68,7 @@ its optional AI handoff; setting flags such as `--case-root` make targeted
 updates without the wizard. Configuration writes settings only: it does not
 connect, fetch credentials, provision accounts or start resources. Inspect
 effective values and their sources with `vraptor setup show --server-profile NAME`
-or `vraptor config`, and analyst settings with `vraptor ai config`;
+or `vraptor config`, and analyst settings with `vraptor ai config -v` (equivalent to `--format json`);
 environment/dotenv overrides can mask saved TOML. Configure `api_user` or pass
 `--api-user` before fetching or provisioning API credentials. Infrastructure
 setup does not require AI credentials. Writable investigation, runtime and

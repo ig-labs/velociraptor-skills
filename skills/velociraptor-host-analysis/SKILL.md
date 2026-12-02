@@ -151,13 +151,19 @@ validated candidates. See [final-review.md](references/final-review.md).
 
 **AI analyst settings:** inspect with `vraptor ai config` and `vraptor ai doctor`; run-only overrides include `--model`, `--reasoning-effort`, `--execution-profile`, `--ai-config-file`, `--max-input-tokens` and `--max-output-tokens` ([full list](../../docs/model-execution.md#analysis-model-overrides)). Setup: [AI analyst configuration](../velociraptor-engagement-setup/references/configuration.md#ai-analyst-configuration). Budgets and execution: [model execution](../../docs/model-execution.md).
 
+Custom Codex provider IDs with `base_url` and `wire_api = "responses"` use
+the OpenAI adapter; display labels do not select adapters. Reserved `azure`
+and `azure_openai` IDs retain the Azure adapter and `/openai/v1/` endpoint
+normalization. Inspect the effective route with `vraptor ai config` before
+analysis; see [model execution](../../docs/model-execution.md) for routing details.
+
 Inspect the effective model, endpoint and provenance before analysis. Model
 selection is independent of artifact profiles, and analysis limits resolve once
 per host operation. Artifact profiles use `analysis_routes`; code owns the
 route-to-task mapping and accepts only `high-volume`, `reasoning`, and
 `synthesis`.
 
-For diagnosis, `--debug` writes schema-2 bounded, value-free `analysis/host-analysis-validation-debug.json`. It covers every collection type and explicit artifact run; records provider/model/protocol selection and provenance, request-option presence, timing, usage, retries, safe HTTP status/error metadata, validation failures, and synthesis status; and excludes prompts, model output, raw provider payloads, stderr, runtime files, raw rows, and evidence values.
+For diagnosis, `--debug` writes schema-2 bounded, value-free `analysis/host-analysis-validation-debug.json`. It covers every collection type and explicit artifact run; records provider/model/protocol selection and provenance, request-option presence, timing, usage, retries, HTTP status, error classification, provider request ID, validation failures, and synthesis status; and excludes prompts, model output, raw provider payloads, stderr, runtime files, raw rows, and evidence values.
 
 Each terminal result component uses profile-projected, repeatable 100,000-row `source()` windows with 5,000-row packets, 32 MiB logical segment bounds, guarded 20,000-row promotion, and one-row size fallback.
 Transport cannot alter request-wide `Sxxxx-R<number>` identities: aliases bind request, organization, client, Flow, artifact, and component; suffixes are actual component rows. Multi-component Flows get separate monotonic aliases; old local references/state rebuild from authoritative saved Flows.
@@ -245,11 +251,10 @@ Each terminal artifact gets one atomically replaced Markdown summary and a match
 terminal component in `host-analysis-state.json`: `complete` or `failed`. A usable
 result with coverage loss keeps `result_status: complete_with_failures` inside the
 component. Prompts, CSV, detailed task/chunk records, analyst files, provider events,
-and `.api-runtime` are transient by default. Explicit `--debug-chunk-prompts [N]`
-exports up to N standard chunk prompts (one when enabled without a count),
-including evidence, and their raw responses/correction retries under the case
-debug directory. Host `--skip-ai` saves prompts only and supports
-this inspection without model calls. Follow the shared
+and `.api-runtime` are transient by default. Use `--debug-chunk-prompts 0` to
+export every rendered chunk to the case debug directory, including its evidence,
+raw responses and correction retries. A positive N exports the first N chunks.
+The flag alone exports one. Host `--skip-ai` saves prompts only. Follow the shared
 [prompt export contract](../../docs/reference/chunk-prompt-debug.md).
 Queued/running
 status is in-memory only. A failed component does not block sibling artifacts and
@@ -283,6 +288,7 @@ The report is question-first:
 
 See [report-contract.md](references/report-contract.md).
 ## Failure behavior
+- Provider-resolution errors happen before collection; resolve the effective provider route before continuing and do not report them as Velociraptor collection failures.
 - Stop if the configured read-only analyst runner is unavailable.
 - Mark failed collection or analysis tasks as coverage failures.
 - Use the configured validation-correction budget (two extra attempts by default),

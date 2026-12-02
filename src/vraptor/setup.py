@@ -21,10 +21,11 @@ MODES = {"live-remote": "live_remote", "remote-deaddisk": "remote_dead_disk",
 SAVED = ("mode", "engagement_id", "case_root", "server_profile", "api_client",
          "client_config", "evidence_path", "hostname", "client_id", "host_label",
          "exclude_host_label", "environment_only_ok", "workspace", "velociraptor_bin",
-         "api_role_profile", "org_id", "local_server_workspace", "local_server_options", "mapping_id", "evidence_type")
+         "api_role_profile", "org_id", "local_server_workspace", "local_server_options", "mapping_id", "evidence_type",
+         "require_detectraptor")
 SHARED = ("mode", "engagement_id", "case_root", "server_profile", "api_client",
           "client_config", "velociraptor_bin", "api_role_profile", "org_id",
-          "local_server_workspace", "local_server_options")
+          "local_server_workspace", "local_server_options", "require_detectraptor")
 LIVE_SCOPE = ("hostname", "client_id", "host_label", "exclude_host_label", "environment_only_ok")
 EVIDENCE_PROMPT = "Windows image, mounted Windows directory, or Windows Velociraptor collection folder or ZIP"
 
@@ -106,6 +107,10 @@ def parser():
     result.add_argument("action", choices=("start", "resume", "status", "stop"))
     result.add_argument("--id", "--engagement-id", "--investigation-id", dest="engagement_id")
     result.add_argument("--mode", choices=tuple(MODES))
+    result.add_argument("--require-detectraptor", action="store_true", default=None,
+                        help="Verify the DetectRaptor catalog before marking setup ready.")
+    result.add_argument("--discovery-origin", type=json.loads, metavar="JSON",
+                        help="Record the setup adapter's original server discovery metadata.")
     result.add_argument("--mapping-id", help="Stable host mapping name within a shared investigation")
     from .export_mapping import TYPES
     result.add_argument("--evidence-type", choices=TYPES)
@@ -350,6 +355,8 @@ def start(args, snapshot, previous, state_path, *, records=None):
     intent = {name: getattr(args, name, None) for name in SAVED}
     preparing = {**previous, "engagement_id": args.engagement_id, "status": "preparing",
                  "mode": MODES[args.mode], "connection": {"server_profile": args.server_profile}, "setup": intent}
+    if getattr(args, "discovery_origin", None) is not None:
+        preparing["discovery_origin"] = args.discovery_origin
     publish_setup(state_path, preparing, args.mapping_id, records)
     try:
         if local_workspace:
@@ -371,8 +378,23 @@ def start(args, snapshot, previous, state_path, *, records=None):
                                                Path(args.workspace), args.velociraptor_bin, hostname=args.hostname,
                                                evidence_type=args.evidence_type)
             payload = readiness.verify_mapped_readiness(args, mapping, Path(args.api_client), mode=MODES[args.mode])
+        if "discovery_origin" in preparing:
+            payload["discovery_origin"] = preparing["discovery_origin"]
         payload["setup"] = {name: getattr(args, name, None) for name in SAVED}
-        readiness.publish_mapped_system_state(args, payload)
+        if getattr(args, "require_detectraptor", None):
+            catalog = readiness.check_detectraptor(Path(args.api_client), payload["server"]["org_id"])
+            payload["readiness"]["detectraptor"] = catalog
+            if catalog["status"] != "verified":
+                payload["status"] = "needs_attention"
+                payload["next_step_hint"] = (
+                    "Complete the DetectRaptor bootstrap procedure for this server and organization "
+                    "using Server.Import.Extras, then resume setup."
+                    if catalog["status"] == "bootstrap_required" else
+                    "The DetectRaptor catalog query failed. Check catalog access for the selected API identity "
+                    "and organization, then resume setup."
+                )
+        if payload["status"] == "ready":
+            readiness.publish_mapped_system_state(args, payload)
         publish_setup(state_path, payload, args.mapping_id, records)
         return {**payload, "engagement_state_file": str(state_path)}
     except (OSError, ValueError, RuntimeError):
@@ -409,6 +431,14 @@ def main(argv=None):
     with investigation_lock(directory):
         case = readiness_state.load(state_path) if state_path.exists() else {}
         previous = select_mapping(args, case)
+        origin = case.get("discovery_origin")
+        if args.discovery_origin is not None:
+            if not isinstance(args.discovery_origin, dict) or args.discovery_origin.get("server_profile") != args.server_profile:
+                raise ValueError("Discovery origin must identify the selected server profile.")
+            if origin is not None and args.discovery_origin != origin:
+                raise ValueError("Existing investigation has a different discovery origin.")
+            origin = args.discovery_origin
+        args.discovery_origin = origin
         records = mapping_records(case) if args.mapping_id else None
         replace_live_scope = args.mode == "live-remote" and any(
             getattr(args, name, None) for name in LIVE_SCOPE)
@@ -444,6 +474,8 @@ def main(argv=None):
                     if not (uninitialized and args.stop_server and server_path):
                         lifecycle.stop_mapping(Path(mapping_path))
                     previous["status"] = "stopped"
+                    if origin is not None:
+                        previous["discovery_origin"] = origin
                     publish_setup(state_path, previous, args.mapping_id, records)
                     if args.stop_server and server_path:
                         lifecycle.stop_local_server(Path(server_path))
@@ -453,5 +485,7 @@ def main(argv=None):
                           "local_server": lifecycle.local_server_status(Path(server_path)) if server_path else None}
     print(json.dumps(result, indent=2))
     if args.action in {"start", "resume"}:
+        if result["status"] != "ready":
+            return 1
         print(settings.analyst_setup_next_step(args.settings_file), file=sys.stderr)
     return 0

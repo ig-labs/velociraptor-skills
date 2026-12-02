@@ -19,11 +19,14 @@ from unittest import mock
 import grpc
 
 from vraptor.analyze import limits as analysis_limits
+from vraptor.analyze import prompt_debug
+from vraptor.agent import runtime as agent_runtime
 from vraptor.agent.config import ResolvedAgentExecution
 from vraptor.agent.config import ResolvedAgentRoute
 from vraptor.agent.runtime import AgentRequest
 from vraptor.agent.runtime import AgentResult
 from vraptor.agent.runtime import AgentRuntimeLimits
+from vraptor.common.token_budget import estimate_tokens
 from vraptor.analyze import time_scope as analysis_time_scope
 from vraptor.analyze import host as collection_analysis
 from vraptor.analyze import flow as flow_analysis
@@ -1348,6 +1351,60 @@ class FlowAnalysisTest(unittest.TestCase):
             "detectraptor_stack_census",
             [item["type"] for item in api.result_queries],
         )
+
+    def test_detectraptor_prompt_limit_spans_direct_and_exact_stack_partitions(self):
+        from vraptor.analyze.cli_arguments import prompt_capture_limit
+        from vraptor.hunt import command as hunt
+
+        artifact = flow_analysis_runtime.DETECTRAPTOR_EVTX_ARTIFACT
+        rows = [{"Detection": {"Name": "rare"}, "Message": "direct event"}] + [
+            {"Detection": {"Name": "common"}, "Message": "repeated event"}
+        ] * 1_100
+        output = "RESULT\tno_reportable_findings\nEND\n"
+        for limit, expected in ((1, 1), (5, 2), (0, 2)):
+            api = FakeFlowApi(
+                [flow_row("C.1", "F.1", artifact=artifact)], {("C.1", "F.1"): rows},
+            )
+            prompts = []
+
+            def execute(task, **_kwargs):
+                prompts.append(task.prompt)
+                return AgentResult(task_id=task.task_id, status="succeeded", output=output,
+                                   output_file="", events_file="", manifest_file="", elapsed_seconds=0)
+
+            runner = SimpleNamespace(run=execute, close=lambda: None)
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as temp:
+                case = Path(temp)
+                args = hunt.parse_args([
+                    "analyze", "--id", "IR1", "--hunt-id", "H.1", "--artifact", artifact,
+                    "--debug-chunk-prompts", str(limit),
+                ])
+                with prompt_debug.session(case, prompt_capture_limit(args)) as dump, mock.patch.object(
+                    flow_analysis_coordinator, "create_agent_runner", return_value=runner,
+                ):
+                    result = self.run_analysis(
+                        api, case / "hunts" / "H.1", artifact=artifact,
+                        streaming=flow_analysis_coordinator.execute_streaming_chunks_async,
+                    )
+                modes = {part["mode"] for part in result["detectraptor_stack"]["partitions"]}
+                self.assertEqual(modes, {"direct", "exact_stack"})
+                self.assertEqual(len(prompts), 2)
+                manifest = json.loads((dump.directory / "manifest.json").read_text())
+                self.assertEqual(manifest["requested_limit"], limit)
+                if limit == 0:
+                    self.assertTrue(manifest["capture_all"])
+                    self.assertCountEqual(
+                        [(dump.directory / record["file"]).read_text() for record in manifest["prompts"]],
+                        prompts,
+                    )
+                self.assertEqual((manifest["saved_count"], manifest["response_count"]), (expected, expected))
+                for record in manifest["prompts"]:
+                    source, = record["source_aliases"].values()
+                    self.assertEqual((source["hunt_id"], source["artifact"]), ("H.1", artifact))
+                    self.assertIn((dump.directory / record["file"]).read_text(), prompts)
+                    reply, = record["attempts"]
+                    self.assertEqual(reply["validation_status"], "accepted")
+                    self.assertEqual((dump.directory / reply["response_file"]).read_bytes(), output.encode())
 
     def test_exact_stack_uses_normal_csv_and_hydrates_reportable_groups(self):
         artifact = flow_analysis_runtime.DETECTRAPTOR_EVTX_ARTIFACT
@@ -3819,6 +3876,71 @@ class FlowAnalysisTest(unittest.TestCase):
         self.assertEqual(accepted_state["checkpoint"]["generation"], 2)
         self.assertEqual(accepted_state["inventory"]["last_successful_check_at"], api.cutoff)
 
+    def test_hunt_local_input_limit_debug_records_rendered_prompt_budget(self):
+        from tests.test_agent_diagnostics import FakeAdapter
+
+        private_value = "Private synthetic row in an oversized prompt"
+        adapter = FakeAdapter(self.spec(), AssertionError("unexpected provider call"))
+        limits = replace(TEST_LIMITS.runtime_limits(), maximum_input_tokens=1)
+        runner = agent_runtime.ApiAgentRunner(adapter, limits=limits, persist_runtime_files=False)
+        api = FakeFlowApi([flow_row("C.1", "F.1")], {("C.1", "F.1"): [{"Value": private_value}]})
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            flow_analysis_coordinator, "create_agent_runner", return_value=runner,
+        ), mock.patch.object(runner, "run", wraps=runner.run) as run:
+            with self.assertRaisesRegex(RuntimeError, "Hunt analysis failed closed"):
+                self.run_analysis(
+                    api, Path(directory), debug_validation=True,
+                    streaming=flow_analysis_coordinator.execute_streaming_chunks_async,
+                )
+            path = Path(directory) / "analysis" / flow_analysis_coordinator.VALIDATION_DEBUG_FILENAME
+            text = path.read_text()
+
+        run.assert_awaited_once()
+        prompt = run.call_args.args[0].prompt
+        self.assertIn(private_value, prompt)
+        self.assertIsNone(adapter.last_request)
+        debug = json.loads(text)
+        self.assertEqual(debug["requests"], [])
+        self.assertEqual(debug["provider_attempts"], [])
+        failure, = debug["attempt_failures"]
+        self.assertEqual(failure["failure_type"], "input_limit")
+        budget, = debug["local_input_limit_failures"]
+        self.assertEqual(budget["task_id"], run.call_args.args[0].task_id)
+        self.assertEqual(budget["stage"], run.call_args.args[0].metadata["stage"])
+        self.assertEqual(budget["actual_prompt_tokens"], estimate_tokens(prompt, limits.token_encoding))
+        self.assertEqual(budget["maximum_input_tokens"], limits.maximum_input_tokens)
+        self.assertGreater(budget["actual_prompt_tokens"], budget["maximum_input_tokens"])
+        self.assertNotIn(private_value, text)
+
+    def test_hunt_provider_failure_debug_preserves_structured_fields(self):
+        from tests.test_agent_diagnostics import FakeAdapter
+
+        message = "Synthetic provider echoed a private hunt value"
+        failure = agent_runtime.AgentProviderException(agent_runtime.AgentError(
+            "authentication", message, provider_status=401, request_id="req-hunt-401",
+        ))
+        runner = agent_runtime.ApiAgentRunner(
+            FakeAdapter(self.spec(), failure), persist_runtime_files=False,
+        )
+        api = FakeFlowApi([flow_row("C.1", "F.1")], {("C.1", "F.1"): [{"Value": "one"}]})
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            flow_analysis_coordinator, "create_agent_runner", return_value=runner,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Hunt analysis failed closed"):
+                self.run_analysis(
+                    api, Path(directory), debug_validation=True,
+                    streaming=flow_analysis_coordinator.execute_streaming_chunks_async,
+                )
+            path = Path(directory) / "analysis" / flow_analysis_coordinator.VALIDATION_DEBUG_FILENAME
+            text = path.read_text()
+        attempts = json.loads(text)["provider_attempts"]
+        self.assertTrue(attempts)
+        for attempt in attempts:
+            self.assertEqual(attempt["provider_status"], 401)
+            self.assertEqual(attempt["provider_request_id"], "req-hunt-401")
+            self.assertNotIn("error", attempt)
+        self.assertNotIn(message, text)
+
     def test_debug_validation_persists_recovered_errors_without_values(self):
         api = FakeFlowApi(
             [flow_row("C.1", "F.1")],
@@ -4309,6 +4431,91 @@ class FlowAnalysisTest(unittest.TestCase):
         self.assertIn(
             "[analysis/autoruns_potential_golden.csv]", report
         )
+
+
+    def test_public_hunt_selectors_share_one_prompt_limit_across_artifacts_and_hunts(self):
+        from vraptor import cli
+        from vraptor.hunt import command as hunt
+
+        hunts = [
+            {"hunt_id": "H.1", "artifacts": ["Artifact.A"]},
+            {"hunt_id": "H.2", "artifacts": ["Artifact.B", "Artifact.C"]},
+        ]
+        for row in hunts:
+            row.update(state="STOPPED", hunt_description="dfir-group=example")
+        artifacts = [artifact for row in hunts for artifact in row["artifacts"]]
+        api = FakeFlowApi(
+            [flow_row("C.1", f"F.{i}", artifact=name) for i, name in enumerate(artifacts)],
+            {("C.1", f"F.{i}"): [{"Value": f"fixture-{i}"}] for i in range(len(artifacts))},
+        )
+        single = ["analyze", "--hunt", "H.2"]
+        group = ["hunt", "analyze", "--group", "example"]
+        for command, limit, expected_hunts, calls in (
+            (single, None, [], 2),
+            (single, 0, ["H.2", "H.2"], 2),
+            (single, 1, ["H.2"], 2),
+            (group, None, [], 3),
+            (group, 0, ["H.1", "H.2", "H.2"], 3),
+            (group, 2, ["H.1", "H.2"], 3),
+        ):
+            with self.subTest(command=command, limit=limit), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                api_path = root / "api.yaml"
+                api_path.touch()
+                exchanges = {}
+
+                async def execute(task, **_kwargs):
+                    self.assertEqual(task.metadata["stage"], "chunk")
+                    # Distinct valid replies detect cross-pairing between concurrent chunks.
+                    response = "RESULT\tno_reportable_findings\nEND" + "\n" * (len(exchanges) + 1)
+                    exchanges[task.prompt] = response
+                    return AgentResult(task.task_id, "succeeded", response, "", "", "", 0)
+
+                runner = SimpleNamespace(run=execute, close=mock.AsyncMock())
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr),
+                    mock.patch.object(hunt, "validate_live_engagement", return_value=None),
+                    mock.patch.object(hunt, "VeloApiClient") as client,
+                    mock.patch.object(hunt.generic, "query_single_hunt", return_value=hunts[1]),
+                    mock.patch.object(hunt.generic, "query_hunts", return_value=hunts),
+                    mock.patch.object(hunt, "analysis_status_for_row", side_effect=lambda _, row, *args, **kw: {
+                        **row, "reported_result_row_count": len(row["artifacts"]), "review_scope": "ad_hoc_review",
+                    }),
+                    mock.patch.object(hunt, "resolve_agent_execution", return_value=self.spec()),
+                    mock.patch.object(flow_analysis_coordinator, "create_agent_runner", return_value=runner),
+                ):
+                    client.return_value.__enter__.return_value = api
+                    capture_args = [] if limit is None else ["--debug-chunk-prompts", str(limit)]
+                    status = cli.main([*command, "--id", "IR1", "--case-root", directory,
+                                       "--api-client", str(api_path), "--synthesis", "none", "--format", "json",
+                                       "--no-progress", *capture_args])
+                self.assertEqual(status, 0, stderr.getvalue())
+                self.assertEqual(len(exchanges), calls)
+                payload = json.loads(stdout.getvalue())
+                if limit is None:
+                    self.assertNotIn("debug_chunk_prompts", payload)
+                    self.assertFalse((root / "IR1/debug/chunk-prompts").exists())
+                    continue
+                summary = payload["debug_chunk_prompts"]
+                self.assertEqual((summary["requested_limit"], summary["rendered_count"]), (limit, calls))
+                self.assertEqual(summary["capture_all"], limit == 0)
+                capture = Path(summary["directory"])
+                self.assertEqual(list((root.resolve() / "IR1/debug/chunk-prompts").iterdir()), [capture])
+                manifest = json.loads((capture / "manifest.json").read_text())
+                self.assertEqual(summary["saved_count"], len(expected_hunts))
+                self.assertEqual(manifest["response_count"], len(expected_hunts))
+                seen = []
+                for record in manifest["prompts"]:
+                    source, = record["source_aliases"].values()
+                    seen.append(source["scope_id"])
+                    self.assertIn(record["artifact"], next(row["artifacts"] for row in hunts
+                                                           if row["hunt_id"] == source["scope_id"]))
+                    attempt, = record["attempts"]
+                    self.assertEqual(attempt["validation_status"], "accepted")
+                    self.assertEqual((capture / attempt["response_file"]).read_bytes(),
+                                     exchanges[(capture / attempt["prompt_file"]).read_text()].encode())
+                self.assertEqual(seen, expected_hunts)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,8 @@ def analyze(args):
         )
         model_options.add_arguments(parser)
         cli_arguments.add_synthesis_argument(parser)
+        cli_arguments.add_prompt_debug_argument(parser)
+        cli_arguments.add_fresh_autoruns_argument(parser)
         print(parser.format_help())
         return 0
     hunt = _has(args, "--hunt-id")
