@@ -77,6 +77,12 @@ site overlay. Store preferred sample fields, stack dimensions, aliases,
 normalizers, filters, and analysis routes in the canonical profile so hunting
 and host analysis resolve the same policy.
 
+In a schema-4 source document, `extends` names a concrete profile in the same
+`profiles` map. The child inherits its fields and can override individual
+settings. The parent must itself have a complete definition at that level.
+Site overlays apply by exact artifact name. Resolved exports include the
+expanded profiles.
+
 Store accepted snapshot extraction expressions in `review.vql_select` and
 bounded in-memory expressions in `review.live_vql_select` in the same canonical
 profile. The workflow owns `FROM`, `WHERE`, grouping, ordering, and limits;
@@ -451,7 +457,7 @@ Collect the `Program Execution` category only. Do not run
   keep filter and consumer identities together in review rows. Treat zero rows
   on mapped dead-disk clients as a collection limitation.
 
-### `IG.Windows.Sysinternals.Autoruns` and `Windows.Sysinternals.Autoruns`
+### Sysinternals Autoruns
 
 - Live review fields:
   `Entry`, `Category`, `Profile`, `Description`, `Signer`, `ImagePath`,
@@ -469,9 +475,10 @@ Collect the `Program Execution` category only. Do not run
   after explicit DLL/.NET hijack-risk review. Multiple or unresolved exact
   variants require additional variant-risk review or drill-down.
 - Optimization:
-  both artifact names use the same artifact profile. This prevents equivalent
-  Autoruns output from receiving different projections or pivot behavior.
-  category is persistence-mechanism context, not a suppression field. Review
+  use the same projections for compatible full and filtered Autoruns rows.
+  Retain the exact artifact name and parameters when interpreting counts.
+  See [Autoruns source selection](../../velociraptor-hunting/references/windows-persistence-autoruns.md#autoruns-source-selection).
+  Category identifies the persistence mechanism. Review
   user-writable or missing scheduled-task targets, WMI consumers, boot-execute
   values, and Image Hijacks before broad Drivers or Services inventories.
 

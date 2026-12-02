@@ -208,7 +208,7 @@ Read only the relevant reference:
 
 - Windows mode selection: [windows-host-analysis.md](references/windows-host-analysis.md)
 - Windows execution: [windows-artifact-analysis.md](references/windows-artifact-analysis.md)
-- Autoruns/GoldenDB: [windows-autoruns-analysis.md](references/windows-autoruns-analysis.md)
+- [Autoruns and GoldenDB](references/windows-autoruns-analysis.md) for full or filtered flow results.
 - DetectRaptor: [detectraptor-host-analysis.md](references/detectraptor-host-analysis.md)
 - Linux: run `artifacts linux-plan`, then read
   [linux-host-analysis.md](references/linux-host-analysis.md) and one specialist.

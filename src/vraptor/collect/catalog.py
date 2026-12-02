@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from vraptor.resources import resource_root
+from vraptor.autoruns import BASE_AUTORUNS_ARTIFACT, FILTERED_AUTORUNS_ARTIFACT
 
 import hashlib
 import json
@@ -94,7 +95,8 @@ ARTIFACT_GROUPS = {
         "Windows.Forensics.Prefetch",
     ),
     "persistence": (
-        "Windows.Sysinternals.Autoruns",
+        BASE_AUTORUNS_ARTIFACT,
+        FILTERED_AUTORUNS_ARTIFACT,
     ),
     "persistence-expanded": (
         "Windows.Sys.StartupItems",
@@ -102,7 +104,8 @@ ARTIFACT_GROUPS = {
         "Windows.System.TaskScheduler",
         "Windows.Registry.TaskCache.HiddenTasks",
         "Windows.Persistence.PermanentWMIEvents",
-        "Windows.Sysinternals.Autoruns",
+        BASE_AUTORUNS_ARTIFACT,
+        FILTERED_AUTORUNS_ARTIFACT,
     ),
     "lateral-movement": (
         "Windows.EventLogs.RDPAuth",
@@ -323,6 +326,7 @@ def resolve_collection_policy(
     groups: Iterable[str] = (),
     target_mode: str | None = None,
     available_artifacts: Iterable[str] | None = None,
+    filtered_autoruns: bool = False,
 ) -> dict[str, Any]:
     policy = load_collection_policy()
     policy_groups = dict(policy["groups"])
@@ -362,6 +366,8 @@ def resolve_collection_policy(
 
     availability_checked = available_artifacts is not None
     available = set(str(item).strip() for item in available_artifacts or [] if str(item).strip())
+    missing_autoruns_base = FILTERED_AUTORUNS_ARTIFACT in available and BASE_AUTORUNS_ARTIFACT not in available
+    selectable = available - {FILTERED_AUTORUNS_ARTIFACT} if missing_autoruns_base else available
     logical_sources: list[dict[str, Any]] = []
     candidate_artifacts: list[str] = []
     selected_artifacts: list[str] = []
@@ -369,6 +375,7 @@ def resolve_collection_policy(
     unavailable_recommended: list[str] = []
     unavailable_optional: list[str] = []
     not_applicable: list[str] = []
+    filtered_unavailable = False
 
     for group_name in requested_groups:
         for item in policy_groups[group_name]["artifacts"]:
@@ -376,12 +383,15 @@ def resolve_collection_policy(
             source_key = f"{group_name}:{logical_id}"
             alternatives = [str(value) for value in item["alternatives"]]
             applicable = resolved_target_mode in set(item["applicability"])
+            pin_filtered = filtered_autoruns and applicable and FILTERED_AUTORUNS_ARTIFACT in alternatives
             selected = ""
             if applicable:
                 candidate_artifacts.extend(alternatives)
-                if availability_checked:
+                if pin_filtered:
+                    selected = FILTERED_AUTORUNS_ARTIFACT
+                elif availability_checked:
                     selected = next(
-                        (artifact for artifact in alternatives if artifact in available),
+                        (artifact for artifact in alternatives if artifact in selectable),
                         "",
                     )
                 else:
@@ -392,6 +402,9 @@ def resolve_collection_policy(
                 not_applicable.append(source_key)
             elif selected:
                 status = "selected" if availability_checked else "availability_unchecked"
+                if pin_filtered and availability_checked and selected not in selectable:
+                    status = "unavailable_requested"
+                    filtered_unavailable = True
                 selected_artifacts.append(selected)
             elif item["requirement"] == "core":
                 status = "missing_core"
@@ -417,6 +430,11 @@ def resolve_collection_policy(
                     "status": status,
                 }
             )
+            if applicable and (not selected or pin_filtered) and missing_autoruns_base and FILTERED_AUTORUNS_ARTIFACT in alternatives:
+                logical_sources[-1]["missing_dependencies"] = [BASE_AUTORUNS_ARTIFACT]
+
+    if filtered_autoruns and FILTERED_AUTORUNS_ARTIFACT not in selected_artifacts:
+        raise RuntimeError(f"{FILTERED_AUTORUNS_ARTIFACT} is not applicable to the requested collection scope.")
 
     selected_artifacts = unique_ordered(selected_artifacts)
     candidate_artifacts = unique_ordered(candidate_artifacts)
@@ -450,7 +468,9 @@ def resolve_collection_policy(
     for group_name in requested_groups:
         sources = [item for item in logical_sources if item["group"] == group_name]
         statuses = {str(item["status"]) for item in sources}
-        if "missing_core" in statuses:
+        if "unavailable_requested" in statuses:
+            group_status = "blocked"
+        elif "missing_core" in statuses:
             group_status = "core_missing"
         elif statuses == {"not_applicable"}:
             group_status = "not_applicable"
@@ -470,7 +490,7 @@ def resolve_collection_policy(
             }
         )
 
-    if missing_core and not bundle_name:
+    if filtered_unavailable or (missing_core and not bundle_name):
         status = "blocked"
     elif missing_core or unavailable_recommended or unavailable_optional:
         status = "degraded"
@@ -481,6 +501,7 @@ def resolve_collection_policy(
 
     return {
         "status": status,
+        **({"requested_variant": FILTERED_AUTORUNS_ARTIFACT} if filtered_autoruns else {}),
         "bundle": bundle_name,
         "target_mode": resolved_target_mode,
         "requested_groups": requested_groups,

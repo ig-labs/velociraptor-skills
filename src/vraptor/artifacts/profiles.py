@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from vraptor.analyze import limits as analysis_limits
+from vraptor.autoruns import FILTERED_AUTORUNS_ARTIFACT, LEGACY_FILTERED_AUTORUNS_ARTIFACT
 from vraptor.common.hashing import sha256_json
 SCHEMA_VERSION = 4
 SUPPORTED_SCHEMA_VERSIONS = {SCHEMA_VERSION}
@@ -694,15 +695,21 @@ def validate_reference_document(payload: Any, *, source: Path) -> dict[str, dict
     profiles = payload.get("profiles")
     if not isinstance(profiles, dict):
         raise RuntimeError(f"Artifact reference {source} profiles must be an object keyed by artifact name.")
-    return {
-        str(artifact_name): validate_profile(
-            str(artifact_name),
-            profile,
-            source=source,
-            apply_defaults=False,
+    validated = {}
+    for artifact_name, profile in profiles.items():
+        if isinstance(profile, dict) and "extends" in profile:
+            parent_name = profile["extends"]
+            parent = profiles.get(parent_name) if isinstance(parent_name, str) else None
+            if not isinstance(parent, dict) or "extends" in parent:
+                raise RuntimeError(
+                    f"Profile {artifact_name!r} in {source}: extends requires a concrete "
+                    f"profile in the same document, got {parent_name!r}."
+                )
+            profile = deep_merge(parent, {key: value for key, value in profile.items() if key != "extends"})
+        validated[str(artifact_name)] = validate_profile(
+            str(artifact_name), profile, source=source, apply_defaults=False,
         )
-        for artifact_name, profile in profiles.items()
-    }
+    return validated
 
 
 def merge_reference_documents(
@@ -762,6 +769,8 @@ def resolve_profile_match(
     parent = normalized.partition("/")[0]
     if parent and parent != normalized:
         candidates.append((parent, "parent"))
+    if parent == LEGACY_FILTERED_AUTORUNS_ARTIFACT:
+        candidates.append((FILTERED_AUTORUNS_ARTIFACT, "legacy-artifact"))
     for key, resolution in candidates:
         if key not in profiles:
             continue

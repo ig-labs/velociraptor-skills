@@ -29,7 +29,8 @@ from vraptor.agent import diagnostics as agent_diagnostics
 from vraptor.analyze import limits as analysis_limits
 from vraptor.common import atomic_io
 from vraptor.common.clock import now_utc, parse_utc
-from vraptor.common.hashing import canonical_json, sha256_bytes
+from vraptor.autoruns import FILTERED_AUTORUNS_ARTIFACT, LEGACY_FILTERED_AUTORUNS_ARTIFACT
+from vraptor.common.hashing import canonical_json, sha256_bytes, sha256_json
 from vraptor import case_layout
 from vraptor.agent.profiles import PROFILE_NAMES
 from vraptor.agent.profiles import RESPONSE_DEPTH_NAMES
@@ -570,9 +571,13 @@ def public_artifacts(args: argparse.Namespace) -> list[str]:
             )
         return requested
     if args.profile in {"lateral-movement", "autoruns"}:
-        if args.artifact:
-            raise RuntimeError(f"The {args.profile} profile owns its curated artifact; do not add --artifact.")
-        return [generic.profile_artifact_labels(args.profile)[0]]
+        if not args.artifact:
+            return generic.profile_artifact_labels(args.profile)
+        if args.profile == "lateral-movement":
+            raise RuntimeError("The lateral-movement profile owns its curated artifact; do not add --artifact.")
+        if len(args.artifact) != 1:
+            raise RuntimeError("The autoruns profile requires exactly one artifact selector.")
+        return [generic.select_profile_artifact("autoruns", args.artifact[0])]
     artifacts = generic.unique_ordered(list(args.artifact or []))
     if len(artifacts) != 1:
         raise RuntimeError("Targeted hunt execution requires exactly one --artifact.")
@@ -605,7 +610,7 @@ def generic_ensure_argv(
         argv.extend(["--group", group])
     if args.profile:
         argv.extend(["--profile", args.profile])
-        if args.profile == "detectraptor":
+        if args.profile in {"detectraptor", "autoruns"}:
             argv.extend(["--artifact", artifact])
     else:
         argv.extend(["--artifact", artifact])
@@ -2930,6 +2935,41 @@ def validate_autoruns_args(args):
         raise RuntimeError("--fresh-autoruns-review requires AI and a prompt or failed-evidence capture flag.")
 
 
+def filtered_autoruns_acquisition_scope(hunt: dict, artifact: str) -> dict | None:
+    """Report only the requested CollectAll setting and the selected server spec digest."""
+    if artifact not in (FILTERED_AUTORUNS_ARTIFACT, LEGACY_FILTERED_AUTORUNS_ARTIFACT):
+        return None
+    scope = {"collect_all": "unknown", "spec_sha256": None}
+    request = hunt.get("start_request")
+    if not isinstance(request, dict) and isinstance(hunt.get("Request"), dict):
+        request = hunt["Request"].get("start_request")
+    specs = request.get("specs") if isinstance(request, dict) else None
+    if not isinstance(specs, list):
+        return scope
+    selected = [spec for spec in specs if isinstance(spec, dict) and spec.get("artifact") == artifact]
+    if len(selected) != 1:
+        return scope
+
+    spec = selected[0]
+    scope["spec_sha256"] = sha256_json(spec)
+    parameters = spec.get("parameters", {})
+    if not isinstance(parameters, dict):
+        return scope
+    raw_env = parameters.get("env", [])
+    env = generic.collection.spec_env_from_parameters(parameters)
+    if not isinstance(raw_env, list) or len(env) != len(raw_env):
+        return scope
+    if "CollectAll" not in env:
+        scope["collect_all"] = "artifact_default"
+    else:
+        value = env["CollectAll"].casefold()
+        if value in {"true", "y", "yes", "ok"}:
+            scope["collect_all"] = "true"
+        elif value in {"false", "n", "no", ""}:
+            scope["collect_all"] = "false"
+    return scope
+
+
 def command_autoruns(args):
     from vraptor.autoruns import dedup_ai as dedup
     from vraptor.autoruns import golden
@@ -2973,6 +3013,7 @@ def command_autoruns(args):
                 hunt = generic.query_single_hunt(api, args.hunt_id)
                 if hunt is None or args.artifact[0] not in generic.hunt_artifact_names(hunt):
                     raise RuntimeError("Requested hunt/artifact was not found.")
+                acquisition_scope = filtered_autoruns_acquisition_scope(hunt, args.artifact[0])
                 if not (fresh_review or getattr(args, "no_autoruns_golden_sync", False)
                         or getattr(args, "existing_only", False)):
                     if progress is not None:
@@ -3017,7 +3058,8 @@ def command_autoruns(args):
                     artifact=args.artifact[0], hunt_root=hunt_root, execution=execution,
                     maximum_evidence_tokens=maximum, progress=progress,
                     skip_ai=skip_ai, max_total_rows=args.stack_max_total_rows,
-                    started_at=started_at, fresh_review=fresh_review, capture_context=capture_context)
+                    started_at=started_at, fresh_review=fresh_review, capture_context=capture_context,
+                    acquisition_scope=acquisition_scope)
         finally:
             shutil.rmtree(work)
 

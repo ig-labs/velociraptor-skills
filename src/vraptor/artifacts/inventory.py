@@ -16,6 +16,7 @@ REPO_ROOT = repository_root()
 from vraptor.paths import resolve_velociraptor_api_client_path
 from vraptor.artifacts import policy as artifact_policy
 from vraptor.artifacts import profiles as artifact_profiles
+from vraptor.autoruns import COLLECTABLE_AUTORUNS_ARTIFACTS
 from vraptor.api import VeloApiClient
 from vraptor.api import resolve_org_id
 from vraptor.collect.catalog import ARTIFACT_GROUPS
@@ -63,6 +64,7 @@ TIME_BOUND_PARAMETER_NAMES = {
     "ModifiedBefore",
 }
 HUNT_PROFILE_ARTIFACTS = {
+    "autoruns": COLLECTABLE_AUTORUNS_ARTIFACTS,
     "detectraptor": {
         "DetectRaptor.Windows.Detection.Evtx",
         "DetectRaptor.Windows.Detection.Applications",

@@ -27,7 +27,9 @@
   },
   "artifact_strategies": {
     "IG.Windows.Sysinternals.Autoruns": "autoruns-goldendb",
-    "Windows.Sysinternals.Autoruns": "autoruns-goldendb"
+    "Windows.Sysinternals.Autoruns": "autoruns-goldendb",
+    "Windows.Sysinternals.Autoruns.Filtered": "autoruns-goldendb",
+    "IG.Windows.Sysinternals.Autoruns.Filtered": "autoruns-goldendb"
   },
   "profiles": {
     "generic": {
