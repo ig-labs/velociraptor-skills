@@ -1075,6 +1075,7 @@ class LiveHuntAnalysisTest(unittest.TestCase):
 
     def test_unverified_use_case_writes_complete_stack_without_review_queue(self):
         api = FakeAutorunsUseCaseApi()
+        artifact = "Windows.Sysinternals.Autoruns.Filtered"
         with tempfile.TemporaryDirectory() as temp_dir:
             hunt_root = Path(temp_dir) / "H.use-case"
             (hunt_root / "analysis").mkdir(parents=True)
@@ -1089,13 +1090,13 @@ class LiveHuntAnalysisTest(unittest.TestCase):
                 api,
                 investigation_id="IR1",
                 hunt_row={"hunt_id": "H.use-case", "state": "FINISHED"},
-                request=request(AUTORUNS_ARTIFACT),
+                request=request(artifact),
                 hunt_root=hunt_root,
                 use_case="autoruns-unverified",
             )
 
             workflow = result["autoruns_focused_workflows"][
-                AUTORUNS_ARTIFACT
+                artifact
             ]["autoruns-unverified"]
             stack_path = hunt_root / "analysis" / "autoruns_unverified_stack.csv"
             analysis_path = Path(result["analysis_file"])
@@ -1128,7 +1129,9 @@ class LiveHuntAnalysisTest(unittest.TestCase):
                 for _, env, _ in api.calls
             )
         )
-        coverage = result["autoruns_mode_coverage"][AUTORUNS_ARTIFACT]
+        self.assertEqual(result["selected_artifacts"], [artifact])
+        self.assertEqual({env["ArtifactName"] for _, env, _ in api.calls}, {artifact})
+        coverage = result["autoruns_mode_coverage"][artifact]
         self.assertEqual(coverage["mode"], "autoruns-unverified")
         self.assertEqual(coverage["source_rows"], 3)
         self.assertEqual(coverage["scope_rows"], 3)

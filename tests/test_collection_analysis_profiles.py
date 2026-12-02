@@ -69,13 +69,18 @@ class CollectionAnalysisProfilesTest(unittest.TestCase):
             collection_analysis_profiles.resolve_analysis_profile("network"),
             "generic",
         )
+        autoruns = [
+            "Windows.Sysinternals.Autoruns",
+            "IG.Windows.Sysinternals.Autoruns",
+            "Windows.Sysinternals.Autoruns.Filtered",
+            "IG.Windows.Sysinternals.Autoruns.Filtered",
+        ]
         contract = collection_analysis_profiles.profile_contract(
-            "persistence-expanded",
-            ["Windows.Sysinternals.Autoruns", "Windows.System.Services"],
+            "persistence-expanded", [*autoruns, "Windows.System.Services"],
         )
         self.assertEqual(
             contract["artifact_strategies"],
-            {"Windows.Sysinternals.Autoruns": "autoruns-goldendb"},
+            {artifact: "autoruns-goldendb" for artifact in autoruns},
         )
         self.assertGreaterEqual(len(contract["analysis_objectives"]), 3)
 

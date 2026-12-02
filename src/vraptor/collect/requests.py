@@ -33,6 +33,9 @@ from vraptor.collect.catalog import IR_COLLECTION_GROUPS
 from vraptor.collect.catalog import IR_TARGET_MODES
 from vraptor.collect.catalog import collection_policy_followups
 from vraptor.collect.catalog import resolve_collection_policy
+from vraptor.autoruns import (
+    BASE_AUTORUNS_ARTIFACT, FILTERED_AUTORUNS_ARTIFACT, LEGACY_FILTERED_AUTORUNS_ARTIFACT,
+)
 from vraptor.analyze import cli_output as analysis_cli_output
 from vraptor import context as engagement_context
 from vraptor.collect import layout
@@ -79,7 +82,7 @@ ZERO_ROW_FALLBACK_RULES: dict[str, dict[str, Any]] = {
             "Windows.EventLogs.EvtxHunter",
         ],
     },
-    "Windows.Sysinternals.Autoruns": {
+    BASE_AUTORUNS_ARTIFACT: {
         "rule_id": "autoruns",
         "reason": (
             "Autoruns can be incomplete or empty in dead-disk collection paths. Review adjacent ASEP, service, "
@@ -90,6 +93,14 @@ ZERO_ROW_FALLBACK_RULES: dict[str, dict[str, Any]] = {
             "Windows.System.TaskScheduler",
             "Windows.Sys.StartupItems",
         ],
+    },
+    FILTERED_AUTORUNS_ARTIFACT: {
+        "rule_id": "autoruns-filtered",
+        "reason": (
+            "Check flow logs for GoldenDB errors and inspect the effective CollectAll parameter. "
+            "A successful default run reports only entries that survived source filtering."
+        ),
+        "recommended_artifacts": [BASE_AUTORUNS_ARTIFACT],
     },
     "Windows.Registry.TaskCache.HiddenTasks": {
         "rule_id": "hidden-task-cache",
@@ -914,12 +925,14 @@ def query_available_artifacts(
     api: VeloApiClient,
     artifact_names: list[str],
 ) -> list[str]:
-    requested = sorted({str(name).strip() for name in artifact_names if str(name).strip()})
+    requested = {str(name).strip() for name in artifact_names if str(name).strip()}
     if not requested:
         return []
+    if FILTERED_AUTORUNS_ARTIFACT in requested:
+        requested.add(BASE_AUTORUNS_ARTIFACT)
     rows = api.query_file(
         "list_artifact_availability.vql",
-        {"Artifacts": json.dumps(requested)},
+        {"Artifacts": json.dumps(sorted(requested))},
         timeout=DEFAULT_ARTIFACT_PREFLIGHT_TIMEOUT_SECONDS,
         max_row=max(100, len(requested) + 1),
     )
@@ -947,6 +960,7 @@ def resolve_policy_request_for_api(
         groups=() if request.collection_bundle else request.requested_groups,
         target_mode=request.target_mode,
         available_artifacts=available,
+        filtered_autoruns=request.collection_resolution.get("requested_variant") == FILTERED_AUTORUNS_ARTIFACT,
     )
     request.collection_resolution = resolution
     request.collection_policy = dict(resolution["policy"])
@@ -965,8 +979,14 @@ def preflight_artifact_availability(
     request: CollectionRequest,
 ) -> dict[str, Any]:
     requested = sorted({spec.artifact for spec in request.expected_specs})
-    available = query_available_artifacts(api, requested)
+    definitions = set(query_available_artifacts(api, requested))
+    available = sorted(definitions.intersection(requested))
     missing = sorted(set(requested) - set(available))
+    missing_dependencies = (
+        [BASE_AUTORUNS_ARTIFACT]
+        if FILTERED_AUTORUNS_ARTIFACT in available and BASE_AUTORUNS_ARTIFACT not in definitions
+        else []
+    )
     missing_core_sources = list(
         request.collection_resolution.get("missing_core") or []
     )
@@ -981,7 +1001,7 @@ def preflight_artifact_availability(
     unavailable_optional = list(
         request.collection_resolution.get("unavailable_optional") or []
     )
-    if missing or blocking_core_sources:
+    if missing or missing_dependencies or blocking_core_sources:
         status = "failed"
     elif (
         missing_core_sources
@@ -1004,6 +1024,8 @@ def preflight_artifact_availability(
         "requested_artifacts": requested,
         "available_artifacts": available,
         "missing_artifacts": missing,
+        "missing_dependencies": missing_dependencies,
+        "dependency_blocked_artifacts": [FILTERED_AUTORUNS_ARTIFACT] if missing_dependencies else [],
         "missing_core_sources": missing_core_sources,
         "blocking_core_sources": blocking_core_sources,
         "unavailable_recommended": unavailable_recommended,
@@ -1021,12 +1043,15 @@ def preflight_artifact_availability(
 
 def raise_for_missing_server_artifacts(preflight: dict[str, Any]) -> None:
     missing = list(preflight.get("missing_artifacts") or [])
+    missing_dependencies = list(preflight.get("missing_dependencies") or [])
     blocking_core_sources = list(preflight.get("blocking_core_sources") or [])
-    if not missing and not blocking_core_sources:
+    if not missing and not missing_dependencies and not blocking_core_sources:
         return
     details: list[str] = []
     if missing:
         details.append("Missing requested artifact definition(s): " + ", ".join(missing))
+    if missing_dependencies:
+        details.append("missing artifact dependencies: " + ", ".join(missing_dependencies))
     if blocking_core_sources:
         details.append("unresolved core source(s): " + ", ".join(blocking_core_sources))
     raise RuntimeError(
@@ -1288,6 +1313,8 @@ def fallback_artifact_status(label: str) -> dict[str, Any]:
 
 
 def zero_row_fallback_for_artifact(label: str) -> dict[str, Any] | None:
+    if label == LEGACY_FILTERED_AUTORUNS_ARTIFACT:
+        label = FILTERED_AUTORUNS_ARTIFACT
     rule = ZERO_ROW_FALLBACK_RULES.get(label)
     if not rule:
         return None
@@ -1687,9 +1714,13 @@ def resolve_requested_groups(collection_type: str | None, extra_artifacts: list[
 
 
 def build_artifacts(groups: list[str], extra_artifacts: list[str]) -> list[str]:
+    variants = {BASE_AUTORUNS_ARTIFACT, FILTERED_AUTORUNS_ARTIFACT}
+    selected_variants = variants.intersection(extra_artifacts) or {BASE_AUTORUNS_ARTIFACT}
     artifacts: list[str] = []
     for group in groups:
-        artifacts.extend(ARTIFACT_GROUPS[group])
+        artifacts.extend(
+            item for item in ARTIFACT_GROUPS[group] if item not in variants or item in selected_variants
+        )
     artifacts.extend(extra_artifacts)
     return dedupe(artifacts)
 
@@ -1715,9 +1746,10 @@ def build_request(
     if target_mode and not (collection_bundle or policy_groups):
         raise RuntimeError("--target-mode requires --bundle or --collection-group.")
     if collection_bundle or policy_groups:
+        filtered_autoruns = extra_artifacts == [FILTERED_AUTORUNS_ARTIFACT]
         incompatible = bool(
             collection_type
-            or extra_artifacts
+            or (extra_artifacts and not filtered_autoruns)
             or env_values
             or analysis_input_values
             or timeline_options_present(timeline_options)
@@ -1725,14 +1757,15 @@ def build_request(
         if incompatible:
             raise RuntimeError(
                 "--bundle/--collection-group cannot be combined with legacy "
-                "--collection-type, explicit --artifact, --env, --analysis-input, "
-                "or timeline arguments."
+                "--collection-type, --env, --analysis-input, or timeline arguments. "
+                f"The only supported --artifact selector is {FILTERED_AUTORUNS_ARTIFACT}."
             )
         resolution = resolve_collection_policy(
             bundle=collection_bundle,
             groups=policy_groups,
             target_mode=target_mode,
             available_artifacts=None,
+            filtered_autoruns=filtered_autoruns,
         )
         requested_artifacts = list(resolution["selected_artifacts"])
         expected_specs = build_policy_specs(resolution, flow_timeout_seconds)
@@ -1961,7 +1994,7 @@ def build_request_from_args(args: argparse.Namespace) -> CollectionRequest:
             "--unavailable-artifact requires --supersedes-request-id."
         )
     if supersedes_request_id:
-        if getattr(args, "collection_type", None) or not list(
+        if request.collection_policy or getattr(args, "collection_type", None) or not list(
             getattr(args, "artifact", None) or []
         ):
             raise RuntimeError(
@@ -3354,14 +3387,17 @@ def validate_request_supersession(
         for value in preflight.get("missing_artifacts") or []
         if str(value).strip()
     }
+    dependency_blocked = set(preflight.get("dependency_blocked_artifacts") or [])
+    if not dependency_blocked <= previous_available:
+        raise RuntimeError("Invalid preflight: dependency-blocked artifacts must have available definitions.")
     requested = {spec.artifact for spec in request.expected_specs}
     unavailable = set(request.unavailable_artifacts)
-    if unavailable != previous_missing:
+    if unavailable != previous_missing | dependency_blocked:
         raise RuntimeError(
             "--unavailable-artifact values must exactly match the superseded "
             "request's failed preflight."
         )
-    if requested != previous_available:
+    if requested != previous_available - dependency_blocked:
         raise RuntimeError(
             "Replacement request must contain the complete supported intersection "
             "from the superseded preflight."
@@ -4385,8 +4421,8 @@ def add_target_args(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         help=(
-            "Exact artifact for an explicit artifact-only request. Repeat as needed; "
-            "do not combine with --collection-type."
+            "Exact artifact to request. Repeat for an explicit collection. With a live persistence "
+            f"group or bundle, pass {FILTERED_AUTORUNS_ARTIFACT} to select its filtered Autoruns variant."
         ),
     )
     parser.add_argument(
@@ -4404,7 +4440,7 @@ def add_target_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         help=(
             "Artifact omitted because the superseded request proved it unavailable. "
-            "Repeat for the exact failed preflight missing set. Together with repeated "
+            "Repeat for every missing or dependency-blocked requested artifact. Together with repeated "
             "--artifact values, this must be a complete disjoint partition of the "
             "superseded requested artifacts."
         ),

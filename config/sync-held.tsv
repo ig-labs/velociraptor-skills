@@ -9,7 +9,7 @@
 .codex/agents/hunt-agent.toml	sha256:95b3b16a7e0e553ca6b511858aef307992451d9f6c5cdb83d1108041e1203e35;mode:100644	Public Codex hunt agent adaptation.
 docs/model-execution.md	sha256:d6df6ca3e2c19a0b58cc67d0a13ebe5af07813f49834c41d8a2709e07368cc30;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
 skills/velociraptor-engagement-setup/references/configuration.md	sha256:431cb1f1fb326f2068d30e28e6cd2f55e31bf4dc71c9cfa4e1ba9f12fccc6fd1;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
-skills/velociraptor-host-analysis/SKILL.md	sha256:32d979950e3a7a9b3a8ab8690e1c01e6eb6379e64c69a796238ef35a5429d237;mode:100644	The incident-response guidebook PDF is not exported.
+skills/velociraptor-host-analysis/SKILL.md	sha256:91d50f0b4194932fbcc64566bb4a8c661f5c3f029d8fafb3ce8166f5b17b1c65;mode:100644	The incident-response guidebook PDF is not exported.
 skills/velociraptor-mapped-client/SKILL.md	sha256:c11e37231833543b55c01af3fba9b8906a485c644b956829bd4f9f699e9b460c;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
 src/vraptor/agent/manage.py	sha256:e30b96ca9b0cf6c796ac05eba75d0dd520577f1f79a48c87bb5d845a9076236d;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
 src/vraptor/settings.py	sha256:832f59a2ff5d25bf2ab62a51bbf4688d1202b7b25d76e9e1db29e338133b281f;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).

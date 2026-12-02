@@ -283,7 +283,7 @@
         },
         {
           "id": "autoruns",
-          "alternatives": ["IG.Windows.Sysinternals.Autoruns", "Windows.Sysinternals.Autoruns"],
+          "alternatives": ["IG.Windows.Sysinternals.Autoruns", "Windows.Sysinternals.Autoruns", "Windows.Sysinternals.Autoruns.Filtered"],
           "requirement": "recommended",
           "applicability": ["live"],
           "cost": "medium"

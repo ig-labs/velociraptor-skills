@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from vraptor.autoruns import SUPPORTED_AUTORUNS_ARTIFACTS
 from vraptor.analyze.report_priority import (
     RETAINED_PRIORITIES,
     display_priority,
@@ -23,7 +24,7 @@ def hide_unassessed_target_execution(payload: Mapping[str, Any]) -> bool:
     ) or payload.get("target_execution_coverage")
     artifacts = payload.get("selected_artifacts") or payload.get("artifacts") or []
     return target == "not_assessed" and bool(artifacts) and all(
-        artifact in {"IG.Windows.Sysinternals.Autoruns", "Windows.Sysinternals.Autoruns"}
+        artifact in SUPPORTED_AUTORUNS_ARTIFACTS
         for artifact in artifacts
     )
 

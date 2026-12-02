@@ -1796,15 +1796,21 @@ class AutorunsGoldenTest(unittest.TestCase):
             )
             other_csv = root / "Windows.System.Services_full.csv"
             other_csv.write_text("Name\nService\n", encoding="utf-8")
+            artifacts = [
+                "Windows.Sysinternals.Autoruns",
+                "Windows.Sysinternals.Autoruns.Filtered",
+                "IG.Windows.Sysinternals.Autoruns.Filtered",
+            ]
+            for artifact in artifacts[1:]:
+                (root / f"{artifact}_full.csv").write_bytes(autoruns_csv.read_bytes())
             manifest = root / "manifest.json"
             manifest.write_text(
                 json.dumps(
                     {
                         "exported_files": [
-                            {
-                                "artifact": "Windows.Sysinternals.Autoruns",
-                                "output_file": autoruns_csv.name,
-                            },
+                            {"artifact": artifact, "output_file": f"{artifact}_full.csv"}
+                            for artifact in artifacts
+                        ] + [
                             {
                                 "artifact": "Windows.System.Services",
                                 "output_file": other_csv.name,
@@ -1820,16 +1826,10 @@ class AutorunsGoldenTest(unittest.TestCase):
                 manifest=manifest,
             )
 
-        self.assertEqual(len(result["results"]), 1)
-        self.assertEqual(result["residual_rows"], 1)
+        self.assertEqual(result["residual_rows"], len(artifacts))
         self.assertEqual(
-            result["results"][0]["artifact"],
-            "Windows.Sysinternals.Autoruns",
-        )
-        self.assertTrue(
-            result["results"][0]["output"].endswith(
-                "Windows.Sysinternals.Autoruns_full.golden-residual.csv"
-            )
+            [(item["artifact"], Path(item["output"]).name) for item in result["results"]],
+            [(artifact, f"{artifact}_full.golden-residual.csv") for artifact in artifacts],
         )
 
     def test_lookup_identity_reports_hash_match_across_categories(self):
