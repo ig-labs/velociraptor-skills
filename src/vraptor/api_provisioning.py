@@ -223,6 +223,48 @@ def cached_account_works(args, username, role_profile):
     return True
 
 
+def ssh_failure_guidance(stderr, ssh, key):
+    """Summarize OpenSSH's pre-authentication trace without exposing native logs."""
+    if re.search(r"^Authenticated to ", stderr, re.M):
+        return None
+    if re.search(r"^Host key verification failed\.$", stderr, re.M):
+        reason = "SSH host-key verification failed. Verify the expected host fingerprint independently and check the selected known-hosts file."
+    elif re.search(r": Permission denied \([^()\n]*\bpublickey\b[^()\n]*\)\.$", stderr, re.M):
+        reason = "SSH public-key authentication failed. The available trace does not establish the cause."
+        local_signing = False
+        # Other IdentityFile entries can still be tried with IdentitiesOnly=yes.
+        # Attribute packet evidence only to the last attempted identity.
+        attempts = re.split(r"^debug1: (?:Offering public key|Trying private key): ", stderr, flags=re.M)
+        if (len(attempts) > 1 and re.match(re.escape(key) + r"(?:-cert)?(?: |\n)", attempts[-1])
+                and "with partial success." not in stderr):
+            attempt = attempts[-1].partition("\ndebug1: Next authentication method:")[0]
+            offer, accepted, exchange = attempt.partition("\ndebug1: Server accepts key: ")
+            # USERAUTH_REQUEST (50) is sent for the offer and again for the signed
+            # request after PK_OK (60). USERAUTH_FAILURE (51) answers a request.
+            if not accepted:
+                exchange = offer
+            _, request_sent, reply = exchange.partition("\ndebug3: send packet: type 50\n")
+            if "sign_and_send_pubkey: signing failed" in attempt:
+                reason = "Local SSH signing failed. Check the signing agent or attached authenticator."
+                local_signing = True
+            elif (accepted and "debug3: receive packet: type 60" in offer.splitlines()
+                  and not request_sent and "\ndebug1: No more authentication methods to try." in exchange):
+                reason = ("The SSH server accepted the key offer, but the client did not send a signed request. "
+                          "Check local access to the signing key.")
+                local_signing = True
+            elif "debug3: receive packet: type 51\n" in reply:
+                reason = "The SSH server rejected the configured identity. Verify the remote user and its authorized key or certificate."
+        if local_signing:
+            reason += "\nIf the configured key is passphrase-protected, unlock it in your own terminal."
+            if sys.platform == "darwin":
+                reason += "\nWith macOS Keychain: " + shlex.join(["/usr/bin/ssh-add", "--apple-use-keychain", key])
+            reason += "\nFor agent-only use: " + shlex.join(["ssh-add", key])
+    else:
+        return None
+    return (reason + "\nVerify from your terminal: " + shlex.join([*ssh, "true"])
+            + "\nAfter the check succeeds, rerun the same setup command.")
+
+
 def prepare_account(args, snapshot):
     """Called once by setup, before acquisition, including when YAML is cached.
 
@@ -282,15 +324,16 @@ def prepare_account(args, snapshot):
             raise ValueError("Cached API configuration has no CA binding; no provisioning attempted.")
         request["expected_ca_sha256"] = metadata["ca_sha256"]
     # No local bootstrap YAML, API client, discovery, query retries or sudo fallback.
-    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+    command = ["ssh", "-vvv", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
                "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15", "-i", key,
                ]
     known_hosts = Path(values["config_root"]) / (args.server_profile + "_known_hosts")
     if known_hosts.is_file():
         command += ["-o", "UserKnownHostsFile=" + str(known_hosts), "-o", "GlobalKnownHostsFile=/dev/null"]
-    command += [f"{ssh_user}@{host}", "python3 -c " + shlex.quote(Path(__file__).read_text())]
+    command.append(f"{ssh_user}@{host}")
+    runner = "python3 -c " + shlex.quote(Path(__file__).read_text())
     try:
-        result = subprocess.run(command, input=json.dumps(request), env=dict(snapshot.environment),
+        result = subprocess.run([*command, runner], input=json.dumps(request), env=dict(snapshot.environment),
                                 capture_output=True, text=True, timeout=240, check=False)
     except (OSError, subprocess.TimeoutExpired):
         raise RuntimeError("Bootstrap transport failed or timed out. Reconcile account state before retrying; no credentials were fetched.") from None
@@ -303,6 +346,10 @@ def prepare_account(args, snapshot):
     if result.returncode or receipt.get("status") not in {"created", "existing", "reconciled"}:
         if receipt.get("error_code") in REMOTE_FAILURES:
             raise ProvisioningError(receipt["error_code"])
+        if result.returncode == 255:
+            guidance = ssh_failure_guidance(result.stderr, command, key)
+            if guidance:
+                raise RuntimeError(guidance)
         raise RuntimeError("Bootstrap account setup failed; no operational fallback or credential generation. "
                            "Check SSH trust, remote Python 3/PyYAML, bootstrap access, permissions and any pending operation.")
     if receipt.get("api_user") != username or receipt.get("org_id") != org_id or not re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("ca_sha256") or "")):

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from vraptor.common import atomic_io
+from vraptor.common.clock import now_utc
 from vraptor.common.labels import parse_label_values
 from vraptor import case_layout
 
@@ -192,6 +193,20 @@ def remote_query(api_config_path: Path, query: str) -> list[dict[str, Any]]:
             return client.query(query)
     except Exception as exc:
         raise RuntimeError(f"Remote Velociraptor API query failed: {exc}") from exc
+
+
+def check_detectraptor(api_config_path: Path, org_id: str) -> dict[str, Any]:
+    """Read the selected organization's catalog with the operational credential."""
+    query = "SELECT name FROM artifact_definitions() WHERE name =~ '^DetectRaptor[.]'"
+    receipt = {"checked_at": now_utc(), "org_id": org_id}
+    try:
+        with VeloApiClient(api_config_path, org_id=org_id) as client:
+            rows = client.query(query, timeout=30, query_name="detectraptor_catalog")
+    except Exception as exc:
+        return {**receipt, "status": "query_failed", "error_type": type(exc).__name__}
+    if any(not isinstance(row, dict) or not str(row.get("name", "")).startswith("DetectRaptor.") for row in rows):
+        return {**receipt, "status": "query_failed", "error_type": "invalid_catalog_row"}
+    return {**receipt, "status": "verified" if rows else "bootstrap_required", "artifact_count": len(rows)}
 
 
 def selected_engagement_id(args: argparse.Namespace) -> str:

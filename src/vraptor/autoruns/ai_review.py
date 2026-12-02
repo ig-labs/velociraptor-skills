@@ -25,6 +25,8 @@ from vraptor.agent.config import (
 from vraptor.agent.factory import create_agent_runner
 from vraptor.analyze import limits as analysis_limits
 from vraptor.analyze import line_protocol as analyst_line_protocol
+from vraptor.analyze import part_review
+from vraptor.analyze import prompt_debug
 from vraptor.analyze import report_priority
 from vraptor.common import token_budget
 from vraptor.logging import operations as operation_log
@@ -71,6 +73,16 @@ def _priority_guidance(*, expected_context: bool = True) -> str:
 
 class AutorunsAiReviewError(RuntimeError):
     """Raised when the residual stack cannot be reviewed completely."""
+
+
+class AutorunsCallError(part_review.PartCallError, AutorunsAiReviewError):
+    """Carry the runner's returned text and status through its bounded retry."""
+
+
+def _hunt_source_ids(scope: dict[str, str] | None) -> list[str]:
+    if scope is None:
+        return []
+    return [f"hunt:{scope['hunt_id']}", f"artifact:{scope['artifact']}"]
 
 
 def _review_failure_category(error: BaseException) -> str:
@@ -342,18 +354,14 @@ async def run_agent_text_async(
         ))
     except (OSError, RuntimeError) as exc:
         raise AutorunsAiReviewError(str(exc)) from exc
-    if result.status == "timeout":
-        raise AutorunsAiReviewError("Autoruns AI review exceeded its operation timeout.")
     if result.status != "succeeded":
-        raise AutorunsAiReviewError(
-            f"provider API request failed: {result.error or result.status}"
-        )
+        error = ("Autoruns AI review exceeded its operation timeout." if result.status == "timeout"
+                 else f"provider API request failed: {result.error or result.status}")
+        raise AutorunsCallError(error, result.status, result.output or None)
     message = result.output
     usage = dict(result.usage or {})
     if not message:
-        raise AutorunsAiReviewError(
-            "Provider API completed without an agent response."
-        )
+        raise AutorunsCallError("Provider API completed without an agent response.", result.status, message)
     return message, usage
 
 
@@ -436,10 +444,12 @@ async def classify_streaming_rows_async(
     execution: ResolvedAgentExecution | None = None,
     initial_source_acquisition_seconds: float = 0.0,
     dedup_contract: bool = False,
+    capture: prompt_debug.AutorunsCapture | None = None,
+    capture_scope: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Classify a lazy Autoruns stack with bounded concurrent analyst work.
 
-    Source groups, prompts, model responses and part manifests stay transient.
+    Part messages stay transient unless the caller requests a debug export.
     The returned suspicious and potential-Golden rows are reconstructed only
     from the immutable rows supplied to each validated part.
     """
@@ -567,12 +577,16 @@ async def classify_streaming_rows_async(
             counters["model_reviewed_group_count"] += 1
             yield normalized
 
-    parts = _iter_chunks_with_fields(
-        model_rows(),
-        fieldnames=review_fields,
-        maximum_evidence_tokens=maximum_evidence_tokens,
-        token_encoding=selected_encoding,
-    )
+    def parts():
+        count = 0
+        for part in _iter_chunks_with_fields(
+            model_rows(), fieldnames=review_fields,
+            maximum_evidence_tokens=maximum_evidence_tokens, token_encoding=selected_encoding,
+        ):
+            count = part[0]
+            yield part
+        if capture:
+            capture.scope["total_parts"] = count
 
     active_parts: set[int] = set()
 
@@ -584,23 +598,59 @@ async def classify_streaming_rows_async(
         operation_log.emit("autoruns_review_part_started", stage="autoruns_ai_review",
                            part=part_number, rows=len(part_rows), active=len(active_parts))
         build_prompt = prompt_builder or _prompt
-        last_error: Exception | None = None
+        index = None
+        part_fields = {}
+        if capture or capture_scope:
+            part_fields = dict(capture_scope or {"artifact": capture.scope["artifact"]},
+                               review_mode=review_mode, part_number=part_number, row_count=len(part_rows),
+                               first_reference=part_rows[0]["RowId"], last_reference=part_rows[-1]["RowId"])
+        failed_prompts: list[str] = []
+        history: list[dict] = []
         attempt_failures: list[str] = []
         for attempt in (1, 2):
+            prompt = build_prompt(csv_text=csv_text, part_number=part_number, part_count=0,
+                                  row_count=len(part_rows))
+            if capture and attempt == 1:
+                index = capture.start_part(prompt, part_fields)
+            elif capture_scope and attempt == 1:
+                index = prompt_debug.capture_part(
+                    prompt, fields=part_fields, source_ids=_hunt_source_ids(capture_scope),
+                )
+            payload = None
+            runner_status = "failed"
+            validation = "not_run"
             try:
-                payload, usage = await execute(
-                    prompt=build_prompt(
-                        csv_text=csv_text,
-                        part_number=part_number,
-                        part_count=0,
-                        row_count=len(part_rows),
-                    ),
-                    workdir=workdir,
+                payload, usage = await execute(prompt=prompt, workdir=workdir)
+                runner_status = "succeeded"
+                validation = "rejected"
+                suspicious, potential = _validate_result(payload, rows=part_rows)
+            except asyncio.CancelledError:
+                if index is not None:
+                    prompt_debug.response(index, attempt=attempt, prompt=prompt, output=None, status="cancelled")
+                raise
+            except Exception as exc:  # one bounded retry, then fail closed
+                if isinstance(exc, AutorunsCallError):
+                    runner_status, payload = exc.status, exc.output
+                category = _review_failure_category(exc)
+                # Validator errors can quote untrusted output. Keep that text in failed exports only.
+                last_error = str(exc) if category == "provider_request_failed" and validation == "not_run" else category
+                attempt_failures.append(f"attempt {attempt}: {category}")
+                _record_review_failure(
+                    review_name="autoruns-streaming-review", part_number=part_number,
+                    attempt=attempt, category=category,
                 )
-                suspicious, potential = _validate_result(
-                    payload,
-                    rows=part_rows,
-                )
+                if capture and capture.failed:
+                    failed_prompts.append(prompt)
+                    history.append({"run": {"output": payload}, "error": (
+                        str(exc) if validation == "rejected" else category),
+                        "runner_status": runner_status, "validation_status": validation})
+            else:
+                validation = "accepted"
+            # Export errors are terminal. A disk failure must never repeat a model call.
+            if index is not None:
+                prompt_debug.response(index, attempt=attempt, prompt=prompt, output=payload, status=runner_status)
+                prompt_debug.validation(index, attempt, validation)
+            if validation == "accepted":
                 rows_by_id = {
                     int(row["RowId"]): row for row in part_rows
                 }
@@ -633,16 +683,10 @@ async def classify_streaming_rows_async(
                         source_record(item) for item in potential
                     ],
                 }
-            except Exception as exc:  # one bounded retry, then fail closed
-                last_error = exc
-                category = _review_failure_category(exc)
-                attempt_failures.append(f"attempt {attempt}: {category}")
-                _record_review_failure(
-                    review_name="autoruns-streaming-review",
-                    part_number=part_number,
-                    attempt=attempt,
-                    category=category,
-                )
+        if capture and capture.failed:
+            capture.failed.save(key=f"{capture.scope['cache_key']}:part-{part_number}",
+                                prompts=failed_prompts, record={"attempt_history": history},
+                                source_ids=capture.source_ids, part=part_fields)
         active_parts.discard(part_number)
         operation_log.emit("autoruns_review_part_failed", level="error",
                            stage="autoruns_ai_review", part=part_number,
@@ -674,7 +718,7 @@ async def classify_streaming_rows_async(
 
     try:
         await agent_runtime.run_item_pool(
-            parts,
+            parts(),
             max_concurrency=selected_concurrency,
             execute=review_part,
             on_result=collect_part,
@@ -880,8 +924,9 @@ async def review_focused_rows_streaming_async(
     maximum_rows_per_part: int = DEFAULT_FOCUSED_MAX_ROWS_PER_PART,
     executor: Callable[..., tuple[str, dict[str, int]]] | None = None,
     execution: ResolvedAgentExecution | None = None,
+    capture_scope: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Review a lazy focused queue without CSV, response, or manifest files."""
+    """Review a lazy focused queue. Part messages are transient unless explicitly exported."""
 
     if execution is None and executor is None:
         raise AutorunsAiReviewError(
@@ -954,35 +999,23 @@ async def review_focused_rows_streaming_async(
         part: tuple[int, list[dict[str, str]], str, int],
     ) -> dict[str, Any]:
         part_number, part_rows, csv_text, estimated_tokens = part
-        last_error: Exception | None = None
-        for attempt in (1, 2):
-            try:
-                kwargs = {
-                    "prompt": _focused_prompt(
-                        csv_text=csv_text,
-                        use_case=use_case,
-                        part_number=part_number,
-                        part_count=0,
-                        row_count=len(part_rows),
-                    ),
-                    "workdir": workdir,
-                }
-                payload, usage = await execute(**kwargs)
-                return {
-                    "recommendations": _validate_focused_result(
-                        payload,
-                        rows=part_rows,
-                    ),
-                    "usage": usage,
-                    "attempt_count": attempt,
-                    "estimated_evidence_tokens": estimated_tokens,
-                }
-            except Exception as exc:
-                last_error = exc
-        raise AutorunsAiReviewError(
-            f"Focused Autoruns streaming part {part_number} failed after retry: "
-            f"{last_error}"
+        prompt = _focused_prompt(csv_text=csv_text, use_case=use_case, part_number=part_number,
+                                 part_count=0, row_count=len(part_rows))
+        recommendations, usage, attempt = await part_review.review_text_part(
+            prompt=prompt,
+            fields=dict(capture_scope or {}, review_mode=use_case, part_number=part_number,
+                        row_count=len(part_rows), first_reference=part_rows[0]["ReviewId"],
+                        last_reference=part_rows[-1]["ReviewId"]),
+            source_ids=_hunt_source_ids(capture_scope),
+            execute=lambda text: execute(prompt=text, workdir=workdir),
+            validate=lambda text: _validate_focused_result(text, rows=part_rows),
+            failure=lambda exc: AutorunsAiReviewError(
+                f"Focused Autoruns streaming part {part_number} failed after retry: "
+                f"{_review_failure_category(exc)}"
+            ),
         )
+        return {"recommendations": recommendations, "usage": usage, "attempt_count": attempt,
+                "estimated_evidence_tokens": estimated_tokens}
 
     recommendations: list[dict[str, Any]] = []
     usage: dict[str, int] = {}

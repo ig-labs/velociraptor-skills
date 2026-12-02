@@ -6,6 +6,7 @@ from vraptor.analyze import prompt_debug
 
 import argparse
 import concurrent.futures
+from contextlib import nullcontext
 import csv
 import io
 import json
@@ -92,7 +93,8 @@ AUTORUNS_ALLOWED_OPTIONS = frozenset({
     "--autoruns-golden-db", "--no-autoruns-golden-sync",
     "--query-timeout-seconds", "--format", "--no-progress",
     "--progress-interval-seconds", "--max-review-tokens", "--skip-ai",
-    "--stack-max-total-rows",
+    "--stack-max-total-rows", "--debug", "--debug-chunk-prompts", "--keep-failed-chunk-evidence",
+    "--fresh-autoruns-review",
 }) | model_options.OPTIONS
 
 
@@ -2922,6 +2924,10 @@ def validate_autoruns_args(args):
         raise RuntimeError("autoruns does not accept: " + ", ".join(rejected))
     if not args.hunt_id or len(args.artifact) != 1 or args.artifact[0] not in live_hunt_analysis.AUTORUNS_ARTIFACTS:
         raise RuntimeError("autoruns requires one --hunt-id and one Autoruns --artifact.")
+    if getattr(args, "fresh_autoruns_review", False) and (
+        args.skip_ai or (args.debug_chunk_prompts is None and not args.keep_failed_chunk_evidence)
+    ):
+        raise RuntimeError("--fresh-autoruns-review requires AI and a prompt or failed-evidence capture flag.")
 
 
 def command_autoruns(args):
@@ -2936,9 +2942,11 @@ def command_autoruns(args):
     if not investigation_id:
         raise RuntimeError("autoruns requires --id or --server-profile to resolve the hunt analysis folder.")
     hunt_root = case_layout.hunt_dir(resolve_case_root(args), investigation_id, args.hunt_id)
+    preflight_hunt_outputs(hunt_root.parent, args.hunt_id)
     database = dfir_paths.resolve_autoruns_golden_db(args.autoruns_golden_db, REPO_ROOT)
     dedup.autoruns_regex_db.load(database)
     skip_ai = bool(getattr(args, "skip_ai", False))
+    fresh_review = bool(getattr(args, "fresh_autoruns_review", False))
     if model_options.supplied(args):
         execution, limits = model_options.resolve(
             args, resolver=resolve_agent_execution, allow_missing_credentials=skip_ai,
@@ -2955,16 +2963,17 @@ def command_autoruns(args):
     if progress is not None:
         progress(dict(phase="hunt_preflight", mode="autoruns"))
     api_client = resolve_api_client(args, investigation_id)
+    org_id = resolve_org_id(args)
     with dedup.publication.hunt_lock(hunt_root):
         dedup.publication.load_state(hunt_root)
         work = atomic_io.create_work_directory(hunt_root.parent, prefix="autoruns-runtime")
         try:
-            with VeloApiClient(api_client, org_id=resolve_org_id(args),
+            with VeloApiClient(api_client, org_id=org_id,
                     query_timeout_seconds=args.query_timeout_seconds) as api:
                 hunt = generic.query_single_hunt(api, args.hunt_id)
                 if hunt is None or args.artifact[0] not in generic.hunt_artifact_names(hunt):
                     raise RuntimeError("Requested hunt/artifact was not found.")
-                if not (getattr(args, "no_autoruns_golden_sync", False)
+                if not (fresh_review or getattr(args, "no_autoruns_golden_sync", False)
                         or getattr(args, "existing_only", False)):
                     if progress is not None:
                         progress(dict(phase="golden_sync", status="running", mode="autoruns"))
@@ -2984,11 +2993,31 @@ def command_autoruns(args):
                     artifact=args.artifact[0], database=database, output_dir=work / "source",
                     query_timeout_seconds=args.query_timeout_seconds, vql_file=dedup.template(),
                     workflow="autoruns", max_total_rows=args.stack_max_total_rows)
-            return dedup.review_saved(exported["stats_json"], database=database, hunt_id=args.hunt_id,
-                artifact=args.artifact[0], hunt_root=hunt_root, execution=execution,
-                maximum_evidence_tokens=maximum, progress=progress,
-                skip_ai=skip_ai, max_total_rows=args.stack_max_total_rows,
-                started_at=started_at)
+            debug_root = hunt_root / "analysis"
+            if fresh_review and args.debug:
+                debug_root = prompt_debug.new_debug_directory(hunt_root.parent.parent, "autoruns-metadata")
+            debug_path = debug_root / flow_analysis_coordinator.VALIDATION_DEBUG_FILENAME
+            capture_context = dict(investigation_id=investigation_id, server_profile=getattr(args, "server_profile", ""),
+                                   org_id=org_id)
+            if fresh_review and args.debug:
+                capture_context["validation_debug_file"] = str(debug_path)
+                print(f"Autoruns metadata diagnostics: {debug_path}", file=sys.stderr, flush=True)
+            diagnostic_session = (
+                agent_diagnostics.DebugSession(
+                    debug_path,
+                    scope_type="hunt",
+                    scope_id=args.hunt_id,
+                    lane="autoruns_ai_review",
+                )
+                if bool(getattr(args, "debug", False))
+                else nullcontext()
+            )
+            with diagnostic_session:
+                return dedup.review_saved(exported["stats_json"], database=database, hunt_id=args.hunt_id,
+                    artifact=args.artifact[0], hunt_root=hunt_root, execution=execution,
+                    maximum_evidence_tokens=maximum, progress=progress,
+                    skip_ai=skip_ai, max_total_rows=args.stack_max_total_rows,
+                    started_at=started_at, fresh_review=fresh_review, capture_context=capture_context)
         finally:
             shutil.rmtree(work)
 
@@ -3730,12 +3759,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "rows remain authoritative in Velociraptor."
         ),
     )
+    analysis_cli_arguments.add_fresh_autoruns_argument(analyze)
     args = parser.parse_args(raw_argv)
     args._supplied_options = {
         value.split("=", 1)[0] for value in raw_argv if value.startswith("--")
     }
     if args.command == "analyze":
-        if args.debug_chunk_prompts and args.snapshot:
+        if args.fresh_autoruns_review and args.profile != "autoruns":
+            parser.error("--fresh-autoruns-review requires --profile autoruns.")
+        if args.debug_chunk_prompts is not None and args.snapshot:
             parser.error("--debug-chunk-prompts requires live host or hunt analysis")
         if args.keep_failed_chunk_evidence and args.snapshot:
             parser.error("--keep-failed-chunk-evidence requires live host or hunt analysis")
@@ -3855,16 +3887,18 @@ def main(argv: list[str] | None = None, *, existing_only: bool = False) -> int:
             payload = command_snapshot(args)
         else:
             with prompt_debug.session(
-                resolve_case_root(args) / investigation_id,
-                args.debug_chunk_prompts,
+                resolve_case_root(args) / (investigation_id or str(getattr(args, "server_profile", "") or "")),
+                analysis_cli_arguments.prompt_capture_limit(args),
                 keep_failed=bool(getattr(args, "keep_failed_chunk_evidence", False)),
             ) as prompt_dump, chunk_repair.session(
                 0 if args.snapshot or getattr(args, "skip_ai", False)
                 else chunk_repair.resolve_limit(getattr(args, "chunk_repair_limit", None))
             ):
                 payload = command_analyze(args)
-            if args.debug_chunk_prompts:
+            if args.debug_chunk_prompts is not None:
                 payload["debug_chunk_prompts"] = prompt_dump.summary()
+            if args.profile == "autoruns" and prompt_dump.failed_evidence:
+                payload["debug_failed_chunks"] = prompt_dump.failed_evidence.summary()
         if readiness_state is not None:
             payload["engagement_state_file"] = str(readiness_state)
         payload.update(operation_log.correlation_metadata())

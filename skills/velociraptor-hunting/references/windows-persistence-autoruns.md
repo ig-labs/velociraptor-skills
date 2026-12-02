@@ -195,6 +195,16 @@ The key binds rows/counts, database/matching contract, prompt, model route and
 limits. Host samples are excluded; a hit joins fresh hosts locally. Skipping AI
 does not reuse classifications. Partial AI work is not checkpointed.
 
+Use `--debug-chunk-prompts 0` for every rendered classification part, or a
+positive N for the first N parts. Each part retains its initial attempt and any retry. Use
+`--keep-failed-chunk-evidence` to export both attempts of exhausted parts.
+A cache hit produces zero fresh messages. Add `--fresh-autoruns-review` to
+bypass the cache for a diagnostic run against the current existing hunt. The run
+reads the local GoldenDB, honors the same cutoff options and preserves the
+canonical checkpoint, CSVs, harness report and caller assessment. The capture
+manifest reports saved versus total parts, source hashes and attempt outcomes.
+See the [prompt export contract](../../../docs/reference/chunk-prompt-debug.md#specialized-autoruns-parts).
+
 Autoruns publishers hold an exclusive hunt-directory lock without a lock file.
 Each output replacement is atomic; the state commits last and binds both CSV
 hashes. Ordinary write failures restore replaced files. An abrupt interruption
@@ -397,22 +407,23 @@ original-row drill-down because the compact identity is insufficient.
 
 ## Machine deep-dive live GoldenDB analysis
 
-For a live one-host collection, prefer the same server-side GoldenDB workflow
-used by hunts:
+For a one-host collection, review Autoruns through host collection analysis.
+To capture every rendered chunk in a persistence review, run:
 
 ```bash
 vraptor collect analyze \
   --id IR1234 \
   --host HOST01 \
   --collection-type persistence \
+  --debug-chunk-prompts 0 \
   --question "Are suspicious Autoruns entries present?"
 ```
 
-The collection-analysis runtime uses the exact saved flow as its source, applies
-the selected database matching contract (legacy hash OR paired regex, or schema-10
-regex-only rules), writes the normalized residual and
-classification outputs under the host analysis directory, and retrieves exact
-suspicious context from the flow. It cannot promote rows into GoldenDB.
+The collection runtime reads the selected flow rows, checks Autoruns entries
+against the local read-only GoldenDB, and projects the residual rows into
+standard host analysis chunks. Each captured chunk keeps its flow and artifact
+provenance. For an existing flow, use `vraptor analyze --client C.EXAMPLE
+--flow F.EXAMPLE --debug-chunk-prompts 0` with the same case and server options.
 
 ## Machine deep-dive offline filter
 
@@ -517,7 +528,7 @@ filtering uses the [production dedup query](../../../src/vraptor/resources/autor
 
 The canonical state and report use shared atomic writers while preserving Unicode.
 Classifications are stored once as references into the residual CSV. Model prompts,
-responses and duplicate source exports stay transient. Candidates are proposals;
+responses and duplicate source exports stay transient by default. Candidates are proposals;
 database publication and promotion require a separate
 [maintenance operation](goldendb-maintenance.md).
 

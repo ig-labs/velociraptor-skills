@@ -27,11 +27,13 @@ provenance and freshness rules) or the
 [no-AI preparation contract](../../docs/reference/analysis-skip-ai.md)
 (outputs, limitations and review status).
 
-For explicitly requested prompt inspection, use `--debug-chunk-prompts [N]`
-(one prompt by default when enabled), optionally with host `--skip-ai`.
-This retains evidence-bearing prompts and, when AI runs, their raw responses
-and correction retries. With `--skip-ai`, only prompts are saved. Follow the shared
-[prompt export contract](../../docs/reference/chunk-prompt-debug.md).
+Use `--debug-chunk-prompts [N]` with `collect analyze`, `analyze --flow` or
+`analyze --request`. Use 0 for every rendered chunk, including Autoruns and
+DetectRaptor. A positive N caps the total across all artifacts and flows in one
+invocation. The flag alone saves one chunk. Each selected chunk retains its
+responses and retries. Host `--skip-ai` saves prompts only.
+Use `--debug` to inspect provider status, request IDs and retries in the validation report.
+See the [prompt export contract](../../docs/reference/chunk-prompt-debug.md).
 
 Read the shared [authorization policy](../../docs/reference/velociraptor-operation-authorization.md)
 before `--force-run`, retries, cancellation or any action beyond normal

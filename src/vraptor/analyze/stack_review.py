@@ -20,6 +20,7 @@ from vraptor.agent.config import (
 )
 from vraptor.analyze import limits as analysis_limits
 from vraptor.analyze import line_protocol as analyst_line_protocol
+from vraptor.analyze import part_review
 from vraptor.analyze import report_priority
 from vraptor.autoruns import ai_review as autoruns_ai_review
 from vraptor.common import token_budget
@@ -137,6 +138,20 @@ TIME_FIELD_SUFFIXES = (
 
 class GenericStackReviewError(RuntimeError):
     """Raised when a generic stack cannot be reviewed completely."""
+
+
+class _StackResponseError(GenericStackReviewError):
+    """A value-free reason the model response failed validation."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code.replace("_", " "))
+
+
+def _stack_failure_category(error: Exception) -> str:
+    if isinstance(error, _StackResponseError):
+        return error.code
+    return autoruns_ai_review._review_failure_category(error)
 
 
 def _scalar_type(value: Any) -> str:
@@ -891,41 +906,29 @@ def _validate(
             trailing_text_fields={"FLAG": 4},
         )
     except analyst_line_protocol.LineProtocolError as exc:
-        raise GenericStackReviewError(str(exc)) from exc
+        raise _StackResponseError(exc.code) from exc
     allowed = {int(row["RowId"]) for row in rows}
     seen: set[int] = set()
     output: list[dict[str, Any]] = []
     for _line_number, fields in records:
         if len(fields) != 5:
-            raise GenericStackReviewError(
-                "Generic stack FLAG has an invalid field count."
-            )
+            raise _StackResponseError("invalid_field_count")
         try:
             row_id = int(fields[1])
         except ValueError as exc:
-            raise GenericStackReviewError(
-                "Generic stack analyst returned an invalid RowId."
-            ) from exc
+            raise _StackResponseError("invalid_row_id") from exc
         if row_id not in allowed or row_id in seen:
-            raise GenericStackReviewError(
-                f"Generic stack analyst returned invalid RowId {row_id}."
-            )
+            raise _StackResponseError("unknown_or_duplicate_row_id")
         seen.add(row_id)
         disposition = fields[2].strip().casefold()
         severity = fields[3].strip().casefold()
         reason = fields[4].strip()
         if disposition not in DISPOSITIONS:
-            raise GenericStackReviewError(
-                f"Generic stack RowId {row_id} has invalid disposition."
-            )
+            raise _StackResponseError("invalid_disposition")
         if severity not in report_priority.PRIORITIES:
-            raise GenericStackReviewError(
-                f"Generic stack RowId {row_id} has invalid severity."
-            )
+            raise _StackResponseError("invalid_severity")
         if not reason or len(reason) > 240:
-            raise GenericStackReviewError(
-                f"Generic stack RowId {row_id} has an invalid reason."
-            )
+            raise _StackResponseError("invalid_reason")
         output.append(
             {
                 "row_id": row_id,
@@ -935,6 +938,47 @@ def _validate(
             }
         )
     return output
+
+
+async def _review_stack_part(
+    part: tuple[int, list[dict[str, str]], str, int],
+    *,
+    workdir: Path,
+    question: str,
+    execute: Callable,
+    capture_scope: dict[str, str] | None,
+    followup: bool = False,
+) -> dict[str, Any]:
+    part_number, rows, csv_text, tokens = part
+    if followup:
+        build_prompt, validate = _followup_prompt, _validate_followup
+        key, reference, label = "assessments", "GroupId", "follow-up"
+        stage = "stack_followup"
+    else:
+        build_prompt, validate = _prompt, _validate
+        key, reference, label = "flagged", "RowId", "streaming"
+        stage = "stack_aggregate"
+    prompt = build_prompt(
+        csv_text=csv_text, part_number=part_number, row_count=len(rows), question=question,
+    )
+    fields = {
+        **(capture_scope or {}), "stage": stage, "part_number": part_number, "row_count": len(rows),
+        "first_reference": rows[0][reference], "last_reference": rows[-1][reference],
+    }
+    source_ids = ([f"hunt:{capture_scope['hunt_id']}", f"artifact:{capture_scope['artifact']}"]
+                  if capture_scope else [])
+    reviewed, usage, attempt = await part_review.review_text_part(
+        prompt=prompt, fields=fields, source_ids=source_ids,
+        execute=lambda text: execute(prompt=text, workdir=workdir),
+        validate=lambda text: validate(text, rows=rows),
+        failure=lambda error: GenericStackReviewError(
+            f"Generic stack {label} part {part_number} failed after retry: {_stack_failure_category(error)}"
+        ),
+    )
+    return {
+        "part_number": part_number, "row_count": len(rows), "estimated_evidence_tokens": tokens,
+        "attempt_count": attempt, key: reviewed, "usage": usage,
+    }
 
 
 async def review_streaming_groups_async(
@@ -950,6 +994,7 @@ async def review_streaming_groups_async(
     executor: Callable[..., tuple[str, dict[str, int]]] | None = None,
     execution: ResolvedAgentExecution | None = None,
     max_total_rows: int | None = None,
+    capture_scope: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Review a lazy aggregate stream with bounded acquisition and retention."""
     if max_total_rows is not None and (type(max_total_rows) is not int or max_total_rows <= 0):
@@ -1062,37 +1107,6 @@ async def review_streaming_groups_async(
         token_encoding=selected_encoding,
     )
 
-    async def review_part(
-        part: tuple[int, list[dict[str, str]], str, int],
-    ) -> dict[str, Any]:
-        part_number, part_rows, csv_text, estimated_tokens = part
-        last_error: Exception | None = None
-        for attempt in (1, 2):
-            try:
-                payload, usage = await execute(
-                    prompt=_prompt(
-                        csv_text=csv_text,
-                        part_number=part_number,
-                        row_count=len(part_rows),
-                        question=question,
-                    ),
-                    workdir=workdir,
-                )
-                return {
-                    "part_number": part_number,
-                    "row_count": len(part_rows),
-                    "estimated_evidence_tokens": estimated_tokens,
-                    "attempt_count": attempt,
-                    "flagged": _validate(payload, rows=part_rows),
-                    "usage": usage,
-                }
-            except Exception as exc:  # one bounded retry, then fail closed
-                last_error = exc
-        raise GenericStackReviewError(
-            f"Generic stack streaming part {part_number} failed after retry: "
-            f"{last_error}"
-        )
-
     retained_by_row_id: dict[int, dict[str, Any]] = {}
     usage: dict[str, int] = {}
     part_count = 0
@@ -1128,7 +1142,9 @@ async def review_streaming_groups_async(
         await agent_runtime.run_item_pool(
             parts,
             max_concurrency=selected_concurrency,
-            execute=review_part,
+            execute=lambda part: _review_stack_part(
+                part, workdir=workdir, question=question, execute=execute, capture_scope=capture_scope,
+            ),
             on_result=collect_part,
             retain_results=False,
         )
@@ -1221,33 +1237,25 @@ def _validate_followup(
             trailing_text_fields={"ASSESSMENT": 5},
         )
     except analyst_line_protocol.LineProtocolError as exc:
-        raise GenericStackReviewError(str(exc)) from exc
+        raise _StackResponseError(exc.code) from exc
     allowed = {str(row["GroupId"]) for row in rows}
     seen: set[str] = set()
     output: list[dict[str, Any]] = []
     for _line_number, fields in records:
         if len(fields) != 6:
-            raise GenericStackReviewError(
-                "Generic stack ASSESSMENT has an invalid field count."
-            )
+            raise _StackResponseError("invalid_field_count")
         group_id = fields[1]
         if group_id not in allowed or group_id in seen:
-            raise GenericStackReviewError(
-                f"Generic stack follow-up returned invalid GroupId {group_id!r}."
-            )
+            raise _StackResponseError("unknown_or_duplicate_group_id")
         seen.add(group_id)
         disposition = fields[2].strip().casefold()
         severity = fields[3].strip().casefold()
         summary = fields[4].strip()
         reason = fields[5].strip()
         if disposition not in DISPOSITIONS or severity not in report_priority.PRIORITIES:
-            raise GenericStackReviewError(
-                f"Generic stack follow-up GroupId {group_id} has invalid classification."
-            )
+            raise _StackResponseError("invalid_classification")
         if not summary or len(summary) > 300 or not reason or len(reason) > 300:
-            raise GenericStackReviewError(
-                f"Generic stack follow-up GroupId {group_id} has invalid text."
-            )
+            raise _StackResponseError("invalid_text")
         output.append(
             {
                 "group_id": group_id,
@@ -1258,9 +1266,7 @@ def _validate_followup(
             }
         )
     if seen != allowed:
-        raise GenericStackReviewError(
-            "Generic stack follow-up did not assess every supplied GroupId."
-        )
+        raise _StackResponseError("missing_group_id")
     return output
 
 
@@ -1275,6 +1281,7 @@ async def review_enriched_groups_async(
     token_encoding: str | None = None,
     executor: Callable[..., tuple[str, dict[str, int]]] | None = None,
     execution: ResolvedAgentExecution | None = None,
+    capture_scope: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Review AI-selected groups with impacted hosts and original source rows."""
     started = time.monotonic()
@@ -1366,39 +1373,6 @@ async def review_enriched_groups_async(
         fieldnames=FOLLOWUP_FIELDS,
     )
 
-    async def review_part(
-        part: tuple[int, list[dict[str, str]], str, int],
-    ) -> dict[str, Any]:
-        part_number, part_rows, csv_text, estimated_tokens = part
-        last_error: Exception | None = None
-        for attempt in (1, 2):
-            try:
-                payload, usage = await execute(
-                    prompt=_followup_prompt(
-                        csv_text=csv_text,
-                        part_number=part_number,
-                        row_count=len(part_rows),
-                        question=question,
-                    ),
-                    workdir=workdir,
-                )
-                return {
-                    "part_number": part_number,
-                    "attempt_count": attempt,
-                    "estimated_evidence_tokens": estimated_tokens,
-                    "assessments": _validate_followup(
-                        payload,
-                        rows=part_rows,
-                    ),
-                    "usage": usage,
-                }
-            except Exception as exc:
-                last_error = exc
-        raise GenericStackReviewError(
-            f"Generic stack follow-up part {part_number} failed after retry: "
-            f"{last_error}"
-        )
-
     assessments: list[dict[str, Any]] = []
     usage: dict[str, int] = {}
     part_count = 0
@@ -1421,7 +1395,9 @@ async def review_enriched_groups_async(
         await agent_runtime.run_item_pool(
             parts,
             max_concurrency=selected_concurrency,
-            execute=review_part,
+            execute=lambda part: _review_stack_part(
+                part, workdir=workdir, question=question, execute=execute, capture_scope=capture_scope, followup=True,
+            ),
             on_result=collect_part,
             retain_results=False,
         )

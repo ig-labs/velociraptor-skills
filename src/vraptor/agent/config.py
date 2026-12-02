@@ -489,7 +489,19 @@ def load_codex_provider_hint(
         candidate = providers.get(provider_name)
         if isinstance(candidate, dict):
             raw_provider = candidate
-    provider = _normalized_provider(raw_provider.get("name") or provider_name)
+    # The provider table key is the route selector; `name` is only a display
+    # label and may contain arbitrary gateway branding. Preserve established
+    # Azure/OpenAI selectors, then recognize custom Responses endpoints from
+    # their explicit protocol metadata.
+    provider_id = _normalized_provider(provider_name)
+    base_url = str(raw_provider.get("base_url") or "").strip()
+    protocol = str(raw_provider.get("wire_api") or "").strip().lower()
+    if provider_id in {"azure_openai", "openai"}:
+        provider = provider_id
+    elif base_url and protocol == "responses":
+        provider = "openai"
+    else:
+        provider = provider_id
     env_key = str(raw_provider.get("env_key") or "").strip()
     env_headers = _string_mapping(
         raw_provider.get("env_http_headers") or raw_provider.get("env_headers")
@@ -504,9 +516,9 @@ def load_codex_provider_hint(
             or ""
         ).strip(),
         provider=provider,
-        base_url=str(raw_provider.get("base_url") or "").strip(),
+        base_url=base_url,
         env_key=env_key,
-        protocol=str(raw_provider.get("wire_api") or "").strip().lower(),
+        protocol=protocol,
         default_query=MappingProxyType(
             _string_mapping(
                 raw_provider.get("query_params")
@@ -1551,7 +1563,8 @@ def hydrate_agent_execution(
     standard_variable = (
         route.credential_variable
         if "api_key_env" in route.field_sources
-        else PROVIDERS[route.provider].credential_variable
+        else route.harness_credential_variable
+        or PROVIDERS[route.provider].credential_variable
     )
     api_key = environment_value(standard_variable)
     credential_variable = standard_variable
@@ -1566,20 +1579,6 @@ def hydrate_agent_execution(
         if api_key
         else SourceProvenance(kind="missing", name=standard_variable)
     )
-    if not api_key and route.harness_credential_variable:
-        credential_variable = route.harness_credential_variable
-        api_key = environment_value(credential_variable)
-        credential_source = (
-            source_values.get(credential_variable)
-            or SourceProvenance(
-                kind="process_environment",
-                name=credential_variable,
-                location="process",
-                explicit=True,
-            )
-            if api_key
-            else SourceProvenance(kind="missing", name=credential_variable)
-        )
 
     sources = dict(route.field_sources)
     azure_client_secret: dict[str, str] = {}

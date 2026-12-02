@@ -148,6 +148,9 @@ def parser_for(command: str) -> argparse.ArgumentParser:
             else None
         ),
     )
+    if command == "test":
+        from vraptor.agent.cli import add_display_format
+        add_display_format(parser)
     if command == "login":
         parser.add_argument(
             "--harness",
@@ -1393,5 +1396,9 @@ def main(command: str, argv: list[str]) -> int:
     from vraptor.logging import operations
 
     payload.update(operations.correlation_metadata())
-    print(json.dumps(payload, sort_keys=True, indent=2))
+    if command == "test":
+        from vraptor.agent.cli import print_ai_report
+        print_ai_report(payload, args.format)
+    else:
+        print(json.dumps(payload, sort_keys=True, indent=2))
     return status

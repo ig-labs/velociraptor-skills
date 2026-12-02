@@ -469,7 +469,7 @@ records. While running, `active_analysis` reports acquired and emitted rows and
 chunks, active analyst slots, accepted/failed chunks, heartbeat, and whether
 acquisition is paused by backpressure. Transient source rows, prompts, model
 transcripts, source/segment/chunk manifests, and failed chunk payloads are not
-persisted. Run records retain at most 20 compact failed-attempt diagnostics with
+persisted in the checkpoint. Run records retain at most 20 compact failed-attempt diagnostics with
 chunk identity and counts, failure category, clipped error, and value-free
 validation codes. The first failed attempt remains visible when a retry succeeds.
 During execution these records are written immediately under `active_analysis`;
@@ -527,7 +527,9 @@ groups are accounted compactly, while notable or suspicious groups retain a
 live-query pivot for original-row drill-down. At most 100 flagged groups are
 retained in one pass. If more are flagged, coverage remains incomplete and the
 next decisions pass excludes accounted groups before rerunning. Prompts, model
-responses, aggregate rows, and part manifests remain transient.
+responses, aggregate rows, and part manifests remain transient by default. The
+[chunk prompt export](../../../docs/reference/chunk-prompt-debug.md)
+can retain selected stack parts and their returned messages.
 
 Stack-analysis human output groups exact repeated context and sends compact
 specialized finding summaries through a validated semantic manager. Context and

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 
 from vraptor.agent import cli as agent_cli
 from vraptor.analyze import limits as analysis_limits
@@ -20,6 +19,7 @@ def build_parser() -> argparse.ArgumentParser:
             "mapping, and credential references without secret values."
         )
     )
+    agent_cli.add_display_format(parser)
     agent_cli.add_agent_config_arguments(parser)
     return parser
 
@@ -34,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--view defaults cannot be combined with effective-route overrides"
             )
         payload = agent_cli.application_defaults_payload()
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        agent_cli.print_ai_report(payload, args.format)
         return 0
     try:
         execution = resolve_agent_execution(
@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
         execution,
         limits,
     )
-    print(json.dumps(payload, indent=2, sort_keys=True))
+    agent_cli.print_ai_report(payload, args.format)
     return 0
 
 

@@ -82,8 +82,9 @@ absent, run `Server.Import.Extras` with the DetectRaptor CSV row appended to the
 server's existing Details, record the terminal import flow, inspect errors and
 verify the catalog again. Test both the already-installed/no-reimport branch and
 the missing/import branch. Failed imports block proceeding. Offline init alone
-does not satisfy this server gate. This requirement is enforced by the skills;
-it is not an automatic CLI bootstrap implementation.
+does not satisfy this server gate. Use `--require-detectraptor` to exercise the
+CLI catalog check for live and mapped cases. Test an empty result, a query failure and a
+successful recheck on resume. The skill owns the import and its flow verification.
 
 ## Inputs
 

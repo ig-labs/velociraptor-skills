@@ -2297,7 +2297,11 @@ async def run_analysis_async(
                 policy=policy,
             )
             # Explicit prompt inspection is also useful without model execution.
-            for chunk in plan.get("chunks", [])[:getattr(args, "debug_chunk_prompts", 0)]:
+            limit = analysis_cli_arguments.prompt_capture_limit(args)
+            chunks = plan.get("chunks", [])
+            if limit is not None:
+                chunks = chunks[:limit]
+            for chunk in chunks:
                 collection_analysis_runtime.render_chunk_prompt(
                     plan=plan, chunk=chunk, question=question,
                     csv_evidence=_chunk_csv[int(chunk["chunk_index"])],
@@ -2734,7 +2738,7 @@ async def async_main(argv: list[str] | None = None, *, existing_only: bool = Fal
         ) as api:
             with prompt_debug.session(
                 context.case_root / context.engagement_id,
-                global_args.debug_chunk_prompts,
+                analysis_cli_arguments.prompt_capture_limit(global_args),
                 keep_failed=global_args.keep_failed_chunk_evidence,
             ) as prompt_dump, chunk_repair.session(
                 0 if global_args.plan_only or global_args.skip_ai or global_args.rebuild_host_summary
@@ -2746,7 +2750,7 @@ async def async_main(argv: list[str] | None = None, *, existing_only: bool = Fal
                     policy=policy,
                     limits=limits,
                 )
-            if global_args.debug_chunk_prompts:
+            if global_args.debug_chunk_prompts is not None:
                 result["debug_chunk_prompts"] = prompt_dump.summary()
         result["readiness_manifest"] = str(readiness_manifest)
         result.update(operation_log.correlation_metadata())

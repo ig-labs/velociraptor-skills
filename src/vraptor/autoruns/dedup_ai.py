@@ -17,6 +17,7 @@ from vraptor.autoruns import ai_review as ai
 from vraptor.autoruns import review
 from vraptor.autoruns import regex_store as autoruns_regex_db
 from vraptor.analyze import source as review_source
+from vraptor.analyze import prompt_debug
 from vraptor.autoruns import publication
 
 CONTRACT = "autoruns-dedup-ai-v2"
@@ -139,13 +140,16 @@ def validate_result(result, rows):
 
 def review_saved(stats_path, *, database, hunt_id, artifact, hunt_root,
                  execution=None, executor=None, maximum_evidence_tokens=6000, progress=None,
-                 skip_ai=False, max_total_rows=None, started_at=None):
+                 skip_ai=False, max_total_rows=None, started_at=None, fresh_review=False,
+                 capture_context=None):
     """Run under hunt_lock, using only canonical state for completed AI reuse."""
     def emit(phase, status="running", **fields):
         if progress is not None:
             progress(dict(phase=phase, status=status, mode="autoruns", **fields))
 
     started_at = time.monotonic() if started_at is None else started_at
+    if fresh_review and skip_ai:
+        raise ValueError("Fresh Autoruns review requires AI execution.")
     if max_total_rows is not None and (type(max_total_rows) is not int or max_total_rows <= 0):
         raise ValueError("max_total_rows must be a positive integer.")
     emit("source_validation")
@@ -160,9 +164,14 @@ def review_saved(stats_path, *, database, hunt_id, artifact, hunt_root,
         source_stream_complete=True, database_sha256=cfg["database_sha256"], counts=stats["counts"],
         context_queries=0, target_execution="not_assessed", max_example_hosts=stats["max_example_hosts"],
         source_selection=selection, elapsed_seconds=round(time.monotonic()-started_at, 3))
-    published = publication.publish(hunt_root, stats_path, stats, prepared)
-    emit("residual_csv_published", groups=len(rows), rows=stats["counts"]["ResidualRows"])
+    provenance = {k: stats[k] for k in ("hunt_id", "artifact", "source_contract", "max_total_rows",
+        "database_sha256", "query_environment_sha256", "review_csv_sha256")}
+    provenance.update(capture_context or {}, review_contract=CONTRACT, counts=stats["counts"])
+    if not fresh_review:
+        published = publication.publish(hunt_root, stats_path, stats, prepared)
+        emit("residual_csv_published", groups=len(rows), rows=stats["counts"]["ResidualRows"])
     if skip_ai:
+        prompt_debug.autoruns_capture(**provenance, cache_status="skipped", total_parts=0)
         emit("prepared", status="complete", ai_review_status="skipped", groups=len(rows))
         return published
     model_rows = sorted(({f: r[f] for f in FIELDS} for r in rows), key=identity)
@@ -173,9 +182,20 @@ def review_saved(stats_path, *, database, hunt_id, artifact, hunt_root,
         part_count=0, row_count=0), database=cfg["database_sha256"],
         matching_policy=cfg["matching_policy"], route=route, token_encoding=encoding, rows=model_rows,
         maximum_evidence_tokens=maximum_evidence_tokens, max_total_rows=max_total_rows))
-    hit = previous.get("review_complete") is True and previous.get("cache_key") == key
+    matched = previous.get("review_complete") is True and previous.get("cache_key") == key
+    hit = matched and not fresh_review
+    cache_status = "bypassed" if fresh_review else "hit" if hit else "miss"
+    total_parts = None if rows else 0
+    if hit:
+        total_parts = previous["manifest"].get("part_count", total_parts)
+    capture = prompt_debug.autoruns_capture(
+        **provenance, cache_key=key, cache_status=cache_status, matching_saved_review=matched,
+        saved_classification_sha256=previous.get("classification_sha256"),
+        model=execution.model if execution else ai.DEFAULT_MODEL, token_encoding=encoding,
+        maximum_evidence_tokens=maximum_evidence_tokens, total_parts=total_parts,
+    )
     try:
-        emit("classification_cache", status="hit" if hit else "miss", groups=len(rows))
+        emit("classification_cache", status=cache_status, groups=len(rows))
         if hit:
             expanded = publication.expand_classifications(previous, rows)
             result = {kind: [{f: r[f] for f in (*FIELDS, "Reason", *(("Severity",) if kind == "suspicious_rows" else ()))}
@@ -192,8 +212,17 @@ def review_saved(stats_path, *, database, hunt_id, artifact, hunt_root,
             emit("ai_review", groups=len(rows), rows=stats["counts"]["ResidualRows"])
             result = asyncio.run(ai.classify_streaming_rows_async(iter(model_rows), workdir=Path(stats_path).parent,
                 execution=execution, executor=executor, maximum_evidence_tokens=maximum_evidence_tokens,
-                review_mode=CONTRACT, dedup_contract=True, prompt_builder=prompt, token_encoding=encoding))
+                review_mode=CONTRACT, dedup_contract=True, prompt_builder=prompt, token_encoding=encoding,
+                capture=capture))
         validate_result(result, rows)
+        if fresh_review:
+            return dict(prepared, status="complete", ai_review_status="complete", review_complete=True,
+                result_review="partial" if selection["excluded_group_count"] else "complete",
+                canonical_analysis_written=False, cache_hit=False, cache_status=cache_status,
+                manifest=result["manifest"], elapsed_seconds=round(time.monotonic()-started_at, 3),
+                chat_summary=f"Fresh Autoruns capture review completed for {len(rows):,} residual identities. "
+                             f"The count cutoff excluded {selection['excluded_group_count']:,} identities "
+                             f"representing {selection['excluded_row_count']:,} source records.")
         report = dict(prepared, status="complete", ai_review_status="complete", review_complete=True,
             cache_hit=bool(hit), manifest=result["manifest"],
             elapsed_seconds=round(time.monotonic()-started_at, 3),
@@ -204,6 +233,7 @@ def review_saved(stats_path, *, database, hunt_id, artifact, hunt_root,
         emit("reporting", groups=len(rows), rows=stats["counts"]["ResidualRows"])
         return publication.publish(hunt_root, stats_path, stats, report, cache_key=key)
     except BaseException:
-        publication.publish(hunt_root, stats_path, stats,
-                            dict(prepared, status="failed", ai_review_status="failed"))
+        if not fresh_review:
+            publication.publish(hunt_root, stats_path, stats,
+                                dict(prepared, status="failed", ai_review_status="failed"))
         raise

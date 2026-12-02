@@ -190,16 +190,53 @@ def test_codex_named_config_file_imports_its_provider_table(tmp_path):
     assert result.route.harness_config_path == str(selected)
 
 
-def test_codex_rejects_removed_ollama_provider(tmp_path):
+def test_codex_custom_responses_provider_uses_openai_adapter(tmp_path):
     config = tmp_path / ".codex/config.toml"
     config.parent.mkdir()
     config.write_text(
-        'model = "local-test"\nmodel_provider = "ollama"\n[model_providers.ollama]\nname = "Ollama"\nbase_url = "http://local.test:11434/v1/"\nwire_api = "responses"\n'
+        'model = "gateway-model"\nmodel_provider = "azure_openai_via_bifrost"\n[model_providers.azure_openai_via_bifrost]\nname = "Example gateway"\nbase_url = "https://bifrost.test/v1/"\nenv_key = "BIFROST_KEY"\nwire_api = "responses"\n'
     )
-    with pytest.raises(
-        RuntimeError, match="Unsupported analyst agent provider: ollama"
-    ):
-        execution(tmp_path, CODEX_THREAD_ID="task", OPENAI_API_KEY="must-not-use")
+    result = execution(
+        tmp_path, CODEX_THREAD_ID="task", BIFROST_KEY="selected-secret"
+    )
+    assert result.provider == "openai"
+    assert result.protocol == "responses"
+    assert result.base_url == "https://bifrost.test/v1/"
+    assert result.inputs.api_key == "selected-secret"
+    assert "selected-secret" not in repr(result)
+
+
+@pytest.mark.parametrize("provider", ["azure", "azure_openai"])
+@pytest.mark.parametrize("suffix", ["", "/openai/v1", "/openai/v1/"])
+def test_codex_azure_endpoints_keep_normalization(tmp_path, provider, suffix):
+    config = tmp_path / ".codex/config.toml"
+    config.parent.mkdir()
+    config.write_text(
+        f'model = "deployment"\nmodel_provider = "{provider}"\n'
+        f'[model_providers.{provider}]\nname = "Example gateway"\n'
+        f'base_url = "https://azure.test{suffix}"\n'
+        'wire_api = "responses"\nenv_key = "SELECTED_KEY"\n'
+    )
+    result = execution(tmp_path, CODEX_THREAD_ID="task", SELECTED_KEY="synthetic")
+    assert result.provider == "azure_openai"
+    assert result.base_url == "https://azure.test/openai/v1/"
+    assert result.inputs.api_key == "synthetic"
+
+
+@pytest.mark.parametrize("metadata", [
+    'base_url = "https://gateway.test/v1/"',
+    'wire_api = "responses"',
+    'base_url = "https://gateway.test/v1/"\nwire_api = "chat"',
+])
+def test_custom_codex_route_requires_responses_endpoint(tmp_path, metadata):
+    config = tmp_path / ".codex/config.toml"
+    config.parent.mkdir()
+    config.write_text(
+        'model = "test"\nmodel_provider = "gateway"\n'
+        '[model_providers.gateway]\nname = "OpenAI"\n' + metadata + "\n"
+    )
+    with pytest.raises(RuntimeError, match="Unsupported analyst agent provider: gateway"):
+        execution(tmp_path, CODEX_THREAD_ID="task")
 
 
 def test_setup_roundtrip_updates_same_type_with_one_backup(tmp_path):

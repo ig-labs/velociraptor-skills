@@ -1,6 +1,9 @@
 import base64
 import copy
+import csv
 import gzip
+import hashlib
+import io
 import json
 import re
 import sqlite3
@@ -10,10 +13,13 @@ from pathlib import Path
 from unittest import mock
 
 from vraptor.artifacts import policy as artifact_policy
+from vraptor.analyze import cli_arguments, prompt_debug
 from vraptor.autoruns import pipeline as autoruns
 from vraptor.autoruns import golden as autoruns_golden
 from vraptor.collect import requests as collection
+from vraptor.hunt import command as hunt_command
 from vraptor.hunt import live
+from tests.test_autoruns_ai_review import _test_execution
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1221,6 +1227,80 @@ class LiveHuntAnalysisTest(unittest.TestCase):
             canonical["specialized_analysis"]["artifacts"][AUTORUNS_ARTIFACT]
             ["rmm_ai_review"]["runtime_files_persisted"]
         )
+
+    def test_focused_hunts_share_capture_limit_and_pair_native_retries(self):
+        exchanges = []
+        query_hashes = {}
+        runner = mock.Mock()
+
+        def respond(task, **kwargs):
+            prompt = task.prompt
+            retry = len(exchanges) in (0, 2)
+            if retry:
+                output = "malformed ü\r\nEND\r\n"
+            elif "ReviewId," in prompt:
+                rows = csv.DictReader(io.StringIO(prompt.rsplit("CSV:\n", 1)[1]))
+                review_id = next(rows)["ReviewId"]
+                output = f"RECOMMENDATION\t{review_id}\tnotable\tlow\thigh\ttrue\tCheck owner.\nEND\n"
+            else:
+                output = "END\n"
+            exchanges.append((prompt, output))
+            return mock.Mock(status="succeeded", output=output, usage={})
+
+        runner.run.side_effect = respond
+        modes = ["autoruns-lolbin", "autoruns-rmm", "autoruns-unverified", "autoruns-rmm"]
+        for limit, expected_count in (("3", 3), ("0", len(modes))):
+            args = hunt_command.parse_args([
+                "analyze", "--id", "IR1", "--group", "focused", "--debug-chunk-prompts", limit,
+            ])
+            exchanges.clear()
+            query_hashes.clear()
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmp:
+                case = Path(tmp)
+                with (
+                    prompt_debug.session(case, cli_arguments.prompt_capture_limit(args)) as dump,
+                    mock.patch.object(live.autoruns_ai_review, "_review_runner", return_value=runner),
+                ):
+                    for n, mode in enumerate(modes):
+                        hunt_id = f"H.focused-{n}"
+                        api = FakeAutorunsUseCaseApi()
+                        live.analyze_live_hunt(
+                            api, investigation_id="IR1",
+                            hunt_row={"hunt_id": hunt_id, "state": "FINISHED"},
+                            request=request(AUTORUNS_ARTIFACT), hunt_root=case / "hunts" / hunt_id,
+                            use_case=mode, autoruns_ai_review_enabled=True,
+                            finding_consolidation_spec=_test_execution(), synthesis_mode="none",
+                        )
+                        if mode != "autoruns-rmm":
+                            query, env = next((q, e) for q, e, _ in api.calls if "FROM AutorunsResidualRows" in q)
+                            query_hashes[hunt_id] = live.sha256_json({"vql": query, "env": env})
+
+                self.assertEqual(len(exchanges), 6)
+                self.assertEqual(dump.summary()["saved_count"], expected_count)
+                manifest = json.loads((dump.directory / "manifest.json").read_bytes())
+                self.assertEqual(manifest["requested_limit"], int(limit))
+                self.assertEqual(manifest["capture_all"], limit == "0")
+                self.assertEqual(manifest["rendered_count"], len(modes))
+                self.assertEqual(manifest["response_count"], expected_count + 2)
+                self.assertEqual([p["review_mode"] for p in manifest["prompts"]], modes[:expected_count])
+                position = 0
+                for n, part in enumerate(manifest["prompts"]):
+                    self.assertEqual(part["artifact"], AUTORUNS_ARTIFACT)
+                    self.assertEqual((part["part_number"], part["row_count"]), (1, 1))
+                    self.assertEqual(part["hunt_id"], f"H.focused-{n}")
+                    self.assertIn(f"hunt:H.focused-{n}", part["persistence"]["source_ids"])
+                    self.assertEqual(part["first_reference"], part["last_reference"])
+                    if modes[n] != "autoruns-rmm":
+                        self.assertEqual(part["query_sha256"], query_hashes[part["hunt_id"]])
+                    statuses = ["rejected", "accepted"] if n < 2 else ["accepted"]
+                    self.assertEqual([a["validation_status"] for a in part["attempts"]], statuses)
+                    for attempt in part["attempts"]:
+                        for name, expected in zip(("prompt", "response"), exchanges[position]):
+                            path = dump.directory / attempt[f"{name}_file"]
+                            self.assertEqual(path.read_bytes(), expected.encode())
+                            self.assertEqual(attempt[f"{name}_sha256"], hashlib.sha256(expected.encode()).hexdigest())
+                            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                        position += 1
 
     def test_focused_autoruns_ai_selects_and_drills_context_in_one_pass(self):
         api = FakeAutorunsUseCaseApi()

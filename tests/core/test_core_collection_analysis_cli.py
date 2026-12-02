@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from vraptor.agent import runtime as agent_runtime
 from vraptor.agent.config import ResolvedAgentExecution
 from vraptor.agent.config import ResolvedAgentRoute
 from vraptor.analyze import limits as analysis_limits
@@ -1581,12 +1582,23 @@ class CollectionAnalysisCliTest(unittest.TestCase):
             root = Path(directory)
             collection_analysis_cli.collection.CASE_ROOT = root
 
-            def fail(**kwargs):
-                kwargs["paths"]["runtime_dir"].mkdir(parents=True)
-                (kwargs["paths"]["runtime_dir"] / "transient.json").write_text(
-                    "{}", encoding="utf-8"
+            async def fail(**kwargs):
+                runtime_dir = kwargs["paths"]["runtime_dir"]
+                runtime_dir.mkdir(parents=True)
+                (runtime_dir / "transient.json").write_text("{}", encoding="utf-8")
+                adapter = mock.Mock(configuration=analyst)
+                adapter.execute = mock.AsyncMock(side_effect=agent_runtime.AgentProviderException(
+                    agent_runtime.AgentError("authentication", "simulated runtime failure",
+                                             provider_status=401, request_id="req-fixture")
+                ))
+                runner = agent_runtime.ApiAgentRunner(adapter, persist_runtime_files=False)
+                result = await runner.run(
+                    agent_runtime.AgentRequest(
+                        task_id="fixture", prompt="test", output_name="test.txt", metadata={"stage": "chunk"}
+                    ),
+                    output_dir=runtime_dir, workdir=runtime_dir,
                 )
-                raise RuntimeError("simulated runtime failure")
+                raise RuntimeError(result.error)
 
             with mock.patch.object(
                 collection_analysis_cli,
@@ -1629,6 +1641,11 @@ class CollectionAnalysisCliTest(unittest.TestCase):
             )
             self.assertEqual(debug["status"], "failed")
             self.assertEqual(debug["attempt_failure_count"], 1)
+            attempt, = debug["provider_attempts"]
+            self.assertEqual(attempt["error_classification"], "authentication")
+            self.assertEqual(attempt["provider_status"], 401)
+            self.assertEqual(attempt["provider_request_id"], "req-fixture")
+            self.assertNotIn("error", attempt)
             self.assertNotIn("simulated runtime failure", json.dumps(debug))
             self.assertFalse(
                 root.joinpath(
