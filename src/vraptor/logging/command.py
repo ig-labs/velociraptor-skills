@@ -167,7 +167,7 @@ def _operation_status(lines: list[str], *, now: datetime | None = None) -> list[
             record["purpose"] = fields.get("purpose") or fields.get("query", "unknown")
         if fields.get("server_message"):
             record["last_server_message"] = fields["server_message"]
-        if message in {"Command completed", "Command failed", "Command interrupted"}:
+        if message in {"Command completed", "Command failed", "Command interrupted", "Command partial"}:
             record["terminal"] = message.removeprefix("Command ")
     for record in records.values():
         age = max(0, int((now - datetime.fromisoformat(record["updated"].replace("Z", "+00:00"))).total_seconds()))
@@ -281,6 +281,8 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Read the user-level ledger for operations without a case.")
     usage_parser.add_argument("--json", action="store_true")
     usage_parser.add_argument("--ledger-only", action="store_true", help="Exclude older progress-log usage.")
+    usage_parser.add_argument("--group-by", action="append", choices=("stage", "route"), default=[],
+                              help="Break down retained tokens by this field. Repeat to group by both.")
     return parser
 
 
@@ -375,7 +377,7 @@ def _run(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "usage":
         from vraptor.logging.usage_report import render, summarize
-        report = summarize(_log_dir(args), ledger_only=args.ledger_only)
+        report = summarize(_log_dir(args), ledger_only=args.ledger_only, group_by=tuple(args.group_by))
         print(json.dumps(report, indent=2) if args.json else render(report))
         return 0 if report["coverage"]["retained_records_consistent"] else 2
     if args.command == "list":

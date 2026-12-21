@@ -22,6 +22,8 @@ api_role_profile = "provisioning-admin"
 
 [api]
 grpc_max_message_bytes = 67108864
+# Concurrent result streams per server and workstation user (1 to 8).
+bulk_readers = 1
 
 # [credentials]
 # env_file = "~/.config/vraptor/credentials.env"

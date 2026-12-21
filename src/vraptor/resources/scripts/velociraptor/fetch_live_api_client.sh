@@ -90,25 +90,6 @@ require_cmd() {
     done
 }
 
-bootstrap_ssh_known_hosts() {
-    local scan_output=""
-    local known_hosts_dir
-
-    known_hosts_dir="$(dirname "$LOCAL_KNOWN_HOSTS_FILE")"
-    mkdir -p "$known_hosts_dir"
-    if [ -f "$LOCAL_KNOWN_HOSTS_FILE" ] && ssh-keygen -F "$SERVER_IP" -f "$LOCAL_KNOWN_HOSTS_FILE" >/dev/null 2>&1; then
-        return 0
-    fi
-
-    info "Bootstrapping SSH host key cache for ${SERVER_IP} at ${LOCAL_KNOWN_HOSTS_FILE}"
-    scan_output="$(ssh-keyscan -H -T 5 -t rsa,ecdsa,ed25519 "$SERVER_IP" 2>/dev/null || true)"
-    if [ -z "$scan_output" ]; then
-        error "Could not retrieve an SSH host key from ${SERVER_IP}. Verify network reachability and retry."
-    fi
-    printf '%s\n' "$scan_output" >> "$LOCAL_KNOWN_HOSTS_FILE"
-    chmod 600 "$LOCAL_KNOWN_HOSTS_FILE"
-}
-
 json_escape() {
     local value="${1-}"
     value="${value//\\/\\\\}"
@@ -323,7 +304,7 @@ fi
 
 [ -n "$SERVER_IP" ] || error "--server-ip is required when remote API configuration must be fetched"
 
-require_cmd ssh scp ssh-keyscan ssh-keygen mkdir chmod mv rm
+require_cmd ssh scp mkdir chmod mv rm
 if [ -z "$IDENTITY_FILE" ]; then
     error "Missing required config: set VELO_REMOTE_SSH_KEY in .env or the shell environment"
 fi
@@ -335,8 +316,8 @@ SSH_KEYCHAIN_ARGS=()
 if [[ "$(uname -s)" == "Darwin" ]]; then
     SSH_KEYCHAIN_ARGS=(-o UseKeychain=yes -o AddKeysToAgent=yes)
 fi
-SCP_ARGS=(-o BatchMode=yes -o IdentitiesOnly=yes "${SSH_KEYCHAIN_ARGS[@]}" -o UserKnownHostsFile="$LOCAL_KNOWN_HOSTS_FILE" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -i "$IDENTITY_FILE")
-SSH_ARGS=(-o BatchMode=yes -o IdentitiesOnly=yes "${SSH_KEYCHAIN_ARGS[@]}" -o UserKnownHostsFile="$LOCAL_KNOWN_HOSTS_FILE" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -i "$IDENTITY_FILE")
+SSH_ARGS=(-o BatchMode=yes -o IdentitiesOnly=yes "${SSH_KEYCHAIN_ARGS[@]}" -o UserKnownHostsFile="$LOCAL_KNOWN_HOSTS_FILE" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=yes -o StrictHostKeyChecking=accept-new -i "$IDENTITY_FILE")
+SCP_ARGS=("${SSH_ARGS[@]}")
 SSH_TARGET="${REMOTE_SSH_USER}@${SERVER_IP}"
 LOCAL_TEMP_PATH="${LOCAL_DEST_PATH}.tmp.$$"
 REMOTE_DEST_DIR="$(remote_dirname "$REMOTE_OUTPUT_PATH")"
@@ -344,8 +325,7 @@ prepare_remote_commands "$REMOTE_OUTPUT_PATH" "set -e; umask 077; mkdir -p $(she
 
 if [ "$DRY_RUN" -eq 1 ]; then
     printf 'umask 077\n'
-    printf 'ssh-keyscan -H -T 5 -t rsa,ecdsa,ed25519 %q >> %q\n' "$SERVER_IP" "$LOCAL_KNOWN_HOSTS_FILE"
-    printf 'mkdir -p %q\n' "$LOCAL_DEST_DIR"
+    printf 'mkdir -p %q %q\n' "$LOCAL_OUTPUT_ROOT" "$LOCAL_DEST_DIR"
     if [ "$REGENERATE_REMOTE_API" -eq 1 ]; then
         printf 'ssh'
         printf ' %q' "${SSH_ARGS[@]}"
@@ -371,7 +351,7 @@ fi
 
 trap 'rm -f "$LOCAL_TEMP_PATH"' EXIT
 ssh_host_key_start=$SECONDS
-bootstrap_ssh_known_hosts
+mkdir -p "$LOCAL_OUTPUT_ROOT"
 SSH_HOST_KEY_SECONDS=$((SECONDS - ssh_host_key_start))
 
 if [ "$REGENERATE_REMOTE_API" -eq 1 ]; then

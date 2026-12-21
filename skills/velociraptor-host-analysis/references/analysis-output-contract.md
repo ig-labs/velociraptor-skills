@@ -11,15 +11,24 @@
 
 ## Reference-only artifact/chunk result
 
-Require this compact tab-delimited body. Python owns artifact, chunk, row-range,
+Preserve the case context behind each lead. Reference each distinct observed
+customer credential exposure and the rows that identify its account, target
+and time. The [report contract](report-contract.md) governs the exact values
+rendered from these references. Never promise redaction based on model prose.
+
+For [split triage and assessment](../../../docs/reference/analysis-synthesis.md#triage-and-assessment),
+the high-volume analyst flags exact row references with notes. The reasoning
+analyst accounts for those flags and assigns finding priority.
+
+The legacy chunk protocol uses the following body. Python owns artifact, chunk, row-range,
 row-count, and status metadata, so the model must not repeat it:
 
 ```text
 RESULT	findings
 ```
 
-Allow only `FINDING`, `EVIDENCE`, `CONTEXT`, `LIMITATION`, and `FOLLOW_UP`,
-followed by `END`. A completed task with nothing relevant uses
+The protocol accepts `FINDING`, `EVIDENCE`, `CONTEXT`, `PRIORITY`,
+`LIMITATION` and `FOLLOW_UP`, followed by `END`. A completed task with nothing relevant uses
 `RESULT	no_reportable_findings`.
 
 Use exact source-qualified `Sxxxx-R<number>` references. `Sxxxx` identifies one

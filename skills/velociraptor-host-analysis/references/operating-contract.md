@@ -3,8 +3,11 @@
 ## Authorization boundary
 
 The user's Velociraptor task authorizes normal setup, exact collection reuse,
-collection, analysis, and host-directory writes. Require approval only before adding
-`--force-run` to bypass an exact prior flow unless already authorized.
+collection, analysis, and host-directory writes. Confirm replacement authority
+before selective collection retry or forcing a fresh bundle. In an automated
+investigation, the native driver owns the [single selective retry](../../../docs/contracts/investigation-run.md#selective-baseline-recovery)
+included in new standard baseline grants. Leave any additional approval to
+the operator.
 
 Use `collect analyze` as the single owner of automatic collection and analysis. Do
 not manually launch agents, run per-artifact commands, or recreate its worker pool.
@@ -28,9 +31,9 @@ not manually launch agents, run per-artifact commands, or recreate its worker po
 - If one result component fails, preserve accepted sibling component rows and mark
   the artifact partial. Discard the artifact only when no component rows are usable.
 - One host-scoped async scheduler owns all direct and chunk work. Artifact groups
-  are dynamic lanes sharing one runner/client and one flat global concurrency limit,
-  with one `max_concurrency + 1` production-credit bound. No nested agent holds a
-  worker slot while waiting for child tasks.
+  run in lanes. Stages bound to one model profile share its runner,
+  concurrency and `max_concurrency + 1` production credits. See
+  [analysis route profiles](../../../docs/model-execution.md#analysis-route-profiles).
 - Retry a validation-rejected response using the configured budget (two extra
   attempts by default) and a value-free brief containing every defect. Preserve diagnostics after a
   successful retry. Never redispatch an accepted task in the same run.
@@ -52,8 +55,11 @@ Rank exact matches:
 3. failed, cancelled, stopped, timed out, or unknown;
 4. no match.
 
-Reuse the first two. Require `--force-run` for the third. Different artifacts,
-parameters, time bounds, target scope, or timeouts are not exact matches.
+Reuse the first two. Preview the recovery plan with `collect check` and the
+original collection arguments. Use `--retry-failed-flows` with those arguments
+on `collect analyze` for authorized replacement of failed flows; unresolved
+state blocks selective retry. Different artifacts, parameters, time bounds,
+target scope or timeouts are not exact matches.
 
 Keep ordinary rows server-side. Use explicit export only for immutable evidence,
 offline work, or interoperability.
@@ -80,9 +86,11 @@ and then regenerated from completed request checkpoints as cumulative host memor
 No compatibility mirror is written. Do not persist raw CSV, prompts, analyst runtime
 files, detailed task records, or bulk flow rows.
 
-After a collection polling timeout, rerun `collect analyze` with the exact reported
-`--request-id`. The server remains authoritative for flow state and rows. Do not
-replace unchanged flows automatically.
+At the foreground deadline, expose the pending flow IDs, partial findings and
+suggested next check. The request's analysis directory retains resumable work.
+Check server state once on the next pass, then use the exact request to review
+newly available evidence. See
+[host flow monitoring and handoff](../../../docs/reference/analysis-recovery.md#host-flow-monitoring-and-handoff).
 
 A terminal failed component remains held until `--retry-failed --request-id ID`
 resumes its failed stages. A chunk whose corrections all fail validation is

@@ -6,12 +6,15 @@ import json
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from vraptor.agent.config import ResolvedAgentExecution, ResolvedAgentRoute
-from vraptor.analyze import cli_arguments, prompt_debug, stack_review as generic_stack_review
+import pytest
+
+from vraptor.agent.config import ResolvedAgentExecution, ResolvedAgentRoute, RouteSet
+from vraptor.analyze import cli_arguments, prompt_debug, report_priority, stack_review as generic_stack_review
 from vraptor.hunt import command as hunt_command
 from vraptor.hunt import live
 
@@ -277,6 +280,84 @@ class GenericStackReviewTest(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
+    def test_field_recommendation_reuses_positions_and_rechecks_changed_guidance(self):
+        rows = pslist_rows()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            store = generic_stack_review.recovery.ChunkStore(root / "generation")
+            execute = mock.Mock(return_value=("SIGNATURE\tName\tReview repeated values.\nEND", {}))
+            options = dict(artifact=PSLIST_ARTIFACT, question="Review", workdir=root, executor=execute,
+                           part_checkpoint=store)
+            first = generic_stack_review.recommend_runtime_stack_fields(rows, **options)
+            second = generic_stack_review.recommend_runtime_stack_fields(rows, **options)
+            self.assertEqual(execute.call_count, 1)
+            self.assertEqual(second["attempt_count"], 0)
+            self.assertEqual(first["signature_fields"], second["signature_fields"])
+            self.assertEqual(first["recommendation_sha256"], second["recommendation_sha256"])
+            stored = "".join(p.read_text() for p in store.directory.glob("*.json"))
+            self.assertNotIn("svchost", stored)
+            self.assertNotIn("Review repeated values", stored)
+            # Legacy selection payloads with extra evidence are ineligible even
+            # if the positions and both digests are otherwise valid.
+            read = store.get
+            with mock.patch.object(store, "get", side_effect=lambda task: {**read(task), "source": "private"}):
+                rerun = generic_stack_review.recommend_runtime_stack_fields(rows, **options)
+            self.assertEqual(rerun["attempt_count"], 1)
+            generic_stack_review.recommend_runtime_stack_fields(rows, **options, field_guidance="Prefer stable fields")
+            self.assertEqual(execute.call_count, 3)
+
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_native_stack_reuses_validated_parts_and_avoids_echoed_source_prose(self):
+        group = {"group_id": "private-group-id", "values": ["private-value"], "count": 2,
+                 "source_rows": [{"Command": "private-command"}]}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            store = generic_stack_review.recovery.ChunkStore(root / "generation")
+            options = dict(question="Review", workdir=root, part_checkpoint=store)
+            aggregate = mock.Mock(return_value=("FLAG\t1\tnotable\tlow\tInspect ownership.\nEND", {"input_tokens": 7}))
+            for i in range(2):
+                result = generic_stack_review.review_streaming_groups([group], executor=aggregate, **options)
+                self.assertEqual(result["manifest"]["reused_part_count"], i)
+                self.assertEqual(result["flagged_groups"][0]["values"], ["private-value"])
+            self.assertEqual(aggregate.call_count, 1)
+            followup = mock.Mock(return_value=("ASSESSMENT\tprivate-group-id\tnotable\tlow\tUnresolved.\tInspect ownership.\nEND", {}))
+            for i in range(2):
+                result = generic_stack_review.review_enriched_groups([group], executor=followup, **options)
+                self.assertEqual(result["manifest"]["reused_part_count"], i)
+            self.assertEqual(followup.call_count, 1)
+            self.assertNotIn("private-", "".join(p.read_text() for p in store.directory.glob("*.json")))
+            # Simulate a validly hashed pre-policy decision that contains an exact
+            # source value. It must miss even though it passes the native validator.
+            unsafe = {"decisions": [{"kind": "ASSESSMENT", "position": 0,
+                       "disposition": "notable", "severity": "low", "summary": "Unresolved.",
+                       "reason": "Inspect private-command."}]}
+            with mock.patch.object(store, "get", return_value=unsafe):
+                result = generic_stack_review.review_enriched_groups([group], executor=followup, **options)
+            self.assertEqual(result["manifest"]["reused_part_count"], 0)
+            self.assertEqual(result["assessments"][0]["reason"], "Inspect ownership.")
+            self.assertEqual(followup.call_count, 2)
+            options["question"] = "Second review"
+            followup.return_value = ("ASSESSMENT\tprivate-group-id\tnotable\tlow\tUnresolved.\tInspect private-command.\nEND", {})
+            for _ in range(2):
+                result = generic_stack_review.review_enriched_groups([group], executor=followup, **options)
+                self.assertEqual(result["manifest"]["reused_part_count"], 0)
+            self.assertNotIn("private-command", "".join(p.read_text() for p in store.directory.glob("*.json")))
+
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_native_review_checkpoint_failure_does_not_repeat_accepted_model_call(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            store = generic_stack_review.recovery.ChunkStore(root / "generation")
+            execute = mock.Mock(return_value=("END", {}))
+            with mock.patch.object(store, "accept", side_effect=OSError("checkpoint write interrupted")):
+                with self.assertRaisesRegex(OSError, "checkpoint write interrupted"):
+                    generic_stack_review.review_streaming_groups(
+                        [{"values": ["one"], "count": 1}], question="Review", workdir=root,
+                        part_checkpoint=store, executor=execute,
+                    )
+            self.assertEqual(execute.call_count, 1)
+            self.assertTrue(store.failed)
+
     def test_field_recommendation_line_protocol_parses_nullable_scope(self):
         payload = generic_stack_review._parse_field_recommendation(
             "SCOPE\tNONE\tNo safe\tscope field.\n"
@@ -312,6 +393,9 @@ class GenericStackReviewTest(unittest.TestCase):
             self.assertIn("severity must be one of critical, high, medium, low.", prompt)
             self.assertIn("independently of evidence confidence", prompt)
             self.assertIn("protocol has no confidence column", prompt)
+            self.assertNotIn(report_priority.ASSESSMENT_PRIORITY_GUIDANCE, prompt)
+        self.assertNotIn(report_priority.ASSESSMENT_PRIORITY_GUIDANCE, generic_stack_review._prompt(sparse=True, **args))
+        self.assertIn(report_priority.ASSESSMENT_PRIORITY_GUIDANCE, generic_stack_review._followup_prompt(sparse=True, **args))
 
     def test_new_stack_outputs_reject_legacy_info_priority(self):
         for level in ("info", "informational", "unranked"):
@@ -524,6 +608,7 @@ class GenericStackReviewTest(unittest.TestCase):
         self.assertIn('"Name", "Exe", "CommandLine"', observed_prompt[0])
         self.assertIn("cohesive process identity", observed_prompt[0])
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_unprofiled_pslist_uses_global_one_field_rare_first_stack(self):
         api = DynamicStackApi(
             pslist_rows(),
@@ -541,10 +626,18 @@ class GenericStackReviewTest(unittest.TestCase):
                 {"field": "Pid", "reason": "Per-process identifier."}
             ],
         }
+        reply = recommendation_executor(recommendation)
+        routes = []
+
+        def respond(task, **kwargs):
+            routes.append((task.metadata["stage"], task.metadata["analysis_routing"]["route"]))
+            output, usage = reply(prompt=task.prompt)
+            return SimpleNamespace(status="succeeded", output=output, usage=usage)
+
+        runner = mock.Mock()
+        runner.run.side_effect = respond
         with tempfile.TemporaryDirectory() as temp_dir, mock.patch.object(
-            generic_stack_review.autoruns_ai_review,
-            "run_agent_text_async",
-            side_effect=recommendation_executor(recommendation),
+            generic_stack_review.autoruns_ai_review, "_review_runner", return_value=runner,
         ):
             hunt_root = Path(temp_dir) / "H.dynamic-pslist"
             result = live.analyze_live_hunt(
@@ -562,6 +655,11 @@ class GenericStackReviewTest(unittest.TestCase):
                 if path.is_file()
             )
 
+        self.assertEqual(routes, [
+            ("stack-field-recommendation", "reasoning"),
+            ("stack-aggregate", "high-volume"),
+            ("stack-followup", "reasoning"),
+        ])
         discovery = result["stack_discovery"][PSLIST_ARTIFACT]
         stack = result["streaming_stacks"][PSLIST_ARTIFACT]
         self.assertEqual(discovery["sample_row_count"], 20)
@@ -949,6 +1047,7 @@ class GenericStackReviewTest(unittest.TestCase):
                     autoruns_ai_review_enabled=True,
                 )
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_dynamic_scoped_group_requeries_original_rows_before_disposition(self):
         api = DynamicStackApi(
             netstat_rows(),
@@ -1032,6 +1131,39 @@ class GenericStackReviewTest(unittest.TestCase):
         self.assertIn("`Name`", drilldown_queries[-1])
         self.assertIn("`Status`", drilldown_queries[-1])
 
+    def test_both_hunt_review_prompts_use_observed_host_prevalence(self):
+        groups = [
+            {"group_id": str(i), "artifact": ARTIFACT, "count": 20, "host_count": hosts,
+             "host_denominator": denominator, "host_prevalence_percent": 999.0}
+            for i, (hosts, denominator) in enumerate([(2, 32), (0, 32), (4, 0), (7, 5),
+                                                      (None, None), (0, 0), (None, 20)])
+        ]
+        expected = [("2", "32", "6.25"), ("0", "32", "0.0"), ("4", "", ""),
+                    ("7", "", ""), ("", "", ""), ("0", "0", ""), ("", "20", "")]
+
+        def execute(**kwargs):
+            guidance, csv_text = kwargs["prompt"].rsplit("CSV:\n", 1)
+            self.assertIn("clients with observed hunt flows", guidance)
+            rows = list(csv.DictReader(io.StringIO(csv_text)))
+            self.assertEqual([(row["HostCount"], row["HostDenominator"], row["HostPrevalencePercent"])
+                              for row in rows], expected)
+            if "GroupId" in rows[0]:
+                return followup_response([
+                    dict(group_id=row["GroupId"], disposition="notable", severity="low",
+                         summary="Check context", reason="Verify observed execution")
+                    for row in rows
+                ]), {}
+            return flag_response(), {}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for review in (generic_stack_review.review_streaming_groups,
+                           generic_stack_review.review_enriched_groups):
+                with self.subTest(review=review.__name__):
+                    result = review(groups, workdir=Path(temp_dir), question="Review",
+                                    maximum_evidence_tokens=2000, executor=execute,
+                                    capture_scope={"hunt_id": "H.test", "artifact": ARTIFACT})
+                    self.assertEqual(result["manifest"]["reviewed_group_count"], len(groups))
+
     def test_stack_threshold_boundary_and_all_excluded(self):
         groups = [dict(artifact=ARTIFACT, scope={}, stack_id="family",
                        logical_dimensions=["EvidenceFamily"], values=[f"family-{count}"],
@@ -1099,6 +1231,7 @@ class GenericStackReviewTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "no usable stack"):
                     live.analyze_live_hunt(api, **params, stack_max_total_rows=99)
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_review_is_lazy_bounded_and_retains_only_flagged_limit(self):
         yielded = 0
         observed_at_first_execute = []
@@ -1158,6 +1291,7 @@ class GenericStackReviewTest(unittest.TestCase):
         self.assertLess(observed_at_first_execute[0], 100)
         self.assertEqual(len(result["flagged_groups"]), 7)
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_live_generic_stack_streams_all_groups_without_total_limit(self):
         api = StreamingStackApi()
         aggregate_rows_seen = []
@@ -1223,7 +1357,11 @@ class GenericStackReviewTest(unittest.TestCase):
         self.assertEqual(streaming["followup_source_row_count"], 1)
         self.assertEqual(streaming["followup_exhaustive_group_count"], 1)
         self.assertEqual(aggregate_rows_seen[0]["HostCount"], "1")
-        self.assertIn("HostDenominator", aggregate_rows_seen[0])
+        for rows in (aggregate_rows_seen, followup_rows_seen):
+            self.assertEqual(rows[0]["HostDenominator"], "")
+            self.assertEqual(rows[0]["HostPrevalencePercent"], "")
+        for key in ("host_denominator", "host_prevalence_percent"):
+            self.assertIsNone(result["review_items"][0]["impact"][key])
         self.assertEqual(followup_rows_seen[0]["ImpactedMachines"], (
             '[{"fqdn":"test.example","client_id":"C.test","row_count":1}]'
         ))
@@ -1253,6 +1391,7 @@ class GenericStackReviewTest(unittest.TestCase):
             )
         )
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_stack_capture_shares_limit_across_aggregate_and_followup_retries(self):
         api = StreamingStackApi(group_count=2)
         api.org_id = "org-fixture"
@@ -1308,6 +1447,7 @@ class GenericStackReviewTest(unittest.TestCase):
                             self.assertEqual(raw, expected.encode())
                             self.assertEqual(hashlib.sha256(raw).hexdigest(), attempt[key + "_sha256"])
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_exhausted_validation_keeps_model_text_out_of_cli_errors(self):
         marker = "PRIVATE_MODEL_TEXT"
         cases = [
@@ -1353,6 +1493,42 @@ class GenericStackReviewTest(unittest.TestCase):
                             self.assertEqual(path.read_bytes(), reply.encode())
                     else:
                         self.assertFalse((case / "debug").exists())
+
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_routed_completion_only_reopens_for_a_changed_stack_stage(self):
+        base = _test_execution()
+
+        def execution(triage, synthesis):
+            routes = {
+                route: replace(base, route=replace(base.route, model=model))
+                for route, model in (("high-volume", triage), ("reasoning", "assessor"),
+                                     ("synthesis", synthesis), ("planner", synthesis))
+            }
+            return replace(base, route_set=RouteSet(default=base, routes=routes, configured=True))
+
+        api = StreamingStackApi(group_count=2)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            generic_stack_review.autoruns_ai_review, "run_agent_text_async",
+            return_value=(flag_response(), {}),
+        ) as model_call:
+            params = dict(investigation_id="IR1", hunt_row={"hunt_id": "H.routes", "state": "FINISHED"},
+                          request=artifact_request(GENERIC_STACK_ARTIFACT),
+                          hunt_root=Path(tmp) / "H.routes", autoruns_ai_review_enabled=True)
+            for spec, question, budget, calls in (
+                (base, "First question", 2000, 1),
+                (execution("triage-a", "synth-a"), "First question", 2000, 2),
+                (execution("triage-a", "synth-b"), "First question", 2000, 2),
+                (execution("triage-a", "synth-b"), "Second question", 2000, 3),
+                (execution("triage-a", "synth-b"), "Second question", 2100, 4),
+                (execution("triage-b", "synth-b"), "Second question", 2100, 5),
+                (base, "Second question", 2100, 6),
+            ):
+                with mock.patch.object(live, "resolve_agent_execution", return_value=spec):
+                    result = live.analyze_live_hunt(api, question=question, max_review_tokens=budget, **params)
+                self.assertEqual(result["result_review_coverage"], "complete")
+                self.assertEqual(model_call.call_count, calls)
+                manifest = result["streaming_stacks"][GENERIC_STACK_ARTIFACT]
+                self.assertEqual("execution_key" in manifest, spec.route_set is not None)
 
     def test_small_ai_enabled_hunt_still_runs_complete_stack_analysis(self):
         api = StreamingStackApi(group_count=20)

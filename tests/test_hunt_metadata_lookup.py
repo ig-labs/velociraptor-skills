@@ -64,6 +64,42 @@ class HuntMetadataLookupTest(unittest.TestCase):
 
         self.assertEqual([spec.artifact for spec in specs], ["artifact.files", "Artifact.Remote"])
 
+    def test_lookup_preserves_each_hunts_native_statistics(self):
+        stats = {
+            "total_clients_scheduled": 22, "total_finished_clients": 22,
+            "total_clients_with_results": "22", "total_clients_with_errors": 0,
+            "total_clients_without_results": 0, "total_collected_rows": 471,
+        }
+        rows = [
+            {"hunt_id": "H.old", "stats": {**stats, "stopped": True}},
+            {"hunt_id": "H.later", "stats": {"total_clients_scheduled": 20}},
+            {"hunt_id": "H.unknown"},
+        ]
+        for row in rows:
+            row["start_request"] = {"artifacts": ["Generic.Client.Info"]}
+        args = SimpleNamespace(
+            artifact=["Generic.Client.Info"], artifact_regex=None, target=None,
+            org_id="root", api_client_path=Path("fixture"), limit=0,
+        )
+        with mock.patch.object(self.module.collection, "VeloApiClient") as client:
+            api = client.return_value.__enter__.return_value
+            api.query.return_value = rows
+            output = self.module.command_lookup(args)
+        api.query.assert_called_once_with("SELECT * FROM hunts()")
+        reported = {hunt["hunt_id"]: hunt["server_hunt_stats"] for hunt in output["hunts"]}
+        self.assertEqual(reported, {
+            "H.old": {**stats, "total_clients_with_results": 22},
+            "H.later": {"total_clients_scheduled": 20}, "H.unknown": {},
+        })
+
+    def test_invalid_native_counts_are_unknown_while_zero_is_observed(self):
+        summary = self.module.hunt_summary_from_row({"stats": {
+            "total_clients_scheduled": None, "total_finished_clients": False,
+            "total_clients_with_results": -1, "total_collected_rows": 1.5,
+            "total_clients_with_errors": "0",
+        }})
+        self.assertEqual(summary["server_hunt_stats"], {"total_clients_with_errors": 0})
+
     def test_declared_artifacts_survive_unusable_specs(self):
         row = {"start_request": {
             "artifacts": ["Artifact.Remote"],
@@ -110,6 +146,7 @@ class HuntMetadataLookupTest(unittest.TestCase):
         info = {
             "hunt_id": "H.test",
             "state": "STOPPED",
+            "stats": {"total_finished_clients": 22},
             "Request": {"artifact_sources": ["Artifact.One/Source"]},
             "start_request": {"artifacts": ["Artifact.One"]},
         }
@@ -119,6 +156,7 @@ class HuntMetadataLookupTest(unittest.TestCase):
         result = self.module.query_single_hunt(api, "H.test")
 
         self.assertEqual(result["state"], "RUNNING")
+        self.assertEqual(result["stats"], {"total_finished_clients": 22})
         self.assertEqual(result["Request"], info["Request"])
         self.assertEqual(result["start_request"], info["start_request"])
         self.assertEqual(row, {"hunt_id": "H.test", "state": "RUNNING", "Request": None})
@@ -278,7 +316,7 @@ class HuntStatusMetadataReuseTest(unittest.TestCase):
 
     def test_default_refresh_still_queries_metadata_and_flows(self):
         api = object()
-        row = {"hunt_id": "H.test", "state": "RUNNING"}
+        row = {"hunt_id": "H.test", "state": "RUNNING", "stats": {"total_finished_clients": 22}}
         with (
             mock.patch.object(self.module, "query_single_hunt", return_value=row) as metadata_query,
             mock.patch.object(self.module, "query_hunt_flows", return_value=[]) as flow_query,
@@ -287,6 +325,8 @@ class HuntStatusMetadataReuseTest(unittest.TestCase):
         metadata_query.assert_called_once_with(api, "H.test")
         flow_query.assert_called_once_with(api, "H.test")
         self.assertEqual(result["hunt_id"], "H.test")
+        self.assertEqual(result["server_hunt_stats"], {"total_finished_clients": 22})
+        self.assertEqual(result["client_count"], 0)
 
     def test_default_refresh_missing_hunt_does_not_query_flows(self):
         with (

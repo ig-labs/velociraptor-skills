@@ -17,11 +17,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
+from vraptor.agent import specialized_session
 from vraptor.agent import diagnostics as agent_diagnostics
 from vraptor.analyze import limits as analysis_limits
 from vraptor.common import token_budget
 from vraptor.common.clock import now_utc
-from vraptor.common.hashing import canonical_json, sha256_file, sha256_json
+from vraptor.common.hashing import canonical_json, sha256_bytes, sha256_file, sha256_json
 from vraptor.agent.config import ResolvedAgentExecution
 from vraptor.agent.config import resolve_agent_execution
 from vraptor.agent.profiles import PROFILE_NAMES
@@ -29,6 +30,7 @@ from vraptor.agent.profiles import RESPONSE_DEPTH_NAMES
 from vraptor.agent.profiles import load_agent_profile_config
 from vraptor.agent.profiles import normalize_profile_name
 from vraptor.agent.profiles import normalize_response_depth
+from vraptor.autoruns import SUPPORTED_AUTORUNS_ARTIFACTS
 from vraptor.autoruns import pipeline as autoruns
 from vraptor.autoruns import ai_review as autoruns_ai_review
 from vraptor.autoruns import golden as autoruns_golden
@@ -39,6 +41,11 @@ from vraptor.analyze import flow as flow_analysis
 from vraptor.analyze import coordinator as flow_analysis_coordinator
 from vraptor.analyze import stack_review as generic_stack_review
 from vraptor.analyze import prompt_debug
+from vraptor.analyze.recovery import ChunkStore
+from vraptor.analyze import flagged_items, shadow_capture, triage, triage_mode
+from vraptor.analyze.stage_identity import stage_execution_identity
+from vraptor.hunt.checkpoint_lock import locked_hunt_writer
+from vraptor.hunt import coverage as hunt_coverage
 from vraptor.hunt import operations as hunting
 from vraptor.artifacts import persistence as persistence_policy
 from vraptor.logging import operations as operation_log
@@ -136,10 +143,7 @@ FILTER_REFERENCE_ENV_VAR = "VELO_HUNT_FILTER_PATHS"
 LOLBIN_REFERENCE_PATH = (
     resource_root() / "windows-lolbins.json"
 )
-AUTORUNS_ARTIFACTS = {
-    "IG.Windows.Sysinternals.Autoruns",
-    "Windows.Sysinternals.Autoruns",
-}
+AUTORUNS_ARTIFACTS = frozenset(SUPPORTED_AUTORUNS_ARTIFACTS)
 AUTORUNS_USE_CASES = {
     "autoruns-lolbin",
     "autoruns-rmm",
@@ -170,7 +174,7 @@ FILTER_STATUSES = {
     "retired",
 }
 FILTER_OPERATORS = {"eq", "regex"}
-TERMINAL_HUNT_STATES = {"FINISHED", "STOPPED"}
+TERMINAL_HUNT_STATES = hunt_coverage.TERMINAL_HUNT_STATES
 
 
 def source_review_strategy(
@@ -1215,7 +1219,7 @@ def streaming_stack_vql(
         f"FROM {source_vql(source)}"
         f"{clause}\n"
         f"GROUP BY {', '.join([*aliases, 'ClientId'])}\n"
-        f"SELECT {', '.join(aliases)}, count() AS HostCount, "
+        f"SELECT {', '.join(aliases)}, sum(item=if(condition=ClientId, then=1, else=0)) AS HostCount, "
         "sum(item=HostRows) AS Count\n"
         "FROM StackHostGroups\n"
         f"GROUP BY {', '.join(aliases)}\n"
@@ -1241,6 +1245,14 @@ def impacted_hosts_vql(
         "GROUP BY ClientId, Fqdn\n"
         "ORDER BY RowCount DESC"
     )
+
+
+def stack_host_impact(host_count: int | None, denominator: int | None) -> str:
+    if host_count is None:
+        return "an unknown number of identified hosts"
+    if denominator and 0 <= host_count <= denominator:
+        return f"{host_count}/{denominator} observed hunt clients ({host_count / denominator:.1%})"
+    return f"{host_count} identified hosts"
 
 
 def quote_vql_field_identifier(field: str) -> str:
@@ -2439,10 +2451,9 @@ def load_state(
             raise RuntimeError(
                 f"Review item manifest {review_manifest_path} belongs to another hunt."
             )
-        for item in manifest.get("review_items") or []:
-            if not isinstance(item, dict):
-                continue
-            review_state = item.get("review_state")
+        review_states = [item.get("review_state") for item in manifest.get("review_items") or []
+                         if isinstance(item, dict)]
+        for review_state in [*review_states, *(manifest.get("retained_review_states") or [])]:
             if not isinstance(review_state, dict):
                 continue
             artifact = str(review_state.get("artifact") or "")
@@ -3440,6 +3451,7 @@ def iter_autoruns_stack_rows(
         if total <= 0:
             continue
         yield {
+            **row,
             "ImagePath": str(row.get("ImagePath") or ""),
             "LaunchString": str(row.get("LaunchString") or ""),
             "Signer": str(row.get("Signer") or ""),
@@ -3769,6 +3781,7 @@ def analyze_autoruns_streaming_workflow(
     hunt_id: str,
     artifact: str,
     use_case: str,
+    question: str,
     profile: dict[str, Any],
     artifact_state: dict[str, Any],
     state: dict[str, Any],
@@ -3780,6 +3793,7 @@ def analyze_autoruns_streaming_workflow(
     token_encoding: str,
     analyst_execution: ResolvedAgentExecution | None = None,
     source: review_source.ReviewSource | None = None,
+    part_checkpoint: ChunkStore | None = None,
 ) -> list[dict[str, Any]]:
     """Run live Autoruns stacking and review without sectional data files."""
 
@@ -3849,6 +3863,38 @@ def analyze_autoruns_streaming_workflow(
     if not ai_review_enabled:
         return []
 
+    split = triage_mode.enabled()
+    directory = paths["root"] / "flagged-items"
+    capture_scope = {
+        "stage": "autoruns_focused_stack", "hunt_id": hunt_id, "artifact": artifact,
+        "org_id": str(getattr(api, "org_id", "") or "root"), "query_sha256": query_hash,
+    }
+    if split:
+        workflow.update(flagged_items_dir=str(directory), flagged_item_count=0)
+
+    shadow_scope = None
+    if split and shadow_capture.enabled():
+        shadow_scope = {
+            **capture_scope, "source": "autoruns-residual-stack", "review_mode": use_case,
+            "investigation_id": state.get("investigation_id", ""),
+        }
+        if source is not None:
+            shadow_scope["review_source"] = source.identity()
+
+    def save_flag(flag: dict[str, str], row: dict[str, Any]) -> str:
+        group_scope = {
+            **capture_scope, "scope_type": "hunt", "review_mode": use_case, "source": "autoruns-residual-stack",
+            "investigation_id": state.get("investigation_id", ""),
+        }
+        if source is not None:
+            group_scope["review_source"] = source.identity()
+        item_id = flagged_items.save_item(
+            directory, scope=group_scope,
+            ref=flag["ref"], kind=flag["kind"], notes=flag["notes"], evidence=row, question=question,
+        )
+        workflow["flagged_item_count"] += 1
+        return item_id
+
     operation_log.emit("autoruns_review_started", stage="autoruns_ai_review",
                        rows=stack_source_rows)
     try:
@@ -3862,25 +3908,33 @@ def analyze_autoruns_streaming_workflow(
             maximum_evidence_tokens=max_review_tokens,
             token_encoding=token_encoding,
             review_mode=use_case,
+            stage="autoruns-focused-review",
             prompt_builder=lambda **kwargs: autoruns_ai_review._focused_stack_prompt(
                 **kwargs,
                 use_case=use_case,
             ),
             execution=analyst_execution,
-            capture_scope={
-                "stage": "autoruns_focused_stack", "hunt_id": hunt_id, "artifact": artifact,
-                "org_id": str(getattr(api, "org_id", "") or "root"), "query_sha256": query_hash,
-            },
+            part_checkpoint=part_checkpoint,
+            capture_scope=capture_scope,
+            **({"shadow_scope": shadow_scope} if shadow_scope is not None else {}),
+            **({"on_flagged_item": save_flag, "flagged_items_dir": directory, "assessment_question": question}
+               if split else {}),
         )
-    except prompt_debug.PromptCaptureError:
+    except (prompt_debug.PromptCaptureError, shadow_capture.CaptureError):
         raise
     except Exception as exc:
+        if part_checkpoint is not None:
+            part_checkpoint.failed = True
         operation_log.emit("autoruns_review_failed", level="error",
                            stage="autoruns_ai_review", error_code="autoruns_classification_failed",
                            error_class=type(exc).__name__)
         workflow["stage"] = "ai_classification_failed"
+        failed_stage = "autoruns-classification" if split else "autoruns-focused-review"
+        if isinstance(exc, autoruns_ai_review.AutorunsStageError):
+            failed_stage = exc.stage
         workflow["ai_review"] = {
-            "model": analyst_execution.model,
+            "model": analysis_limits.execution_for_stage(analyst_execution, failed_stage).model if analyst_execution else "",
+            **({"failed_stage": failed_stage} if split else {}),
             "error": str(exc),
             "runtime_files_persisted": False,
         }
@@ -3972,6 +4026,63 @@ def analyze_autoruns_streaming_workflow(
     return []
 
 
+def streaming_stack_execution_key(
+    execution: ResolvedAgentExecution | None, manifest: dict[str, Any], *,
+    question: str, max_review_tokens: int, discovery_rows: int,
+    max_flagged_groups: int, max_followup_rows: int, token_encoding: str,
+) -> str:
+    """Bind automatic completion to the question, inputs and contributing stages."""
+    split = triage_mode.enabled()
+    if execution is None or (execution.route_set is None and not split):
+        return ""
+    stages = ["stack-aggregate"]
+    if manifest.get("runtime_profile_ephemeral"):
+        stages.append("stack-field-recommendation")
+    if (manifest.get("followup") or {}).get("part_count") or (
+        split and any(flag.get("pending_reason") == "reasoning_evidence_token_limit"
+                      for flag in manifest.get("pending_flags") or [])
+    ):
+        stages.append("stack-followup")
+    inputs = []
+    for stage in stages:
+        contract = generic_stack_review.SCHEMA_VERSION
+        if split and stage == "stack-followup":
+            contract = generic_stack_review.ASSESSMENT_CONTRACT
+        identity = stage_execution_identity(execution, stage, contract)
+        if execution.route_set is None:
+            inputs.append({
+                "stage": stage, "contract_version": contract, **identity, "evidence_cap": max_review_tokens,
+                "token_encoding": token_encoding,
+            })
+        else:
+            limits = execution.route_set.analysis_limits.for_route(identity["route"])
+            inputs.append({
+                **identity,
+                "limits": limits.identity(),
+                "evidence_cap": min(max_review_tokens, limits.maximum_evidence_tokens_per_item),
+            })
+    return sha256_json({
+        **({"triage_contract": triage.TRIAGE_CONTRACT, "flagged_item_schema": flagged_items.SCHEMA_VERSION,
+            "save_before_drilldown": True}
+           if split else {}),
+        "question": question,
+        "stages": inputs,
+        "max_flagged_groups": max_flagged_groups,
+        "discovery_rows": discovery_rows if manifest.get("runtime_profile_ephemeral") else None,
+        "max_followup_rows": max_followup_rows if "stack-followup" in stages else None,
+    })
+
+
+def _capture_stack_review(*, execution, artifact, question, source, chunk_id, rows, status, response=None):
+    reviewer = analysis_limits.execution_for_stage(execution, "stack-aggregate")
+    shadow_capture.write_batch(
+        capability=shadow_capture.capability(artifact, "hunt"), artifact=artifact,
+        profile=reviewer.route.execution_profile or reviewer.model,
+        source={**source, "workflow": "generic-stack", "route_sha256": reviewer.route.identity()},
+        chunk_id=chunk_id, question=question, rows=rows, status=status, response=response,
+    )
+
+
 def analyze_generic_streaming_stack_workflow(
     api: Any,
     *,
@@ -3989,7 +4100,7 @@ def analyze_generic_streaming_stack_workflow(
     reviewed_signatures: list[dict[str, Any]],
     max_flagged_groups: int,
     max_followup_rows: int,
-    host_denominator: int,
+    host_denominator: int | None,
     max_review_tokens: int,
     discovery_rows: int,
     stack_field_preferences: list[str],
@@ -3998,8 +4109,10 @@ def analyze_generic_streaming_stack_workflow(
     analyst_execution: ResolvedAgentExecution | None = None,
     source: review_source.ReviewSource | None = None,
     stack_max_total_rows: int | None = None,
+    part_checkpoint: ChunkStore | None = None,
 ) -> list[dict[str, Any]] | None:
     """Stream a curated or ephemeral complete aggregate through analyst slots."""
+    split = triage_mode.enabled()
     selected_scope = stack_for_role(profile, "scope")
     selected_signature = (
         stack_for_role(profile, "family_signature")
@@ -4036,7 +4149,8 @@ def analyze_generic_streaming_stack_workflow(
             ),
             "observed_statistics_hash": "",
             "selected_model": (
-                analyst_execution.model if analyst_execution is not None else ""
+                analysis_limits.execution_for_stage(analyst_execution, "stack-field-recommendation").model
+                if analyst_execution is not None else ""
             ),
             "recommendation_hash": "",
             "validated_scope_field": "",
@@ -4068,6 +4182,7 @@ def analyze_generic_streaming_stack_workflow(
             preferred_fields=stack_field_preferences,
             field_guidance=stack_field_guidance,
             execution=analyst_execution,
+            part_checkpoint=part_checkpoint,
         )
         discovery_metadata.update(
             {
@@ -4209,7 +4324,6 @@ def analyze_generic_streaming_stack_workflow(
                     for index in range(1, len(signature_dimensions) + 1)
                 ]
                 count = int(group_row.get("Count") or 0)
-                host_count = int(group_row.get("HostCount") or 0)
                 if count <= 0:
                     continue
                 group_count += 1
@@ -4236,6 +4350,7 @@ def analyze_generic_streaming_stack_workflow(
                     "artifact": artifact,
                     "scope": scope,
                     "scope_count": scope_count,
+                    **({"aggregate": group_row} if split else {}),
                     "stack_id": signature_id,
                     "stack_purpose": str(
                         signature_stack.get("purpose") or ""
@@ -4246,13 +4361,8 @@ def analyze_generic_streaming_stack_workflow(
                     "scope_server_dimensions": scope_dimensions,
                     "values": values,
                     "count": count,
-                    "host_count": host_count,
+                    "host_count": group_row.get("HostCount"),
                     "host_denominator": host_denominator,
-                    "host_prevalence_percent": (
-                        round(host_count / host_denominator * 100, 2)
-                        if host_denominator
-                        else 0.0
-                    ),
                     "accounting_id": accounting_id,
                     "query": select_vql(
                         projection,
@@ -4320,7 +4430,6 @@ def analyze_generic_streaming_stack_workflow(
                 for index in range(1, len(aggregate_dimensions) + 1)
             ]
             count = int(group_row.get("Count") or 0)
-            host_count = int(group_row.get("HostCount") or 0)
             if count <= 0:
                 continue
             scope_values = all_values[: len(scope_dimensions)]
@@ -4354,6 +4463,7 @@ def analyze_generic_streaming_stack_workflow(
                 "artifact": artifact,
                 "scope": scope,
                 "scope_count": remaining,
+                **({"aggregate": group_row} if split else {}),
                 "stack_id": signature_id,
                 "stack_purpose": str(signature_stack.get("purpose") or ""),
                 "logical_dimensions": logical_dimensions,
@@ -4362,13 +4472,8 @@ def analyze_generic_streaming_stack_workflow(
                 "scope_server_dimensions": scope_dimensions,
                 "values": values,
                 "count": count,
-                "host_count": host_count,
+                "host_count": group_row.get("HostCount"),
                 "host_denominator": host_denominator,
-                "host_prevalence_percent": (
-                    round(host_count / host_denominator * 100, 2)
-                    if host_denominator
-                    else 0.0
-                ),
                 "accounting_id": accounting_id,
                 "query": select_vql(
                     projection,
@@ -4404,6 +4509,51 @@ def analyze_generic_streaming_stack_workflow(
         "org_id": str(getattr(api, "org_id", "") or "root"),
         "stack_id": signature_id,
     }
+    directory = paths["root"] / "flagged-items"
+
+    def group_evidence(group: dict) -> dict:
+        group_fields = (
+            "accounting_id", "scope", "scope_count", "stack_id", "stack_purpose", "logical_dimensions",
+            "server_dimensions", "scope_aliases", "scope_server_dimensions", "values", "count",
+            "host_count", "host_denominator", "host_prevalence_percent",
+        )
+        return {
+            "aggregate": group["aggregate"], "group": {k: group[k] for k in group_fields},
+            "source_projection": projection, "impacted_machines": group.get("impacted_machines", []),
+            "source_rows": group.get("source_rows", []), "rows_exhaustive": group.get("rows_exhaustive", False),
+        }
+
+    def save_flag(group: dict) -> str:
+        scope = {
+            **capture_scope, "scope_type": "hunt", "workflow": "generic-stack",
+            "investigation_id": state["investigation_id"], "source": (source.artifact if source else artifact),
+            "accounting_id": group["accounting_id"],
+            "query_sha256": sha256_json({"vql": group["query"], "env": group["env"]}),
+        }
+        if source is not None:
+            scope["review_source"] = source.identity()
+        if "item_id" in group:
+            scope["triage_item_id"] = group["item_id"]
+        return flagged_items.save_item(
+            directory, kind=group["kind"], ref=group["ref"], notes=group["notes"], question=question, scope=scope,
+            evidence=group_evidence(group),
+        )
+
+    def capture_batch(part_number, groups, prompt, response):
+        locator = {
+            **capture_scope, "investigation_id": state["investigation_id"],
+            "selection_sha256": sha256_json({"where": base_where, "env": remaining_env, "max_total_rows": stack_max_total_rows}),
+            "prompt_sha256": sha256_bytes(prompt.encode("utf-8")),
+        }
+        if source is not None:
+            locator["review_source"] = source.identity()
+        _capture_stack_review(
+            execution=analyst_execution, artifact=artifact, question=question, source=locator,
+            chunk_id=f"stack-aggregate-{part_number}",
+            rows=({"ref": ref, "evidence": group_evidence(group)} for ref, group in groups),
+            status="accepted" if response is not None else "failed", response=response,
+        )
+
     result = generic_stack_review.review_streaming_groups(
         (
             scoped_groups()
@@ -4416,11 +4566,17 @@ def analyze_generic_streaming_stack_workflow(
         maximum_evidence_tokens=max_review_tokens,
         token_encoding=token_encoding,
         max_flagged_groups=max_flagged_groups,
+        part_checkpoint=part_checkpoint,
         execution=analyst_execution,
         max_total_rows=stack_max_total_rows,
+        **({"save_flag": save_flag} if split else {}),
+        **({"capture_batch": capture_batch} if split and shadow_capture.enabled() else {}),
     )
     enriched_groups: list[dict[str, Any]] = []
     followup_rows_remaining = max(0, int(max_followup_rows))
+    followup_tokens, followup_encoding = autoruns_ai_review.review_budget(
+        analyst_execution, "stack-followup", max_review_tokens, token_encoding
+    )
     severity_order = {
         "critical": 0,
         "high": 1,
@@ -4428,7 +4584,7 @@ def analyze_generic_streaming_stack_workflow(
         "low": 3,
         "info": 4,
     }
-    flagged_groups = sorted(
+    flagged_groups = result["flagged_groups"] if split else sorted(
         result["flagged_groups"],
         key=lambda item: (
             severity_order.get(
@@ -4450,6 +4606,7 @@ def analyze_generic_streaming_stack_workflow(
                 vql=str(flagged["host_query"]),
                 env=dict(flagged["env"]),
                 purpose="find-impacted-hosts",
+                strict_rows=split,
             )
         )
         append_query_ledger(
@@ -4463,6 +4620,10 @@ def analyze_generic_streaming_stack_workflow(
             env=dict(flagged["env"]),
             row_count=len(host_rows),
         )
+        if split and sum(int(row.get("RowCount") or 0) for row in host_rows) != expected_count:
+            raise RuntimeError(
+                f"Stack impacted-host row counts disagree with the aggregate for {flagged['accounting_id']}."
+            )
         impacted_machines = [
             {
                 "fqdn": str(row.get("Fqdn") or ""),
@@ -4472,26 +4633,13 @@ def analyze_generic_streaming_stack_workflow(
             for row in host_rows
             if row.get("Fqdn") or row.get("ClientId")
         ]
-        observed_host_count = len(
-            {
-                (
-                    str(item.get("client_id") or ""),
-                    str(item.get("fqdn") or ""),
-                )
-                for item in impacted_machines
-            }
-        )
-        if observed_host_count:
-            flagged["host_count"] = observed_host_count
-            flagged["host_prevalence_percent"] = (
-                round(observed_host_count / host_denominator * 100, 2)
-                if host_denominator
-                else 0.0
-            )
+        if impacted_machines and all(item["client_id"] for item in impacted_machines):
+            flagged["host_count"] = len({item["client_id"] for item in impacted_machines})
+            flagged["host_denominator"] = host_denominator
         requested_rows = min(expected_count, followup_rows_remaining)
         source_rows: list[dict[str, Any]] = []
         rows_exhaustive = False
-        query_meta = empty_query_meta(token_encoding)
+        query_meta = empty_query_meta(followup_encoding)
         if requested_rows == expected_count and expected_count > 0:
             source_rows, query_meta = query_rows_exhaustive_transient(
                 api,
@@ -4499,7 +4647,7 @@ def analyze_generic_streaming_stack_workflow(
                 env=dict(flagged["env"]),
                 expected_count=expected_count,
                 maximum_rows=followup_rows_remaining,
-                token_encoding=token_encoding,
+                token_encoding=followup_encoding,
             )
             rows_exhaustive = True
         elif requested_rows > 0:
@@ -4508,9 +4656,9 @@ def analyze_generic_streaming_stack_workflow(
                 vql=str(flagged["query"]),
                 env=dict(flagged["env"]),
                 row_limit=requested_rows,
-                token_limit=max_review_tokens,
-                token_encoding=token_encoding,
-                max_item_tokens=max_review_tokens,
+                token_limit=followup_tokens,
+                token_encoding=followup_encoding,
+                max_item_tokens=followup_tokens,
             )
         followup_rows_remaining -= len(source_rows)
         append_query_ledger(
@@ -4524,33 +4672,54 @@ def analyze_generic_streaming_stack_workflow(
             env=dict(flagged["env"]),
             row_count=len(source_rows),
         )
-        enriched_groups.append(
-            {
-                **flagged,
-                "group_id": str(flagged.get("accounting_id") or ""),
-                "impacted_machines": impacted_machines,
-                "source_rows": source_rows,
-                "rows_exhaustive": rows_exhaustive,
-                "followup_query_meta": query_meta,
-            }
-        )
+        enriched = {
+            **flagged,
+            "group_id": str(flagged.get("accounting_id") or ""),
+            "impacted_machines": impacted_machines,
+            "source_rows": source_rows,
+            "rows_exhaustive": rows_exhaustive,
+            "followup_query_meta": query_meta,
+        }
+        if split:
+            enriched["item_id"] = save_flag(enriched)
+        enriched_groups.append(enriched)
     followup_result = generic_stack_review.review_enriched_groups(
         enriched_groups,
+        part_checkpoint=part_checkpoint,
         capture_scope=capture_scope,
         workdir=paths["root"],
         question=question,
-        maximum_evidence_tokens=max_review_tokens,
-        token_encoding=token_encoding,
+        maximum_evidence_tokens=followup_tokens,
+        token_encoding=followup_encoding,
         execution=analyst_execution,
+        **({"flagged_items_dir": directory} if split else {}),
     )
     result["flagged_groups"] = followup_result["assessments"]
     manifest = dict(result["manifest"])
-    manifest["aggregate_suspicious_group_count"] = int(
-        manifest.get("suspicious_group_count") or 0
-    )
-    manifest["aggregate_notable_group_count"] = int(
-        manifest.get("notable_group_count") or 0
-    )
+    reviewed_groups = followup_result["assessments"]
+    if split:
+        manifest["flagged_items_dir"] = str(directory)
+        manifest["flagged_item_ids"] = [
+            group["item_id"] for group in (*enriched_groups, *result["pending_flags"])
+        ]
+        manifest["pending_flags"] = [*result["pending_flags"], *followup_result["pending_flags"]]
+        manifest["pending_flag_count"] = len(manifest["pending_flags"])
+        omitted = followup_result["omitted"]
+        reviewed_groups = [*reviewed_groups, *omitted]
+        manifest["omitted_by_assessment"] = [
+            {key: group[key] for key in (
+                "kind", "ref", "notes", "accounting_id", "scope", "stack_id",
+                "values", "count", "reason", "item_id",
+            )}
+            for group in omitted
+        ]
+    else:
+        manifest["aggregate_suspicious_group_count"] = int(
+            manifest.get("suspicious_group_count") or 0
+        )
+        manifest["aggregate_notable_group_count"] = int(
+            manifest.get("notable_group_count") or 0
+        )
     manifest["suspicious_group_count"] = sum(
         str(item.get("disposition") or "").casefold() == "suspicious"
         for item in followup_result["assessments"]
@@ -4574,11 +4743,11 @@ def analyze_generic_streaming_stack_workflow(
             "followup": dict(followup_result["manifest"]),
             "followup_source_row_count": sum(
                 len(item.get("source_rows") or [])
-                for item in followup_result["assessments"]
+                for item in reviewed_groups
             ),
             "followup_exhaustive_group_count": sum(
                 bool(item.get("rows_exhaustive"))
-                for item in followup_result["assessments"]
+                for item in reviewed_groups
             ),
         }
     )
@@ -4600,7 +4769,24 @@ def analyze_generic_streaming_stack_workflow(
 
     items: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
+    replace_provisional = (
+        split or artifact_state.get("preserve_operator_findings")
+        or (artifact_state.get("streaming_stack") or {}).get("triage_contract")
+    )
+    if replace_provisional:
+        artifact_state["preserve_operator_findings"] = True
+        # This successful pass supersedes automatic findings for this artifact.
+        # Operator findings carry review IDs, even when copied from an automatic lead.
+        state["findings"] = [
+            item for item in state.get("findings") or []
+            if not (
+                isinstance(item, dict) and item.get("artifact") == artifact
+                and item.get("provisional") is True and not item.get("review_id")
+                and str(item.get("finding_id") or "").startswith("generic-stack:")
+            )
+        ]
     for flagged in result["flagged_groups"]:
+        host_stats = {key: flagged[key] for key in ("host_count", "host_denominator", "host_prevalence_percent")}
         values = [str(value) for value in flagged.get("values") or []]
         aggregate_row = {
             logical_dimensions[index]: value
@@ -4609,13 +4795,9 @@ def analyze_generic_streaming_stack_workflow(
         aggregate_row.update(
             {
                 "Count": int(flagged.get("count") or 0),
-                "HostCount": int(flagged.get("host_count") or 0),
-                "HostDenominator": int(
-                    flagged.get("host_denominator") or 0
-                ),
-                "HostPrevalencePercent": float(
-                    flagged.get("host_prevalence_percent") or 0
-                ),
+                "HostCount": host_stats["host_count"],
+                "HostDenominator": host_stats["host_denominator"],
+                "HostPrevalencePercent": host_stats["host_prevalence_percent"],
                 "AnalystDisposition": str(flagged["disposition"]),
                 "AnalystSeverity": str(flagged["severity"]),
                 "AnalystSummary": str(flagged["summary"]),
@@ -4642,13 +4824,7 @@ def analyze_generic_streaming_stack_workflow(
             ),
             "values": values,
             "row_count": int(flagged.get("count") or 0),
-            "host_count": int(flagged.get("host_count") or 0),
-            "host_denominator": int(
-                flagged.get("host_denominator") or 0
-            ),
-            "host_prevalence_percent": float(
-                flagged.get("host_prevalence_percent") or 0
-            ),
+            **host_stats,
             "impacted_machines": list(
                 flagged.get("impacted_machines") or []
             ),
@@ -4706,6 +4882,11 @@ def analyze_generic_streaming_stack_workflow(
         stored["closure_eligible"] = bool(flagged.get("rows_exhaustive"))
         stored["streaming_ai_review"] = dict(public["ai_review"])
         stored["impact"] = copy.deepcopy(public["impact"])
+        if split:
+            public["triage_flag"] = {
+                key: flagged[key] for key in ("kind", "ref", "notes", "accounting_id", "item_id")
+            }
+            stored["triage_flag"] = dict(public["triage_flag"])
         items.append(public)
         pending.append(stored)
         finding = {
@@ -4720,19 +4901,11 @@ def analyze_generic_streaming_stack_workflow(
                 "summary": (
                     f"{flagged['summary']} "
                     f"{int(flagged.get('count') or 0)} occurrence(s) across "
-                    f"{int(flagged.get('host_count') or 0)}/"
-                    f"{int(flagged.get('host_denominator') or 0)} hosts "
-                    f"({float(flagged.get('host_prevalence_percent') or 0):.1f}%)."
+                    f"{stack_host_impact(host_stats['host_count'], host_stats['host_denominator'])}."
                 ),
                 "reason": str(flagged["reason"]),
                 "row_count": int(flagged.get("count") or 0),
-                "host_count": int(flagged.get("host_count") or 0),
-                "host_denominator": int(
-                    flagged.get("host_denominator") or 0
-                ),
-                "host_prevalence_percent": float(
-                    flagged.get("host_prevalence_percent") or 0
-                ),
+                **host_stats,
                 "impacted_machines": list(
                     flagged.get("impacted_machines") or []
                 ),
@@ -4740,18 +4913,23 @@ def analyze_generic_streaming_stack_workflow(
                 "rows_exhaustive": bool(flagged.get("rows_exhaustive")),
                 "provisional": True,
             }
-        state["findings"] = [
-            item
-            for item in state.get("findings") or []
-            if (
-                not isinstance(item, dict)
-                or str(item.get("finding_id") or "")
-                != str(finding["finding_id"])
-            )
-        ]
+        if split:
+            finding["triage_flag"] = dict(public["triage_flag"])
+        if not replace_provisional:
+            state["findings"] = [
+                item for item in state.get("findings") or []
+                if not isinstance(item, dict) or item.get("finding_id") != finding["finding_id"]
+            ]
         state["findings"].append(finding)
 
     artifact_state["mode"] = "generic-stack-streaming"
+    execution_key = streaming_stack_execution_key(
+        analyst_execution, manifest, question=question, max_review_tokens=max_review_tokens,
+        discovery_rows=discovery_rows, max_flagged_groups=max_flagged_groups,
+        max_followup_rows=max_followup_rows, token_encoding=token_encoding,
+    )
+    if execution_key:
+        manifest["execution_key"] = execution_key
     artifact_state["streaming_stack"] = manifest
     artifact_state["scope_reductions"] = [
         {
@@ -4772,16 +4950,21 @@ def analyze_generic_streaming_stack_workflow(
         }
     ]
     artifact_state["pending_reviews"] = pending
+    outstanding_flags = int(
+        manifest["pending_flag_count"] if split else manifest["omitted_flagged_group_count"]
+    )
     if int(manifest.get("excluded_group_count") or 0) > 0:
         artifact_state["remaining_total"] = (
-            remaining if int(manifest["omitted_flagged_group_count"]) > 0
+            remaining if outstanding_flags
             else int(manifest["excluded_row_count"]) + sum(
                 int(item.get("scope_row_count") or 0) for item in pending)
         )
         artifact_state["status"] = "incomplete_stack_threshold"
-    elif int(manifest["omitted_flagged_group_count"]) > 0:
+    elif outstanding_flags:
         artifact_state["remaining_total"] = remaining
-        artifact_state["status"] = "incomplete_streaming_flagged_limit"
+        artifact_state["status"] = (
+            "incomplete_stack_assessment" if split else "incomplete_streaming_flagged_limit"
+        )
     elif pending:
         artifact_state["remaining_total"] = sum(
             int(item.get("scope_row_count") or 0) for item in pending
@@ -4826,6 +5009,7 @@ def analyze_artifact(
     transient_exhaustive_direct: bool = False,
     max_transient_rows: int = 50_000,
     stack_max_total_rows: int | None = None,
+    part_checkpoint: ChunkStore | None = None,
 ) -> list[dict[str, Any]]:
     projection = profile_projection(profile)
     case_filters = [
@@ -4954,6 +5138,7 @@ def analyze_artifact(
             hunt_id=hunt_id,
             artifact=artifact,
             use_case=str(selected_use_case["id"]),
+            question=question,
             profile=profile,
             artifact_state=artifact_state,
             state=state,
@@ -4961,6 +5146,7 @@ def analyze_artifact(
             analysis_scope_env=use_case_hash_env,
             scope_rows=analysis_total,
             ai_review_enabled=autoruns_ai_review_enabled,
+            part_checkpoint=part_checkpoint,
             max_review_tokens=max_review_tokens,
             token_encoding=token_encoding,
             analyst_execution=analyst_execution,
@@ -5338,6 +5524,50 @@ def analyze_artifact(
         artifact_state["pending_reviews"] = pending
         return items
 
+    # P2 limits the reasoning work separately from the compact CLI response.
+    flag_limit = max_stack_groups if triage_mode.enabled() else min(
+        max_stack_groups, REPORT_MAX_RESPONSE_REVIEW_ITEMS,
+    )
+    # Route changes reopen automatic coverage while preserving operator decisions.
+    if autoruns_ai_review_enabled and artifact_state.get("mode") == "generic-stack-streaming":
+        prior_stack = artifact_state.get("streaming_stack") or {}
+        current_key = streaming_stack_execution_key(
+            analyst_execution, prior_stack, question=question, max_review_tokens=max_review_tokens,
+            discovery_rows=stack_discovery_rows,
+            max_flagged_groups=flag_limit, max_followup_rows=max_review_rows,
+            token_encoding=token_encoding,
+        )
+        if prior_stack.get("execution_key", "") != current_key:
+            artifact_state["completed_at_total"] = None
+        elif triage_mode.enabled() and artifact_state.get("completed_at_total") == analysis_total:
+            ids = prior_stack.get("flagged_item_ids")
+            if not isinstance(ids, list) or len(ids) != prior_stack.get("flagged_group_count"):
+                artifact_state["completed_at_total"] = None
+            else:
+                try:
+                    for item_id in ids:
+                        directory = paths["root"] / "flagged-items"
+                        saved = flagged_items.load_item(directory, item_id)
+                        if "triage_item_id" in saved["scope"]:
+                            flagged_items.load_item(directory, saved["scope"]["triage_item_id"])
+                except FileNotFoundError:
+                    artifact_state["completed_at_total"] = None
+            if (artifact_state.get("completed_at_total") == analysis_total and shadow_capture.enabled()
+                    and prior_stack.get("part_count", 0) > 0):
+                locator = {
+                    "hunt_id": hunt_id, "org_id": str(getattr(api, "org_id", "") or "root"),
+                    "stack_id": prior_stack["signature_stack_id"], "investigation_id": state["investigation_id"],
+                    "source_stack_sha256": prior_stack["source_stack_sha256"], "execution_key": current_key,
+                    "unavailable_reason": "reused_stack_checkpoint", "part_count": prior_stack["part_count"],
+                    "reviewed_group_count": prior_stack["reviewed_group_count"],
+                    "represented_row_count": prior_stack["represented_row_count"],
+                }
+                if source is not None:
+                    locator["review_source"] = source.identity()
+                _capture_stack_review(
+                    execution=analyst_execution, artifact=artifact, question=question, source=locator,
+                    chunk_id="cached-stack", rows=[], status="unavailable",
+                )
     if artifact_state.get("completed_at_total") == analysis_total:
         artifact_state["remaining_total"] = 0
         artifact_state["status"] = "complete"
@@ -5569,6 +5799,7 @@ def analyze_artifact(
     if generic_streaming_stack_enabled:
         streamed_items = analyze_generic_streaming_stack_workflow(
             api,
+            part_checkpoint=part_checkpoint,
             paths=paths,
             hunt_id=hunt_id,
             artifact=artifact,
@@ -5581,29 +5812,10 @@ def analyze_artifact(
             remaining_env=remaining_env,
             remaining=remaining,
             reviewed_signatures=reviewed_signatures,
-            max_flagged_groups=min(
-                max_stack_groups,
-                REPORT_MAX_RESPONSE_REVIEW_ITEMS,
-            ),
+            max_flagged_groups=flag_limit,
             max_followup_rows=max_review_rows,
-            host_denominator=(
-                int(
-                    dict(state.get("host_execution") or {}).get(
-                        "target_count"
-                    )
-                    or 0
-                )
-                if dict(state.get("host_execution") or {}).get(
-                    "denominator_basis"
-                )
-                == "baseline_targets"
-                else int(
-                    dict(state.get("host_execution") or {}).get(
-                        "responded_count"
-                    )
-                    or 0
-                )
-            ),
+            # Stack rows cover all responding clients, including clients outside a baseline.
+            host_denominator=(state.get("host_execution") or {}).get("observed_client_count"),
             max_review_tokens=max_review_tokens,
             discovery_rows=stack_discovery_rows,
             stack_field_preferences=stack_field_preferences,
@@ -5645,7 +5857,8 @@ def analyze_artifact(
             "sample_query_hash": "",
             "observed_statistics_hash": "",
             "selected_model": (
-                analyst_execution.model if analyst_execution is not None else ""
+                analysis_limits.execution_for_stage(analyst_execution, "stack-field-recommendation").model
+                if analyst_execution is not None else ""
             ),
             "recommendation_hash": "",
             "validated_scope_field": "",
@@ -6174,12 +6387,7 @@ def analyze_artifact(
                 )
                 pair_count = int(pair.get("Count") or 0)
                 if exact_key and pair_count > 0:
-                    variants_by_family.setdefault(family_key, []).append(
-                        {
-                            "signature": exact_key,
-                            "count": pair_count,
-                        }
-                    )
+                    variants_by_family.setdefault(family_key, []).append(pair)
             logical_dimensions = list(family_signature.get("dimensions") or [])
             if len(logical_dimensions) != len(family_dimensions):
                 logical_dimensions = [
@@ -6213,7 +6421,7 @@ def analyze_artifact(
                 exact_variant_count_lower_bound = len(variant_groups)
                 single_exact_variant = (
                     exact_variant_count_lower_bound == 1
-                    and int(variant_groups[0].get("count") or 0) == family_count
+                    and int(variant_groups[0]["Count"]) == family_count
                 )
                 closure_eligible = True
                 aggregate_row = {
@@ -6363,6 +6571,26 @@ def analyze_artifact(
                         "review, otherwise request a drill-down."
                     )
                 )
+                if use_case == "autoruns-rmm" and autoruns_ai_review_enabled and triage_mode.enabled():
+                    group_scope = {
+                        "scope_type": "hunt", "hunt_id": hunt_id, "org_id": str(getattr(api, "org_id", "") or "root"),
+                        "artifact": artifact, "review_mode": use_case, "source": "normalized_stack",
+                        "investigation_id": state["investigation_id"], "stage": "autoruns_rmm_advisory",
+                        "evidence_hash": stored["evidence_hash"],
+                    }
+                    if source is not None:
+                        group_scope["review_source"] = source.identity()
+                    item_id = flagged_items.save_item(
+                        paths["root"] / "flagged-items", scope=group_scope, ref=public["review_id"],
+                        kind="SUSPICIOUS", notes="Matched the configured remote management software selection.",
+                        evidence={
+                            "aggregate": family_group, "variant_rows": variant_groups,
+                            "fields": rmm_advisory_fields(stored), "rows": public["rows"], "scope": scope,
+                            "review_match": review_match, "query_hash": stored["query"]["query_hash"],
+                        },
+                        question=question,
+                    )
+                    public["flagged_item_id"] = stored["flagged_item_id"] = item_id
                 items.append(public)
                 pending.append(stored)
                 page_review_ids.append(str(public["review_id"]))
@@ -6713,20 +6941,9 @@ def generic_stack_leads(
                         or pending.get("scope_row_count")
                         or 0
                     ),
-                    "host_count": int(
-                        impact.get("host_count")
-                        or review_match.get("host_count")
-                        or 0
-                    ),
-                    "host_denominator": int(
-                        impact.get("host_denominator")
-                        or review_match.get("host_denominator")
-                        or 0
-                    ),
-                    "host_prevalence_percent": float(
-                        impact.get("host_prevalence_percent")
-                        or review_match.get("host_prevalence_percent")
-                        or 0
+                    **generic_stack_review.host_statistics(
+                        impact.get("host_count", review_match.get("host_count")),
+                        impact.get("host_denominator", review_match.get("host_denominator")),
                     ),
                     "impacted_machines": list(
                         impact.get("impacted_machines")
@@ -6846,6 +7063,9 @@ def render_generic_stack_chat_summary(
                 else "complete"
             )
         )
+        if stack.get("pending_flags"):
+            count = len(stack["pending_flags"])
+            closure = f"{count:,} triage {'flag awaits' if count == 1 else 'flags await'} reasoning"
         if stack.get("max_total_rows") is not None:
             lines.append(f"Stack threshold > {stack['max_total_rows']}: "
                          f"{stack.get('excluded_group_count', 0):,} groups / "
@@ -6908,8 +7128,7 @@ def render_generic_stack_chat_summary(
             lines.append(
                 f"- **{lead['severity'].upper()} {lead['disposition']}** "
                 f"({lead['row_count']} row(s), "
-                f"{lead['host_count']}/{lead['host_denominator']} hosts, "
-                f"{lead['host_prevalence_percent']:.1f}%): "
+                f"{stack_host_impact(lead['host_count'], lead['host_denominator'])}): "
                 f"{compact_report_text(identity, limit=320)} — "
                 f"{compact_report_text(lead['reason'])}"
             )
@@ -7047,8 +7266,12 @@ def target_execution_coverage(
         return "not_assessed"
     if hunt_row.get("baseline_scope_available") is False:
         return "unknown"
+    execution = host_execution_statistics(hunt_row)
+    if execution.get("denominator_basis") == "baseline_targets":
+        return hunt_coverage.baseline_coverage(execution, hunt_state)
     if hunt_row.get("strict_complete") is True:
-        return "complete"
+        # Ready to review means terminal attempts, not successful targets.
+        return "unknown"
     if hunt_row.get("baseline_scope_available") is True:
         return (
             "provisional"
@@ -7072,83 +7295,90 @@ def target_execution_satisfies_review(value: object) -> bool:
 def host_execution_statistics(
     hunt_row: dict[str, Any],
 ) -> dict[str, Any]:
-    count_keys = {
-        "client_count",
-        "responded_client_count",
-        "completed_client_count",
-        "terminal_client_count",
-        "failed_client_count",
-        "open_client_count",
-        "baseline_target_count",
-        "baseline_completed_client_count",
-        "baseline_terminal_client_count",
-        "baseline_failed_client_count",
-        "baseline_open_client_count",
-        "baseline_pending_client_count",
-        "baseline_responded_client_count",
-    }
-    if not any(key in hunt_row for key in count_keys):
-        return {}
-
-    def count(*keys: str) -> int:
+    native = hunt_row.get("host_execution")
+    if isinstance(native, dict):
+        return copy.deepcopy(native)
+    # Older summaries can contain a target count without any membership-scoped counts.
+    def count(*keys: str) -> int | None:
         for key in keys:
-            if hunt_row.get(key) is not None:
-                try:
-                    return max(int(hunt_row[key]), 0)
-                except (TypeError, ValueError):
-                    continue
-        return 0
+            value = hunt_row.get(key)
+            if type(value) is int and value >= 0:
+                return value
+            if isinstance(value, str) and value.isascii() and value.isdecimal():
+                return int(value)
+        return None
 
-    baseline_available = hunt_row.get("baseline_scope_available") is True
-    if baseline_available:
-        target_count = count("baseline_target_count")
-        terminal_count = count(
-            "baseline_terminal_client_count",
-            "terminal_client_count",
-        )
+    observed = count("responded_client_count", "client_count")
+    target = count("baseline_target_count") if hunt_row.get("baseline_scope_available") is True else None
+    completed = count("baseline_completed_client_count")
+    if target is not None and completed is not None and completed <= target:
+        terminal = count("baseline_terminal_client_count")
+        pending = count("baseline_pending_client_count")
+        if pending is None and terminal is not None:
+            pending = max(target - terminal, 0)
         return {
             "denominator_basis": "baseline_targets",
-            "target_count": target_count,
-            "responded_count": count(
-                "baseline_responded_client_count",
-                "responded_client_count",
-                "client_count",
-            ),
-            "completed_count": count(
-                "baseline_completed_client_count",
-                "completed_client_count",
-                "success_terminal_client_count",
-            ),
-            "terminal_count": terminal_count,
-            "failed_count": count(
-                "baseline_failed_client_count",
-                "failed_client_count",
-            ),
-            "open_count": count(
-                "baseline_open_client_count",
-                "open_client_count",
-            ),
-            "pending_count": count(
-                "baseline_pending_client_count",
-            )
-            or max(target_count - terminal_count, 0),
+            "target_count": target,
+            "observed_client_count": observed,
+            "responded_count": count("baseline_responded_client_count"),
+            "completed_count": completed,
+            "completion_scope_verified": True,
+            "baseline_captured_at": hunt_row.get("baseline_scope_captured_at") or "",
+            "observed_at": hunt_row.get("execution_observed_at") or "",
+            "terminal_count": terminal,
+            "failed_count": count("baseline_failed_client_count"),
+            "open_count": count("baseline_open_client_count"),
+            "pending_count": pending,
         }
 
+    completed = count("completed_client_count", "success_terminal_client_count")
+    if observed is None and completed is None and target is None:
+        return {}
     return {
         "denominator_basis": "responding_hosts",
         "target_count": None,
-        "responded_count": count(
-            "responded_client_count",
-            "client_count",
-        ),
-        "completed_count": count(
-            "completed_client_count",
-            "success_terminal_client_count",
-        ),
+        **({"recorded_target_count": target} if target is not None else {}),
+        "observed_client_count": observed,
+        "responded_count": observed,
+        "completed_count": completed,
         "terminal_count": count("terminal_client_count"),
         "failed_count": count("failed_client_count"),
         "open_count": count("open_client_count"),
-        "pending_count": 0,
+        "pending_count": None,
+    }
+
+
+def rmm_advisory_fields(pending: dict[str, Any]) -> dict[str, str]:
+    dimensions = review_queue_dimensions(pending)
+    scope = dict(pending.get("scope") or {})
+    return {
+        "ReviewId": str(pending.get("review_id") or ""),
+        "Category": str(
+            scope.get("Category")
+            or dimensions.get("Category")
+            or ""
+        ),
+        "EntryLocation": dimensions.get("EntryLocation", ""),
+        "Entry": dimensions.get("Entry", ""),
+        "ImagePath": dimensions.get("ImagePath", ""),
+        "LaunchString": dimensions.get("LaunchString", ""),
+        "Signer": dimensions.get("Signer", ""),
+        "ScopeRowCount": str(
+            int(pending.get("scope_row_count") or 0)
+        ),
+        "ExactVariantCountLowerBound": str(
+            int(
+                pending.get("exact_variant_count_lower_bound")
+                or 0
+            )
+        ),
+        "ClosureEligible": str(
+            bool(pending.get("closure_eligible"))
+        ).lower(),
+        "PriorityReviewReasons": ";".join(
+            str(value)
+            for value in pending.get("priority_review_reasons") or []
+        ),
     }
 
 
@@ -7157,11 +7387,13 @@ def review_rmm_metadata_streaming(
     review_items: list[dict[str, Any]],
     *,
     workdir: Path,
+    question: str,
     ai_review_enabled: bool,
     max_review_tokens: int,
     token_encoding: str | None,
     analyst_execution: ResolvedAgentExecution | None = None,
     org_id: str = "",
+    part_checkpoints: dict[str, ChunkStore] | None = None,
 ) -> None:
     """Add advisory RMM AI results without creating a review CSV or part files."""
 
@@ -7186,45 +7418,44 @@ def review_rmm_metadata_streaming(
         if not queue:
             continue
 
+        split = triage_mode.enabled()
+        directory = workdir / "flagged-items"
+        item_receipt = {"flagged_items_dir": str(directory), "flagged_item_count": 0} if split else {}
+        assessment_item_ids: dict[str, str] = {}
+
         def focused_rows() -> Iterator[dict[str, Any]]:
             for pending in queue:
-                dimensions = review_queue_dimensions(pending)
-                scope = dict(pending.get("scope") or {})
-                yield {
-                    "ReviewId": str(pending.get("review_id") or ""),
-                    "Category": str(
-                        scope.get("Category")
-                        or dimensions.get("Category")
-                        or ""
-                    ),
-                    "EntryLocation": dimensions.get("EntryLocation", ""),
-                    "Entry": dimensions.get("Entry", ""),
-                    "ImagePath": dimensions.get("ImagePath", ""),
-                    "LaunchString": dimensions.get("LaunchString", ""),
-                    "Signer": dimensions.get("Signer", ""),
-                    "ScopeRowCount": str(
-                        int(pending.get("scope_row_count") or 0)
-                    ),
-                    "ExactVariantCountLowerBound": str(
-                        int(
-                            pending.get("exact_variant_count_lower_bound")
-                            or 0
-                        )
-                    ),
-                    "ClosureEligible": str(
-                        bool(pending.get("closure_eligible"))
-                    ).lower(),
-                    "PriorityReviewReasons": ";".join(
-                        str(value)
-                        for value in pending.get("priority_review_reasons") or []
-                    ),
-                }
+                row = rmm_advisory_fields(pending)
+                if split:
+                    review_id = row["ReviewId"]
+                    public = public_by_id.get(review_id)
+                    # A retained pending review can outlive its in-memory native group.
+                    item_id = pending.get("flagged_item_id")
+                    if not item_id or (public is not None and public.get("flagged_item_id") != item_id):
+                        raise ValueError("RMM advisory lacks the saved group")
+                    item = flagged_items.load_item(directory, item_id)
+                    origin = item["scope"]
+                    if (item["ref"] != review_id or origin.get("org_id") != org_id
+                            or origin.get("hunt_id") != state["hunt_id"] or origin.get("artifact") != artifact
+                            or origin.get("investigation_id") != state["investigation_id"]
+                            or origin.get("review_mode") != "autoruns-rmm" or item["evidence"]["fields"] != row
+                            or item["evidence"]["query_hash"] != pending["query"]["query_hash"]
+                            or origin.get("evidence_hash") != pending.get("evidence_hash")):
+                        raise ValueError("RMM advisory group does not match its saved evidence")
+                    # A later run can ask a different question of the pending group.
+                    # Only bind an original-question decision for automatic replay.
+                    if item["question"] == question:
+                        assessment_item_ids[review_id] = item_id
+                    item_receipt["flagged_item_count"] += 1
+                yield row
 
         try:
             result = autoruns_ai_review.review_focused_rows_streaming(
                 focused_rows(),
+                part_checkpoint=(part_checkpoints or {}).get(artifact),
                 workdir=workdir,
                 use_case="autoruns-rmm",
+                **({"question": question, "assessment_item_ids": assessment_item_ids} if split else {}),
                 maximum_evidence_tokens=max_review_tokens,
                 token_encoding=(
                     token_encoding or token_budget.token_encoding_name()
@@ -7236,7 +7467,7 @@ def review_rmm_metadata_streaming(
                 },
             )
             manifest = dict(result.get("manifest") or {})
-            artifact_state["rmm_ai_review"] = manifest
+            artifact_state["rmm_ai_review"] = {**manifest, **item_receipt}
             recommendations = {
                 str(item.get("review_id") or ""): item
                 for item in result.get("recommendations") or []
@@ -7263,10 +7494,14 @@ def review_rmm_metadata_streaming(
         except prompt_debug.PromptCaptureError:
             raise
         except Exception as exc:
+            store = (part_checkpoints or {}).get(artifact)
+            if store is not None:
+                store.failed = True
             artifact_state["rmm_ai_review"] = {
+                **item_receipt,
                 "enabled": True,
                 "model": (
-                    analyst_execution.model
+                    analysis_limits.execution_for_stage(analyst_execution, "autoruns-focused-review").model
                     if analyst_execution is not None
                     else ""
                 ),
@@ -7403,9 +7638,17 @@ def compact_specialized_state_for_persistence(
 
     persisted = copy.deepcopy(state)
     persisted["query_ledger"] = list(persisted.get("query_ledger") or [])[-50:]
-    persisted["findings"] = list(persisted.get("findings") or [])[
-        -REPORT_MAX_NARRATIVE_ITEMS:
-    ]
+    findings = list(persisted.get("findings") or [])
+    recent = findings[-REPORT_MAX_NARRATIVE_ITEMS:]
+    if any(artifact.get("preserve_operator_findings") for artifact in persisted.get("artifacts", {}).values()
+           if isinstance(artifact, dict)):
+        # Keep the native finding IDs for every assessed flag and all operator
+        # decisions, even when a large batch fills the display window.
+        recent = [
+            item for item in findings[:-REPORT_MAX_NARRATIVE_ITEMS]
+            if isinstance(item, dict) and (item.get("review_id") or item.get("triage_flag"))
+        ] + recent
+    persisted["findings"] = recent
     persisted["analyst_review_memory"] = list(
         persisted.get("analyst_review_memory") or []
     )[-REPORT_MAX_NARRATIVE_ITEMS:]
@@ -7737,47 +7980,35 @@ def write_review_items_manifest(
     review_items: list[dict[str, Any]],
     state: dict[str, Any],
 ) -> str:
-    if not review_items:
-        path.unlink(missing_ok=True)
-        return ""
     pending_by_review_id = {
         review_id: pending
         for review_id, (_, pending) in pending_reviews_by_id(state).items()
     }
 
+    def review_state(pending: dict[str, Any]) -> dict[str, Any]:
+        return {key: copy.deepcopy(pending[key]) for key in (
+            "review_id", "artifact", "kind", "scope", "scope_row_count", "exhaustive",
+            "evidence_hash", "query", "review_match", "closure_eligible",
+            "exact_variant_count_lower_bound", "use_case", "output_name", "non_promotable_reasons",
+            "priority_review_reasons", "ai_review", "flagged_item_id",
+        ) if key in pending}
+
     def manifest_item(item: dict[str, Any]) -> dict[str, Any]:
         compact = review_item_metadata(item)
-        pending = pending_by_review_id.get(
-            str(item.get("review_id") or "")
-        )
-        if (
-            isinstance(pending, dict)
-            and str(pending.get("artifact") or "") in AUTORUNS_ARTIFACTS
-        ):
-            compact["review_state"] = {
-                key: copy.deepcopy(pending[key])
-                for key in (
-                    "review_id",
-                    "artifact",
-                    "kind",
-                    "scope",
-                    "scope_row_count",
-                    "exhaustive",
-                    "evidence_hash",
-                    "query",
-                    "review_match",
-                    "closure_eligible",
-                    "exact_variant_count_lower_bound",
-                    "use_case",
-                    "output_name",
-                    "non_promotable_reasons",
-                    "priority_review_reasons",
-                    "ai_review",
-                )
-                if key in pending
-            }
+        pending = pending_by_review_id.get(str(item.get("review_id") or ""))
+        if pending is not None and pending.get("artifact") in AUTORUNS_ARTIFACTS:
+            compact["review_state"] = review_state(pending)
         return compact
 
+    # A different review mode can return no new groups while an unresolved
+    # RMM selection still needs its saved item on the next cold start.
+    current_ids = {item["review_id"] for item in review_items}
+    retained = [review_state(pending) for review_id, pending in pending_by_review_id.items()
+                if review_id not in current_ids and pending.get("flagged_item_id")
+                and pending.get("use_case") == "autoruns-rmm" and focused_autoruns_pending_review(pending)]
+    if not review_items and not retained:
+        path.unlink(missing_ok=True)
+        return ""
     hunting.write_json(
         path,
         {
@@ -7799,6 +8030,7 @@ def write_review_items_manifest(
             "review_items": [
                 manifest_item(item) for item in review_items
             ],
+            **({"retained_review_states": retained} if retained else {}),
         },
     )
     return str(path)
@@ -7822,6 +8054,8 @@ def _specialized_debug_session(
 
 
 @agent_diagnostics.auto_debug_scope(_specialized_debug_session)
+@locked_hunt_writer
+@specialized_session.specialized_review_scope()
 def analyze_live_hunt(
     api: Any,
     *,
@@ -7978,14 +8212,21 @@ def analyze_live_hunt(
         )
     state["hunt_state"] = hunt_state
     state["host_execution"] = host_execution_statistics(hunt_row)
+    server_stats = dict(hunt_row.get("server_hunt_stats") or {})
+    if server_stats:
+        state["server_hunt_stats"] = server_stats
+    else:
+        state.pop("server_hunt_stats", None)
     state["artifact_policy"] = resolved_policy.metadata()
     state["filter_reference_files"] = filter_paths
 
     review_items: list[dict[str, Any]] = []
     expected_specs = list(request.expected_specs)
+    part_checkpoints: dict[str, ChunkStore] = {}
     publish_progress(
         "stack_analysis",
         force=True,
+        work_unit="artifacts",
         submitted=len(expected_specs),
     )
     for artifact_index, spec in enumerate(expected_specs, start=1):
@@ -7993,6 +8234,15 @@ def analyze_live_hunt(
         profile = artifact_profiles.resolve_profile(artifact, profiles)
         if profile is None:
             profile = unprofiled_runtime_profile(artifact)
+        if analyst_execution is not None:
+            part_checkpoints[artifact] = ChunkStore.for_scope(hunt_root / "hunt-part-recovery", {
+                "lane": "live-stack", "hunt": hunt_id, "artifact": artifact,
+                "server": getattr(api, "server_identity", "") or getattr(api, "api_config", "") or id(api),
+                "org": getattr(api, "org_id", ""), "profile": profile.get("_profile_hash", ""),
+                "use_case": use_case, "question": question, "task_mode": normalized_task_mode,
+                "response_depth": normalized_response_depth, "route": analyst_execution.route.part_recovery_identity(),
+                "filters": reusable_filters, "decisions": decisions, "indicators": indicators,
+            })
         artifact_state = artifact_state_for(
             state,
             artifact,
@@ -8011,6 +8261,7 @@ def analyze_live_hunt(
         ]
         artifact_items = analyze_artifact(
             api,
+            part_checkpoint=part_checkpoints.get(artifact),
             paths=paths,
             hunt_id=hunt_id,
             artifact=artifact,
@@ -8052,6 +8303,7 @@ def analyze_live_hunt(
         review_items.extend(artifact_items)
         publish_progress(
             "stack_analysis",
+            work_unit="artifacts",
             completed=artifact_index,
             groups=len(review_items),
             artifact=artifact,
@@ -8203,7 +8455,9 @@ def analyze_live_hunt(
     review_rmm_metadata_streaming(
         state,
         review_items,
+        part_checkpoints=part_checkpoints,
         workdir=paths["root"],
+        question=question,
         ai_review_enabled=autoruns_ai_review_enabled,
         max_review_tokens=max_review_tokens,
         token_encoding=token_encoding,
@@ -8398,9 +8652,19 @@ def analyze_live_hunt(
         chat_summary = f"Hunt {hunt_id}: deterministic stack preparation finished; AI review skipped."
     elif synthesis_mode == "none":
         chat_summary = "Preliminary candidates; final synthesis not requested. Caller review required.\n\n" + chat_summary
+    host_summary = hunt_coverage.summary_line(state["host_execution"])
+    if server_stats:
+        host_summary += "\n" + hunt_coverage.server_stats_line(server_stats)
+    chat_summary = host_summary + "\n\n" + chat_summary
     publish_progress("analysis_complete", status=selected_status, force=True)
+    manager = dict(state.get("specialized_finding_summary") or {}).get("manager") or {}
+    if not manager.get("fallback_reason") or synthesis_mode == "none":
+        for store in part_checkpoints.values():
+            if store.accessed and not store.failed:
+                store.retire()
     return {
         "action": "live_hunt_analysis",
+        **({"flagged_items_dir": str(paths["root"] / "flagged-items")} if triage_mode.enabled() and not skip_ai else {}),
         "synthesis_mode": synthesis_mode,
         **({"review_status": "not_requested"} if synthesis_mode == "none" else {}),
         **({"ai_review_status": "skipped", "review_complete": False} if skip_ai else {}),
@@ -8419,6 +8683,7 @@ def analyze_live_hunt(
         "coverage_state": dict(state["coverage_state"]),
         "persistence_manifest": persistence_manifest,
         "host_execution": dict(state.get("host_execution") or {}),
+        **({"server_hunt_stats": server_stats} if server_stats else {}),
         "artifact_policy": resolved_policy.metadata(),
         "autoruns_mode_coverage": selected_autoruns_mode_coverage,
         "direct_row_limit": direct_row_limit,
@@ -8520,6 +8785,9 @@ def analyze_live_hunt(
                 and not dict(
                     state.get("artifacts", {}).get(artifact, {}).get("streaming_stack") or {}
                 ).get("excluded_group_count")
+                and not dict(
+                    state.get("artifacts", {}).get(artifact, {}).get("streaming_stack") or {}
+                ).get("pending_flags")
                 for artifact in selected_artifacts
             )
         ),

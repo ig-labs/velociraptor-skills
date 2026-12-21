@@ -283,7 +283,7 @@
         },
         {
           "id": "autoruns",
-          "alternatives": ["IG.Windows.Sysinternals.Autoruns", "Windows.Sysinternals.Autoruns"],
+          "alternatives": ["IG.Windows.Sysinternals.Autoruns", "Windows.Sysinternals.Autoruns", "Windows.Sysinternals.Autoruns.Filtered"],
           "requirement": "recommended",
           "applicability": ["live"],
           "cost": "medium"
@@ -442,7 +442,48 @@
       ]
     }
   },
+  "urgent_sources": [
+    "volatile-state:network-connections",
+    "volatile-state:process-list",
+    "volatile-state:dns-cache",
+    "volatile-state:logged-in-users",
+    "execution-history:prefetch",
+    "execution-history:bam",
+    "execution-history:amcache",
+    "identity-state:local-users",
+    "identity-state:local-administrators",
+    "identity-state:hidden-users",
+    "persistence-state:services",
+    "persistence-state:scheduled-tasks",
+    "persistence-state:startup-items",
+    "authentication-lateral:remote-mounts",
+    "script-execution:psreadline-history",
+    "signal-triage:web-history-detections",
+    "signal-triage:remote-management-detections",
+    "signal-triage:public-ip-context"
+  ],
   "bundles": {
+    "ir-fast-live": {
+      "target_mode": "live",
+      "purpose": "Windows incident-response collection with urgent first-pass evidence and targeted scans left to follow-up.",
+      "excluded_sources": [
+        "signal-triage:zone-identifier-detections",
+        "defense-evasion:malicious-drivers",
+        "defense-evasion:vulnerable-drivers",
+        "defense-evasion:library-search-environment",
+        "defense-evasion:library-search-filesystem"
+      ],
+      "groups": [
+        "volatile-state",
+        "execution-history",
+        "identity-state",
+        "persistence-state",
+        "authentication-lateral",
+        "script-execution",
+        "signal-triage",
+        "defense-evasion"
+      ]
+    },
     "ir-standard-live": {
       "target_mode": "live",
       "purpose": "Standard Windows incident-response collection for a running endpoint.",

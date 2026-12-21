@@ -16,6 +16,25 @@ Apply the shared [finding enrichment workflow](../../../docs/reference/indicator
   hosts and users, prevalence, hits and non-hits, target-execution coverage,
   result-review coverage, caveats, and the next bounded validation action.
 
+## Coverage and triage candidates
+
+Record the hunt ID, scope source and observation time. Use “completion rate
+X/Y endpoints” only when Y is a verified target baseline and X counts
+successful completions within that baseline. Report failed and open endpoints
+separately, then give the review coverage of the exposed results. Without a
+verified baseline, give observed counts and say the target denominator is
+unknown. A deployment estimate, inventory label, hostname prefix and count of
+responders can each describe a different population.
+
+For an incident shortlist, rank exact in-scope clients by evidence. Start with
+a direct host indicator or incident behavior, then independently verified
+exposure such as deployment membership. Use availability alone to select an
+explicitly labelled pilot when useful. Record the evidence reference, what it
+establishes and the bounded question triage would answer. Availability breaks
+ties within evidence groups. Re-rank if scope or corroboration changes. If an
+indicator's filename and hash conflict, carry both source assignments; a name
+match alone cannot establish the conflicting hash on a host.
+
 ## Compromise assessment
 
 - Permit environment discovery and prevalence baselining only when the task is

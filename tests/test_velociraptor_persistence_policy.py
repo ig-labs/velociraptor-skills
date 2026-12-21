@@ -68,6 +68,7 @@ class VelociraptorPersistencePolicyTest(unittest.TestCase):
                 "bounded_agent_runtime_events",
                 "bounded_velociraptor_operation_log",
                 "exact_suspicious_context",
+                "flagged_evidence_item",
                 "immutable_evidence_export",
                 "interoperability_export",
                 "raw_result_export",
@@ -505,6 +506,85 @@ class VelociraptorPersistencePolicyTest(unittest.TestCase):
                     "sampled" if blocker == "sample_review" else blocker,
                 ):
                     persistence_policy.enforce_closure(state)
+
+    def test_flagged_items_are_classified_as_source_bound_evidence_before_assessment(self):
+        from vraptor.analyze import flagged_items
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = root / "flagged-items"
+            for kind in ("SUSPICIOUS", "POTENTIAL_GOLDEN"):
+                item_id = flagged_items.save_item(
+                    store, scope={"scope_type": "hunt", "hunt_id": "H.1234", "artifact": "Artifact.Test"},
+                    ref="4", kind=kind, notes="Test flag.", question="Test question.",
+                    evidence={"rows": [{"nested": [True, 0, None]}]},
+                )
+                path = store / f"{item_id}.json"
+                record = persistence_policy.classify_analysis_file(
+                    path, analysis_root=root, source_ids=["hunt:H.1234:Artifact.Test"],
+                )
+                self.assertEqual(record["kind"], kind)
+                self.assertEqual(record["classification"], "flagged_evidence_item")
+                self.assertTrue(record["raw_rows"])
+                self.assertEqual(record["item_id"], item_id)
+                with self.assertRaises(persistence_policy.PersistencePolicyError):
+                    persistence_policy.classify_analysis_file(path, analysis_root=root, source_ids=["hunt:H.other"])
+            manifest = persistence_policy.audit_analysis_tree(root, complete_hunt_state())
+            self.assertEqual(manifest["file_count"], 2)
+            self.assertEqual(manifest["raw_result_export_count"], 0)
+            payload = json.loads(path.read_text())
+            payload["evidence"]["rows"] = [{"replaced": True}]
+            path.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(persistence_policy.PersistencePolicyError, "identity"):
+                persistence_policy.preflight_analysis_tree(root, ["hunt:H.1234"])
+
+    def test_flagged_collection_item_binds_to_exact_flow_component(self):
+        from vraptor.analyze import flagged_items
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = root / "flagged-items"
+            scope = {"scope_type": "collection", "client_id": "C.one", "flow_id": "F.one",
+                     "artifact": "Example.Rows", "source": "Example.Rows/Events"}
+            item_id = flagged_items.save_item(store, scope=scope, ref="S0001-R3", kind="SUSPICIOUS",
+                                              notes="Event.", question="Which event?", evidence={"Event": 3})
+            path = store / f"{item_id}.json"
+            source = "flow:C.one:F.one:Example.Rows/Events"
+            record = persistence_policy.classify_analysis_file(path, analysis_root=root, source_ids=[source])
+            self.assertEqual(record["source_ids"], [source])
+            with self.assertRaises(persistence_policy.PersistencePolicyError):
+                persistence_policy.classify_analysis_file(path, analysis_root=root, source_ids=[source + "Other"])
+
+    def test_reassessment_must_link_to_the_saved_item_and_its_source(self):
+        from vraptor.analyze import flagged_items
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = root / "flagged-items"
+            scope = {"scope_type": "hunt", "hunt_id": "H.1234", "artifact": "Artifact.Test"}
+            item_id = flagged_items.save_item(store, scope=scope, kind="SUSPICIOUS", ref="34",
+                                              notes="Review.", evidence={"field": 4}, question="Why?")
+            directory = store / "assessments"
+            directory.mkdir()
+            path = directory / ("f" * 32 + ".json")
+            result = {"scope": scope, "kind": "SUSPICIOUS", "item_id": item_id, "ref": "34",
+                      "status": "complete", "attempts": 1, "question": "Detail?", "assessment": {
+                          "disposition": "finding", "priority": "high", "rationale": "Reason.", "detail": "Detail."
+                      }}
+            report = {"schema_version": 1, "contract": "flagged-item-assessment-v1", "run_id": path.stem,
+                      "results": [result]}
+            path.write_text(json.dumps(report))
+            classified = persistence_policy.classify_analysis_file(path, analysis_root=root, source_ids=["hunt:H.1234"])
+            self.assertEqual(classified["content_profile"], "flagged_item_assessment")
+            self.assertFalse(classified["raw_rows"])
+            result["ref"] = "13"
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(persistence_policy.PersistencePolicyError, "selected item"):
+                persistence_policy.preflight_analysis_tree(root, ["hunt:H.1234"])
+            path.unlink()
+            (store / "unbound.json").write_text('{"evidence":{"field":4}}')
+            with self.assertRaises(persistence_policy.PersistencePolicyError):
+                persistence_policy.preflight_analysis_tree(root, ["hunt:H.1234"])
 
     def test_audit_records_compact_outputs_and_permitted_reductions(self):
         state = complete_hunt_state()

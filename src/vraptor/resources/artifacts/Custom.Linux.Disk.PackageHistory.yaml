@@ -1,0 +1,54 @@
+name: Custom.Linux.Disk.PackageHistory
+type: CLIENT
+description: |
+  Review package transaction logs on a verified, read-only Linux disk.
+  Emits an inventory and recognised package actions from plain dnf.rpm.log
+  and yum.log files including numbered or dated rotations. Database files,
+  dnf.log, compressed files and files above 16 MiB get metadata only.
+  SourceTime preserves the exact timestamp. A missing year or offset
+  requires separate evidence. MTime refers to the log or database.
+  Inspect flow errors and retention. Inventory is capped at 64 files and
+  history at 50000 actions. Unrecognised formats and unversioned package
+  records are omitted. A missing match cannot establish inactivity.
+
+precondition: SELECT OS FROM info() WHERE OS = 'linux'
+
+sources:
+  - query: |-
+      LET Files <= SELECT OSPath, Size, Mtime AS MTime,
+          if(condition=OSPath =~ '''^/var/log/(dnf\.rpm|yum)\.log([.-][0-9]{1,14})?$'''
+                    AND Size > 1 AND Size <= 16777216,
+             then=if(condition=read_file(filename=OSPath, accessor="file", length=2)
+                         =~ '''^[A-Za-z0-9\s]{2}$''',
+                     then="Candidate", else="Check encoding or read errors"),
+             else="Metadata only") AS Review
+        FROM glob(globs=[
+              "/var/log/{dnf.rpm,dnf,yum}.log*",
+              "/var/lib/dnf/history.sqlite",
+              "/var/lib/yum/history/history-*.sqlite",
+              "/var/lib/rpm/{Packages,Packages.db,rpmdb.sqlite}",
+              "/usr/lib/sysimage/rpm/{Packages,Packages.db,rpmdb.sqlite}"
+            ], accessor="file", nosymlink=TRUE)
+        WHERE Mode.IsRegular AND NOT IsLink
+          AND OSPath =~ '''^(/var/log/(dnf(\.rpm)?|yum)\.log([.-][0-9]{1,14})?(\.(gz|bz2|xz|zst))?|/var/lib/dnf/history\.sqlite|/var/lib/yum/history/history-[0-9-]+\.sqlite|/(var/lib|usr/lib/sysimage)/rpm/(Packages(\.db)?|rpmdb\.sqlite))$'''
+        LIMIT 64
+
+      LET Pattern = '''^(?P<SourceTime>(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[T ]|[A-Za-z]{3} +[0-9]{1,2} )[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]{1,9})?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)\s+(?:SUBDEBUG\s+)?(?P<Action>Installed|Install|Upgrade|Upgraded|Updated|Update|Erase|Erased|Removed|Remove|Reinstall|Reinstalled|Downgrade|Downgraded|Obsoleted|Cleanup):\s+(?P<Package>(?:[0-9]+:)?(?P<PackageName>[A-Za-z0-9_+][A-Za-z0-9_.+-]{0,199})-(?:[0-9]+:)?[A-Za-z0-9_.+~^]{1,100}-[A-Za-z0-9_.+~^]{1,120}\.[A-Za-z0-9_]{1,20})\s*$'''
+      LET ParsedLogs = SELECT parse_string_with_regex(string=Line, regex=Pattern) AS Parsed
+        FROM parse_lines(filename=OSPath, accessor="file", buffer_size=65536)
+        WHERE len(list=Line) < 1024
+
+      LET Transactions = SELECT * FROM foreach(
+          row={SELECT OSPath, MTime, Size FROM Files WHERE Review = "Candidate"},
+          query={
+            SELECT OSPath, Size, MTime, "Package action" AS Review,
+                   Parsed.SourceTime AS SourceTime, Parsed.Action AS Action,
+                   Parsed.PackageName AS PackageName, Parsed.Package AS Package
+            FROM ParsedLogs WHERE Parsed.Package
+          })
+        LIMIT 50000
+
+      SELECT * FROM chain(
+        inventory={SELECT OSPath, Size, MTime, Review, NULL AS SourceTime,
+                        NULL AS Action, NULL AS PackageName, NULL AS Package FROM Files},
+        transactions=Transactions)

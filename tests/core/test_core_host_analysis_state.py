@@ -342,3 +342,33 @@ class HostAnalysisStateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def test_reconcile_preserves_flag_ids_while_artifact_is_running(tmp_path):
+    from vraptor.analyze import flagged_items
+
+    item = flow()
+    state = host_analysis_state.new_state(
+        hostname="host", client_id="C.1", request_id="request", analysis_identity="analysis",
+    )
+    host_analysis_state.reconcile(state, payload=payload(item), analysis_identity="analysis")
+    entry = state["artifacts"]["Artifact.Test"]
+    host_analysis_state.mark_artifact_started(state, "Artifact.Test")
+    directory = tmp_path / "flagged-items"
+    scope = {"request_id": "request", "client_id": "C.1", "flow_id": "F.1", "artifact": "Artifact.Test"}
+    item_id = flagged_items.save_item(directory, scope=scope, ref="S0001-R1", kind="SUSPICIOUS",
+                                      notes="Unsigned service", evidence={"a": 4}, question="Review")
+    entry["flagged_item_ids"] = [item_id]
+    host_analysis_state.restore_flagged_items(state, directory, "Review")
+    host_analysis_state.reconcile(state, payload=payload(item), analysis_identity="analysis")
+    assert state["artifacts"]["Artifact.Test"]["flagged_item_ids"] == [item_id]
+    assert host_analysis_state.flagged_item_receipt(state) == {
+        "flagged_item_count": 1, "flagged_items_dir": str(directory),
+    }
+    # An intact content hash belonging to the wrong client does not satisfy this result.
+    state["client_id"] = "C.other"
+    state["artifacts"]["Artifact.Test"]["analysis_status"] = "complete"
+    host_analysis_state.restore_flagged_items(state, directory, "Review")
+    assert state["artifacts"]["Artifact.Test"]["analysis_status"] == "pending"
+    assert host_analysis_state.flagged_item_receipt(state)["flagged_item_count"] == 0

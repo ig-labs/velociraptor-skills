@@ -19,6 +19,63 @@ from vraptor.common.hashing import canonical_json
 SUPPLEMENT_VALUE_CHARS = 600
 
 
+def review_outcome(outcome: Mapping[str, Any]) -> str | None:
+    """Classify one terminal task, independent of its attempt history."""
+    status = outcome.get("status")
+    if status == "accepted":
+        return "reused" if outcome.get("reused") else "newly_accepted"
+    return status if status in {"failed", "waived"} else None
+
+
+def count_chunk_outcome(counts: dict[str, Any], outcome: Mapping[str, Any]) -> None:
+    if label := review_outcome(outcome):
+        counts[f"{label}_chunk_count"] += 1
+        if label == "newly_accepted" and outcome.get("checkpoint_skipped"):
+            counts["uncached_chunk_count"] += 1
+        if stages := outcome.get("stage_recovery"):
+            totals = counts.setdefault("stage_recovery", {})
+            for stage, count in stages.items():
+                totals[stage] = totals.get(stage, 0) + count
+
+
+def chunk_review_counts(outcomes: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    counts = dict.fromkeys(("reused_chunk_count", "newly_accepted_chunk_count", "uncached_chunk_count",
+                            "failed_chunk_count", "waived_chunk_count"), 0)
+    for outcome in outcomes:
+        count_chunk_outcome(counts, outcome)
+    return counts
+
+
+def host_review_counts(*, split_triage: bool) -> dict[str, dict[str, int]]:
+    reviews = {"chunk_review": chunk_review_counts()}
+    if split_triage:
+        reviews["assessment_review_counts"] = dict.fromkeys(("reused", "newly_accepted", "failed", "waived"), 0)
+    return reviews
+
+
+def format_chunk_review(counts: Mapping[str, Any], *, show_waived: bool = False) -> str:
+    uncached = counts.get("uncached_chunk_count") or 0
+    retention = f" ({uncached} uncached)" if uncached else ""
+    text = (
+        f"{counts.get('reused_chunk_count', 0)} reused, {counts['newly_accepted_chunk_count']} new{retention}, "
+        f"{counts.get('failed_chunk_count', 0)} failed"
+    )
+    return text + (f", {counts['waived_chunk_count']} waived" if show_waived else "")
+
+
+def flow_chunk_review_lines(result: Mapping[str, Any]) -> list[str]:
+    counts = result.get("chunk_review")
+    if not counts:
+        return []
+    lines = [f"- Chunk review (this run): {format_chunk_review(counts, show_waived=True)}"]
+    if assessments := result.get("assessment_review_counts"):
+        lines.append(
+            f"- Assessment tasks (this run): {assessments['reused']} reused, "
+            f"{assessments['newly_accepted']} new, {assessments['failed']} failed, {assessments['waived']} waived"
+        )
+    return lines
+
+
 def unique_limitations(values: Iterable[str]) -> list[str]:
     """Remove protocol prefixes and exact normalized duplicates without losing caveats."""
     result = []
@@ -49,6 +106,9 @@ _TIMESTAMP_FIELDS = (
     "ctime",
 )
 _HOST_FIELDS = ("hostname", "fqdn", "computer", "host", "clientid")
+_NATIVE_TIME_FIELDS = (*_TIMESTAMP_FIELDS, "time", "timecreated", "systemtimecreatedsystemtime",
+                       "keymtime", "keylastwritetimestamp", "lastwritetime", "filemtime", "compiletime",
+                       "lastexecution", "created0x10", "created0x30", "lastmodified0x10", "lastmodified0x30")
 _ACTOR_FIELDS = (
     "username",
     "user",
@@ -178,6 +238,15 @@ def grouped_sources(evidence_rows: Iterable[Mapping[str, Any]]) -> list[dict[str
     return rendered
 
 
+def _example_payload(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep selected review fields and the exact native host/time fields attached to this ref."""
+    fields = _visible_fields(dict(row.get("fields") or {}))
+    source = row.get("source")
+    scope = source.get("native_scope_fields") if isinstance(source, Mapping) else None
+    scope = scope or row.get("native_scope_fields")
+    return {"fields": fields, **({"native_scope_fields": dict(scope)} if isinstance(scope, Mapping) and scope else {})}
+
+
 def representative_examples(
     evidence_rows: Iterable[Mapping[str, Any]],
     *,
@@ -190,10 +259,10 @@ def representative_examples(
         evidence_rows, key=lambda row: canonical_json(row, ensure_ascii=False)
     ):
         evidence = dict(raw)
-        fields = _visible_fields(dict(evidence.get("fields") or {}))
-        if not fields:
+        payload = _example_payload(evidence)
+        if not any(payload.values()):
             continue
-        identity = canonical_json(fields, ensure_ascii=False)
+        identity = canonical_json(payload, ensure_ascii=False)
         if identity in seen:
             continue
         seen.add(identity)
@@ -206,7 +275,8 @@ def representative_examples(
                     else str(evidence.get("ref") or "")
                 ),
                 "artifact": str(evidence.get("artifact") or ""),
-                "fields": {name: _preview(value) for name, value in fields.items()},
+                **payload,
+                "fields": preview_fields(payload["fields"]),
             }
         )
         if len(examples) >= limit:
@@ -244,6 +314,7 @@ def compact_result(
             {
                 "id": str(finding.get("id") or ""),
                 **priority_metadata(finding),
+                **({"priority_overrides": finding["priority_overrides"]} if finding.get("priority_overrides") else {}),
                 "confidence": str(finding.get("confidence") or "unknown"),
                 "domains": list(finding.get("domains") or []),
                 "summary": str(finding.get("summary") or ""),
@@ -262,7 +333,8 @@ def compact_result(
                     str(finding.get("example_coverage") or ("retained_examples_only" if finding.get("examples") else "unavailable"))
                 ),
                 "available_example_count": (
-                    len({canonical_json(_visible_fields(dict(item.get("fields") or {})), ensure_ascii=False) for item in evidence if _visible_fields(dict(item.get("fields") or {}))})
+                    len({canonical_json(example, ensure_ascii=False) for example in map(_example_payload, evidence)
+                         if any(example.values())})
                     if has_source_evidence else int(finding.get("available_example_count", len(finding.get("examples") or [])))
                 ),
                 "examples": (
@@ -293,12 +365,8 @@ def compact_result(
             "context_type": str(item.get("context_type") or "general"),
             "artifact": str(item.get("artifact") or ""),
             "ref": str(item.get("ref") or ""),
-            "fields": {
-                name: _preview(value)
-                for name, value in _visible_fields(
-                    dict(item.get("fields") or {})
-                ).items()
-            },
+            **_example_payload(item),
+            "fields": preview_fields(item.get("fields") or {}),
         }
         if isinstance(item, Mapping)
         else str(item)
@@ -367,6 +435,19 @@ def source_group_text(group: Mapping[str, Any]) -> str:
     return " / ".join(components)
 
 
+def _priority_change_lines(finding: Mapping[str, Any]) -> list[str]:
+    lines = []
+    for change in finding.get("priority_overrides") or []:
+        refs = compress_refs(change["refs"])
+        from_refs = compress_refs(change["from_refs"])
+        prior = f" on `{from_refs}`" if from_refs != refs else ""
+        lines.append(
+            f"- Priority changed from `{change['from']}`{prior} to `{change['to']}` "
+            f"based on `{refs}`. {change['rationale']}"
+        )
+    return lines
+
+
 def render_compact_findings(result: Mapping[str, Any], *, _compacted: bool = False) -> list[str]:
     summary = result if _compacted else compact_result(result)
     findings = list(summary.get("findings") or [])
@@ -392,6 +473,7 @@ def render_compact_findings(result: Mapping[str, Any], *, _compacted: bool = Fal
                 "",
                 f"- Confidence: `{finding.get('confidence', 'unknown')}`",
                 f"- Report priority: `{display_priority(finding)}`",
+                *_priority_change_lines(finding),
                 "- ATT&CK tactics: "
                 + (", ".join(finding.get("domains") or []) or "not specified"),
                 f"- Selected supporting rows: {int(finding.get('occurrence_count') or 0)}",
@@ -421,6 +503,7 @@ def render_compact_findings(result: Mapping[str, Any], *, _compacted: bool = Fal
                 f"- `{finding_id}` [{display_priority(finding)}; confidence={confidence}] {finding_summary} "
                 f"(selected supporting rows: {occurrence_count})"
             )
+            lines.extend("  " + line for line in _priority_change_lines(finding))
         lines.append("")
     omitted = int(summary.get("findings_omitted_from_summary") or 0)
     if omitted:
@@ -502,11 +585,12 @@ def render_relevant_context(result: Mapping[str, Any], *, _compacted: bool = Fal
     return lines
 
 
+def _normalized_field_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).casefold())
+
+
 def _normalized_field_map(fields: Mapping[str, Any]) -> dict[str, tuple[str, Any]]:
-    return {
-        re.sub(r"[^a-z0-9]", "", str(name).casefold()): (str(name), value)
-        for name, value in fields.items()
-    }
+    return {_normalized_field_name(name): (str(name), value) for name, value in fields.items()}
 
 
 def _utc_timestamp(value: Any) -> str:
@@ -557,39 +641,43 @@ def _timeline_values(
     return "; ".join(values)
 
 
-def _timeline_row(
+def _timeline_rows(
     *,
     fields: Mapping[str, Any],
+    native_scope_fields: Mapping[str, Any],
     default_host: str,
     evidence_source: str,
     interpretation: str,
     confidence: str,
-) -> tuple[str, str, str, str, str, str, str] | None:
-    normalized = _normalized_field_map(fields)
-    timestamp = ""
-    for name in _TIMESTAMP_FIELDS:
-        if name in normalized:
-            timestamp = _utc_timestamp(normalized[name][1])
-            if timestamp:
-                break
-    if not timestamp:
-        return None
+) -> Iterable[tuple[str, str, str, str, str, str, str]]:
+    native = _normalized_field_map(native_scope_fields)
+    normalized = {**_normalized_field_map(fields), **native}
     host = default_host
-    for name in _HOST_FIELDS:
-        if name in normalized and str(normalized[name][1]).strip():
-            host = _preview(normalized[name][1], limit=120)
+    host_fields = ("hostname", "fqdn", "computer", "computername", "systemcomputer", "host", "clientid") if native else _HOST_FIELDS
+    for name in host_fields:
+        if name not in normalized:
+            continue
+        value = normalized[name][1]
+        if native and not isinstance(value, str):
+            continue
+        if str(value).strip():
+            host = _preview(value, limit=120)
             break
     actor = _timeline_values(normalized, _ACTOR_FIELDS, limit=3) or "-"
     action = _timeline_values(normalized, _ACTION_FIELDS, limit=3)
-    return (
-        timestamp,
-        host or "-",
-        actor,
-        action or _preview(interpretation, limit=240) or "-",
-        evidence_source or "-",
-        _preview(interpretation, limit=240) or "-",
-        confidence or "unknown",
-    )
+    selected = []
+    # Preserve the original keys when multiple time fields have the same lookup name.
+    for name, value in native_scope_fields.items():
+        if _normalized_field_name(name) in _NATIVE_TIME_FIELDS and (utc := _utc_timestamp(value)):
+            selected.append((utc, f"Source field: {name}"))
+    if not selected:
+        for name in _TIMESTAMP_FIELDS:
+            if name in normalized and (utc := _utc_timestamp(normalized[name][1])):
+                selected.append((utc, action or _preview(interpretation, limit=240) or "-"))
+                break
+    for timestamp, recorded_action in selected:
+        yield (timestamp, host or "-", actor, recorded_action, evidence_source or "-",
+               _preview(interpretation, limit=240) or "-", confidence or "unknown")
 
 
 def _timeline_cell(value: Any) -> str:
@@ -623,14 +711,14 @@ def render_utc_timeline(
             if not isinstance(example, Mapping):
                 continue
             source = str(example.get("label") or example.get("ref") or "")
-            row = _timeline_row(
+            for row in _timeline_rows(
                 fields=dict(example.get("fields") or {}),
+                native_scope_fields=example.get("native_scope_fields") or {},
                 default_host=default_host,
                 evidence_source=source,
                 interpretation=interpretation,
                 confidence=confidence,
-            )
-            if row:
+            ):
                 rows.append(row)
                 row_priorities[row] = min(row_priorities.get(row, priority_key(finding)), priority_key(finding))
     for context in summary.get("relevant_context") or []:
@@ -640,14 +728,14 @@ def render_utc_timeline(
         artifact = str(context.get("artifact") or "")
         ref = str(context.get("ref") or "")
         source = " / ".join(value for value in (artifact, ref) if value)
-        row = _timeline_row(
+        for row in _timeline_rows(
             fields=dict(context.get("fields") or {}),
+            native_scope_fields=context.get("native_scope_fields") or {},
             default_host=default_host,
             evidence_source=source,
             interpretation=str(context.get("summary") or "Relevant context"),
             confidence=confidence_by_finding.get(finding_id, "context"),
-        )
-        if row:
+        ):
             rows.append(row)
             ranking = priority_key(findings_by_id.get(finding_id, context))
             row_priorities[row] = min(row_priorities.get(row, ranking), ranking)
@@ -691,6 +779,37 @@ def analysis_stage(result: Mapping[str, Any], status: str = "") -> str:
     if review == "complete":
         return "final review complete" + ("; coverage limitations remain" if status != "complete" else "")
     return "final review not recorded; completion unverified"
+
+
+def hunt_execution_lines(execution: Mapping[str, Any]) -> list[str]:
+    """Render endpoint execution independently of the analyst's row coverage."""
+    if not execution:
+        return []
+    counts = {key: value for key, value in execution.items() if value is not None}
+    target = counts.get("target_count")
+    completed = counts.get("completed_count")
+    if execution.get("completion_scope_verified") and target and completed is not None:
+        completion = f"Completion rate {completed}/{target} endpoints (saved target baseline)"
+    elif execution.get("denominator_basis") == "baseline_targets":
+        completion = f"Baseline targets: {counts.get('target_count', 'unknown')}. Completion rate unavailable."
+    else:
+        completion = f"Total targeted hosts: unknown. Responding hosts: {counts.get('responded_count', 'unknown')}."
+    observed = (
+        f"Completed: {completed if completed is not None else 'unknown'}; "
+        f"Failed: {counts.get('failed_count', 'unknown')}; "
+        f"open: {counts.get('open_count', 'unknown')}; "
+        f"terminal: {counts.get('terminal_count', 'unknown')}"
+    )
+    if counts.get("unknown_count"):
+        observed += f"; unknown state: {counts['unknown_count']}"
+    if execution.get("denominator_basis") == "baseline_targets" and execution.get("pending_count") is not None:
+        observed += f"; pending (includes open): {execution['pending_count']}"
+    lines = [completion, observed]
+    if execution.get("observed_at"):
+        lines.append(f"Execution observed: {execution['observed_at']}")
+    if execution.get("baseline_captured_at"):
+        lines.append(f"Baseline captured: {execution['baseline_captured_at']}")
+    return lines
 
 
 def render_flow_freshness(flows: Iterable[Mapping[str, Any]]) -> list[str]:
@@ -782,6 +901,66 @@ def render_resume(result: Mapping[str, Any], status: str = "") -> list[str]:
             "", "```sh", command, "```"]
 
 
+def linux_disk_lines(result: Mapping[str, Any]) -> list[str]:
+    """Keep mapper identity and exclusions visible even for empty or partial reviews."""
+    disk = result.get("linux_disk_scope")
+    if not disk:
+        return []
+    image = disk.get("image_sha256") or "unavailable in the saved mapping"
+    lines = [
+        f"- Mapped Linux disk for `{disk['hostname']}` via client `{disk['client_id']}`. "
+        f"Image SHA-256 `{image}`.",
+        "- Check-in, architecture and uptime describe the mapper. Collection times do not establish "
+        "the original acquisition date or event times. Coverage is limited to the mapped files and retained records.",
+    ]
+    for artifact, role in disk.get("configuration_sources", {}).items():
+        lines.append(f"- `{artifact}` covers {role}.")
+    if disk.get("configuration_sources"):
+        lines.append("- Configuration records alone cannot establish execution or use of privileges.")
+    excluded = [name for name in disk.get("excluded_artifacts", [])
+                if not any(name in note for note in disk.get("selection_notes", []))]
+    if excluded:
+        lines.append("- Excluded from disk review: " + ", ".join(excluded) + ".")
+    lines.extend(f"- {note}" for note in disk.get("selection_notes") or [])
+    if timeline := result.get("linux_disk_timeline"):
+        lines.extend(_linux_timeline_lines(timeline))
+    return lines
+
+
+def _linux_timeline_lines(timeline: Mapping[str, Any]) -> list[str]:
+    """Render a bounded chronology with enough information to resolve the original row."""
+    def literal(value: str) -> str:
+        return "".join(char if char.isprintable() and char != "`" else "?" for char in value)
+
+    lines = [
+        "", "### Linux disk timeline (UTC)", "",
+        f"File scope `{literal(timeline['path_glob'])}`. Open interval "
+        f"`{timeline['date_after']}` to `{timeline['date_before']}`. "
+        f"{timeline['event_count']} matching timestamps.",
+        "A file can contribute multiple timestamps. Ctime records inode changes. "
+        "FileFinder does not supply birth time or deleted entries.",
+    ]
+    for source in timeline["sources"]:
+        missing = sum(source["invalid_or_missing"].values())
+        lines.append(
+            f"- `{source['artifact']}` / `{source['flow_id']}` — {source['rows_matched']} of "
+            f"{source['rows_examined']} rows matched, {source['outside_window']} timestamps outside the "
+            f"interval, {missing} missing or invalid."
+        )
+        if source.get("row_count_mismatch"):
+            lines.append(f"  Native flow reported {source['reported_rows']} rows. Coverage is partial.")
+    if timeline["counts"].get("logout"):
+        lines.append("WTMP logout times are inferred from later terminal and PID matches. Verify possible reuse.")
+    if timeline["omitted_from_display"]:
+        lines.append(f"Showing the earliest {len(timeline['events'])} timestamps. "
+                     f"{timeline['omitted_from_display']} more are omitted from this display.")
+    for event in timeline["events"]:
+        role = "possible logout" if event["role"] == "logout" else event["role"]
+        lines.append(f"- `{event['utc']}` {role} `{literal(event['subject']) or 'unknown'}` "
+                     f"(`{event['flow_id']}`, `{event['ref']}`)")
+    return lines
+
+
 def render_chat_summary(
     result: Mapping[str, Any],
     *,
@@ -791,17 +970,34 @@ def render_chat_summary(
     flow_metadata: Iterable[Mapping[str, Any]] | None = None,
     analysis_completed_at: str = "",
     collection_complete: bool | None = None,
+    request_coverage: dict | None = None,
 ) -> str:
     """Render the bounded Markdown contract that callers surface to chat."""
     payload = compact_result(result)
     effective_coverage = dict(coverage or payload.get("coverage") or {})
     effective_status = str(status or payload.get("status") or "unknown")
     lines = [f"## {title}", "", f"- Status: `{effective_status}`"]
-    if collection_complete is not None:
+    lines.extend(linux_disk_lines(payload))
+    if request_coverage is not None or (flow_metadata is not None and collection_complete is not None):
+        from vraptor.analyze import request_report
+
+        if request_coverage is not None:
+            lines.extend(request_report.coverage_lines(request_coverage))
+        else:
+            # Preparation has a live inventory, but no artifact reviews yet.
+            flow_metadata = list(flow_metadata)
+            if flow_metadata:
+                observed = {"source_observation": {"all_artifacts_expected_complete": collection_complete}}
+                projection = request_report.request_coverage(observed, flow_metadata, active=True)
+                lines.append(request_report.coverage_lines(projection)[0])
+            else:
+                lines.append("- Collection: " + ("complete" if collection_complete else "incomplete or failed"))
+    elif collection_complete is not None:
         lines.append("- Collection: " + ("complete" if collection_complete else "incomplete or failed"))
     # Hunt summaries have their own review contract; do not require host synthesis there.
     if flow_metadata is not None or payload.get("final_review") or payload.get("review_status"):
         lines.append(f"- Analysis: {analysis_stage(payload, effective_status)}")
+    lines.extend(flow_chunk_review_lines(payload))
     if analysis_completed_at:
         lines.append(f"- Analysis completed: `{analysis_completed_at}`")
     if flow_metadata is not None:
@@ -899,8 +1095,9 @@ def bound_chat_markdown(rendered: str, *, limit: int | None = None) -> str:
         if "limitations" in heading:
             caveats.extend(line.removeprefix("- ").strip() for line in lines[1:] if line.strip())
         statuses.extend(line for line in lines if line.startswith((
-            "- Status:", "- Collection:", "- Analysis:", "- Result review:",
-            "- Target execution:", "- Overall coverage:", "- Failure", "- Failed ",
+            "- Status:", "- Collection:", "- Analysis:", "- Result review:", "- Artifact reviews:",
+            "- Assessment tasks (this run):", "- Analysis time filter:",
+            "- Target execution:", "- Overall coverage:", "- Failure", "- Failed ", "- Chunk review (this run):",
         )))
         matched = re.search(r"^- Report priority: `(critical|high|medium|low|informational|unranked|Not assessed)`", block, flags=re.M)
         if matched:
@@ -1037,7 +1234,7 @@ def _full_evidence_groups(
 
 
 def _result_full_evidence_groups(
-    result: Mapping[str, Any],
+    result: Mapping[str, Any], *, artifact_report: bool = False,
 ) -> list[dict[str, Any]]:
     findings = [
         dict(item)
@@ -1046,7 +1243,10 @@ def _result_full_evidence_groups(
     ]
     by_id = {str(item.get("id") or ""): item for item in findings}
     for raw in [*(result.get("relevant_context") or []), *(result.get("investigative_leads") or [])]:
-        if not isinstance(raw, Mapping) or not raw.get("_full_fields"):
+        if not isinstance(raw, Mapping):
+            continue
+        # Accepted CONTEXT rows can carry just the selected fields.
+        if not raw.get("_full_fields") and not (artifact_report and raw.get("ref") and raw.get("fields")):
             continue
         finding = by_id.get(str(raw.get("finding_id") or ""), raw)
         findings.append({
@@ -1061,7 +1261,19 @@ def _result_full_evidence_groups(
     return _full_evidence_groups(findings)
 
 
-def _render_full_groups(groups: Iterable[Mapping[str, Any]]) -> list[str]:
+def _projection_differences(group: Mapping[str, Any]) -> Iterable[tuple[str, str]]:
+    """Preserve distinct projected values when the selected fields repeat."""
+    first = group["fields"]
+    for row in group["evidence"][1:]:
+        fields = _visible_fields(row.get("_full_fields") or row.get("fields") or {})
+        changed = {k: v for k, v in fields.items() if k not in first or first[k] != v}
+        absent = sorted(first.keys() - fields.keys())
+        if changed or absent:
+            diff = {"fields": changed, **({"absent_fields": absent} if absent else {})}
+            yield row["ref"], json.dumps(diff, ensure_ascii=False, indent=2, default=str)
+
+
+def _render_full_groups(groups: Iterable[Mapping[str, Any]], *, artifact_report: bool = False) -> list[str]:
     lines: list[str] = []
     retained = 0
     omitted = 0
@@ -1089,6 +1301,19 @@ def _render_full_groups(groups: Iterable[Mapping[str, Any]]) -> list[str]:
         for source in grouped_sources(group["evidence"]):
             lines.append(f"- Source: `{source_group_text(source)}`")
         lines.extend(["", "````json", field_json, "````", ""])
+        if artifact_report:
+            first_ref = group["evidence"][0].get("ref")
+            skipped = []
+            for ref, diff in _projection_differences(group):
+                if used_chars + len(diff) > current_policy().evidence_chars:
+                    skipped.append(ref)
+                    continue
+                used_chars += len(diff)
+                lines.extend([f"Fields in `{ref}` that differ from `{first_ref}`",
+                              "", "````json", diff, "````", ""])
+            if skipped:
+                lines.extend([f"Field differences for `{compress_refs(skipped)}` exceeded the report "
+                              "budget. Review the original rows in Velociraptor.", ""])
     if omitted:
         lines.extend(
             [
@@ -1169,6 +1394,7 @@ def render_artifact_report(result: Mapping[str, Any]) -> str:
         f"# Artifact analysis: {artifact}",
         "",
         f"- Review status: `{result.get('status', 'unknown')}`",
+        *linux_disk_lines(result),
         f"- Review coverage: {int(coverage.get('reviewed_rows') or 0)}/{int(coverage.get('planned_rows') or 0)} exposed rows",
         *(
             [
@@ -1180,7 +1406,8 @@ def render_artifact_report(result: Mapping[str, Any]) -> str:
             else []
         ),
         f"- Collection coverage: `{dict(result.get('collection_coverage') or {}).get('status', 'not_assessed')}`; flow `{dict(result.get('collection_coverage') or {}).get('flow_state', 'UNKNOWN')}`",
-        "- Rows sharing manager-selected fields use one full projected representative.",
+        "- Restricted customer evidence may include exact credential values.",
+        "- Rows sharing selected fields use one representative with source-linked differences.",
         f"- Analysis time filter: `{coverage.get('time_filter', 'not_requested')}`",
         "",
         "## Analysis time filter",
@@ -1207,10 +1434,24 @@ def render_artifact_report(result: Mapping[str, Any]) -> str:
         "## Selected full evidence",
         "",
     ]
-    groups = _result_full_evidence_groups(result)
+    groups = _result_full_evidence_groups(result, artifact_report=True)
     if not groups:
         lines.append("No full evidence values were selected by the analysis manager.")
-    lines.extend(_render_full_groups(groups))
+    lines.extend(_render_full_groups(groups, artifact_report=True))
+    if result.get("assessment_contract") and result.get("uplift_candidates"):
+        lines.extend(["", "## Autoruns GoldenDB candidates for review", ""])
+        candidates = result["uplift_candidates"]
+        displayed = candidates[:current_policy().context_items]
+        for candidate in displayed:
+            source = candidate.get("source") or {}
+            location = " / ".join(str(source[key]) for key in ("client_id", "flow_id") if source.get(key))
+            lines.append(
+                f"- `{candidate['ref']}` ({candidate['scope']})"
+                + (f" on `{location}`" if location else "") + f" — {candidate['summary']}"
+            )
+        if len(candidates) > len(displayed):
+            lines.append(f"- {len(candidates) - len(displayed)} additional candidate(s) in the structured artifact result.")
+        lines.append("")
     for heading, key in (("Limitations", "limitations"), ("Bounded follow-up", "bounded_follow_up")):
         lines.extend([f"## {heading}", ""])
         values = unique_limitations(result.get(key) or []) if key == "limitations" else list(result.get(key) or [])
@@ -1270,6 +1511,10 @@ def consolidate_exact_findings(
         target = grouped[key]
         if priority_key(finding) < priority_key(target):
             target.update(priority_metadata(finding))
+        for change in finding.get("priority_overrides") or []:
+            history = target.setdefault("priority_overrides", [])
+            if change not in history:
+                history.append(change)
         seen = {
             canonical_json(
                 {

@@ -271,6 +271,58 @@ class ExportArtifactInventoryRegressionTest(unittest.TestCase):
             ["triage", "detectraptor", "mft"],
         )
 
+    def test_filtered_autoruns_profile_and_inventory_keep_its_exact_name(self):
+        base = "Windows.Sysinternals.Autoruns"
+        filtered = base + ".Filtered"
+        policy = self.module.artifact_policy.load_artifact_policy(environ={})
+        self.assertEqual(policy.profiles[filtered]["review"], policy.profiles[base]["review"])
+        self.assertIn("CollectAll", policy.profiles[filtered]["selection"]["interpretation_caveat"])
+        self.assertEqual(
+            policy.profiles[base]["_profile_hash"],
+            policy.profiles["IG." + base]["_profile_hash"],
+        )
+        self.assertNotEqual(policy.profiles[base]["_profile_hash"], policy.profiles[filtered]["_profile_hash"])
+        legacy = "IG." + filtered
+        self.assertNotIn(legacy, policy.profiles)
+        key, profile, resolution = self.module.artifact_profiles.resolve_profile_match(legacy, policy.profiles)
+        self.assertEqual((key, resolution), (filtered, "legacy-artifact"))
+        self.assertEqual(profile["review"], policy.profiles[filtered]["review"])
+        row = self.make_raw_row(filtered, "Filtered Autoruns", [{"name": "CollectAll"}])
+        rows = self.module.build_enriched_rows(
+            self.module.normalize_rows([row]), self.module.load_bias_rows(policy),
+        )
+        self.assertEqual(rows[0]["name"], filtered)
+        self.assertEqual(rows[0]["recommended_collection_types"], ["persistence", "persistence-expanded"])
+        self.assertIn("autoruns", rows[0]["recommended_hunt_profiles"])
+        self.assertIn("CollectAll", rows[0]["interpretation_caveat"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            overlay = Path(tmp) / "site.json"
+            overlay.write_text(json.dumps({
+                "schema_version": 4, "profiles": {filtered: {"selection": {"bias": "site-filtered"}}},
+            }))
+            site = self.module.artifact_policy.load_artifact_policy([overlay], environ={})
+        self.assertEqual(site.profiles[filtered]["selection"]["bias"], "site-filtered")
+        self.assertEqual(site.profiles[filtered]["review"], policy.profiles[filtered]["review"])
+        self.assertEqual(site.profiles[base], policy.profiles[base])
+        self.assertNotEqual(site.policy_sha256, policy.policy_sha256)
+        restored = self.module.artifact_policy.validate_portable_document(
+            site.resolved_document(), source="resolved.json",
+        )
+        self.assertEqual(restored.policy_sha256, site.policy_sha256)
+
+    def test_profile_extension_requires_a_concrete_parent_in_the_same_document(self):
+        for profiles in (
+            {"Child": {"extends": "Missing"}},
+            {"Child": {"extends": "Child"}},
+            {"Child": {"extends": "Parent"}, "Parent": {"extends": "Base"}, "Base": {}},
+            {"Child": {"extends": []}},
+        ):
+            with self.subTest(profiles=profiles), self.assertRaisesRegex(RuntimeError, "extends"):
+                self.module.artifact_profiles.validate_reference_document(
+                    {"schema_version": 4, "profiles": profiles}, source=Path("source.json"),
+                )
+
     def test_registry_hunter_profile_supports_conditional_ioc_and_mtime_bounds(self):
         profiles = self.module.artifact_policy.load_artifact_policy().profiles
         profile = profiles["Windows.Registry.Hunter"]

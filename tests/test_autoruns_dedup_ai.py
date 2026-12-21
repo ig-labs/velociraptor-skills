@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import tempfile
 import sqlite3
 import stat
@@ -12,6 +13,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+
+from vraptor.agent.config import RouteSet
 from vraptor.autoruns import dedup_ai as dedup
 from vraptor.autoruns import golden
 from vraptor.autoruns import regex_store as db
@@ -20,7 +24,10 @@ from vraptor.analyze import prompt_debug
 from vraptor.analyze import host as collection_analysis
 from vraptor.analyze import source as review_source
 from vraptor.hunt import command as hunt_workflow
+from vraptor.hunt.checkpoint_lock import HuntPublicationBusy
 from vraptor.artifacts import persistence as persistence_policy
+from vraptor.common.hashing import sha256_json
+from vraptor.logging.operations import OperationLogger
 from tests import test_autoruns_regex as legacy_tests
 from tests.test_autoruns_regex import EXACT, RULE
 from tests.test_autoruns_regex_review import execute, requires_velociraptor, row
@@ -173,6 +180,7 @@ class DedupAiTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700 if path.is_dir() else 0o600)
         self.assertNotIn("PRIVATE_HOST", sent[0])
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_failed_only_retains_exhausted_part_outside_prompt_limit(self):
         source = self.export(extra_rows=[row(image=f"sample{i}.exe") for i in range(8)])
         calls = []
@@ -209,6 +217,15 @@ class DedupAiTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(failed.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((failed / "manifest.json").stat().st_mode), 0o600)
 
+        # A scheduling change keeps the accepted model decision for the first part.
+        retry = Mock(return_value=("END", {}))
+        resumed = self.run_review(source, "resumed", retry, maximum_evidence_tokens=48,
+                                  execution=_test_execution(max_concurrency=2))
+        self.assertEqual(resumed["manifest"]["reused_part_count"], 1)
+        self.assertEqual(retry.call_count + 1, resumed["manifest"]["part_count"])
+        self.assertNotIn(calls[0], [call.kwargs["prompt"] for call in retry.call_args_list])
+        self.assertFalse(list((self.root / "hunts/H.test/hunt-part-recovery").rglob("*.json")))
+
     def test_cache_hit_and_fresh_capture_preserve_saved_publication(self):
         source = self.export()
         self.run_review(source, "saved", Mock(return_value=("END", {})))
@@ -242,44 +259,6 @@ class DedupAiTest(unittest.TestCase):
         self.assertEqual(len(list(failed.glob("*.response.txt"))), 2)
         self.assertTrue(all(p.read_bytes() == b"" for p in failed.glob("*.response.txt")))
         self.assertEqual(original, snapshot())
-
-    def test_autoruns_provider_failure_debug_preserves_structured_fields(self):
-        from tests.test_agent_diagnostics import FakeAdapter
-        from vraptor.agent import runtime as agent_runtime
-
-        source = self.export(max_total_rows=20)
-        message = "Synthetic provider echoed a private Autoruns value"
-        failure = agent_runtime.AgentProviderException(agent_runtime.AgentError(
-            "authentication", message, provider_status=401, request_id="req-autoruns-401",
-        ))
-        execution = _test_execution()
-        runner = agent_runtime.ApiAgentRunner(FakeAdapter(execution, failure), persist_runtime_files=False)
-        args = hunt_workflow.parse_args([
-            "analyze", "--id", "fixture", "--case-root", str(self.root),
-            "--hunt-id", "H.test", "--artifact", golden.DEFAULT_AUTORUNS_ARTIFACT,
-            "--profile", "autoruns", "--autoruns-golden-db", str(self.database),
-            "--no-autoruns-golden-sync", "--debug",
-        ])
-        with (
-            patch.object(hunt_workflow, "resolve_api_client", return_value=self.root / "api.yaml"),
-            patch.object(hunt_workflow, "resolve_agent_execution", return_value=execution),
-            patch.object(hunt_workflow, "VeloApiClient"),
-            patch.object(hunt_workflow.generic, "query_single_hunt", return_value={"artifacts": [args.artifact[0]]}),
-            patch.object(review, "run", return_value={"stats_json": str(source)}),
-            patch.object(dedup.ai, "_review_runner", return_value=runner),
-            self.assertRaises(RuntimeError),
-        ):
-            hunt_workflow.command_autoruns(args)
-        path = self.root / "fixture/hunts/H.test/analysis" / hunt_workflow.flow_analysis_coordinator.VALIDATION_DEBUG_FILENAME
-        text = path.read_text()
-        debug = json.loads(text)
-        self.assertEqual(debug["status"], "failed")
-        self.assertTrue(debug["provider_attempts"])
-        for attempt in debug["provider_attempts"]:
-            self.assertEqual(attempt["provider_status"], 401)
-            self.assertEqual(attempt["provider_request_id"], "req-autoruns-401")
-            self.assertNotIn("error", attempt)
-        self.assertNotIn(message, text)
 
     def test_existing_hunt_cli_metadata_only_then_isolated_fresh_capture(self):
         from vraptor import cli
@@ -391,6 +370,45 @@ class DedupAiTest(unittest.TestCase):
         self.assertEqual(unlimited.debug_chunk_prompts, 0)
         with self.assertRaises(SystemExit):
             hunt_workflow.parse_args(["analyze", "--snapshot", "fixture.json", "--debug-chunk-prompts=0"])
+
+
+    def test_autoruns_provider_failure_debug_preserves_structured_fields(self):
+        from tests.test_agent_diagnostics import FakeAdapter
+        from vraptor.agent import runtime as agent_runtime
+
+        source = self.export(max_total_rows=20)
+        message = "Synthetic provider echoed a private Autoruns value"
+        failure = agent_runtime.AgentProviderException(agent_runtime.AgentError(
+            "authentication", message, provider_status=401, request_id="req-autoruns-401",
+        ))
+        execution = _test_execution()
+        runner = agent_runtime.ApiAgentRunner(FakeAdapter(execution, failure), persist_runtime_files=False)
+        args = hunt_workflow.parse_args([
+            "analyze", "--id", "fixture", "--case-root", str(self.root),
+            "--hunt-id", "H.test", "--artifact", golden.DEFAULT_AUTORUNS_ARTIFACT,
+            "--profile", "autoruns", "--autoruns-golden-db", str(self.database),
+            "--no-autoruns-golden-sync", "--debug",
+        ])
+        with (
+            patch.object(hunt_workflow, "resolve_api_client", return_value=self.root / "api.yaml"),
+            patch.object(hunt_workflow, "resolve_agent_execution", return_value=execution),
+            patch.object(hunt_workflow, "VeloApiClient"),
+            patch.object(hunt_workflow.generic, "query_single_hunt", return_value={"artifacts": [args.artifact[0]]}),
+            patch.object(review, "run", return_value={"stats_json": str(source)}),
+            patch.object(dedup.ai, "_review_runner", return_value=runner),
+            self.assertRaises(RuntimeError),
+        ):
+            hunt_workflow.command_autoruns(args)
+        path = self.root / "fixture/hunts/H.test/analysis" / hunt_workflow.flow_analysis_coordinator.VALIDATION_DEBUG_FILENAME
+        text = path.read_text()
+        debug = json.loads(text)
+        self.assertEqual(debug["status"], "failed")
+        self.assertTrue(debug["provider_attempts"])
+        for attempt in debug["provider_attempts"]:
+            self.assertEqual(attempt["provider_status"], 401)
+            self.assertEqual(attempt["provider_request_id"], "req-autoruns-401")
+            self.assertNotIn("error", attempt)
+        self.assertNotIn(message, text)
 
     def test_all_stacks_excluded_does_not_call_model(self):
         executor = Mock(side_effect=AssertionError("AI must not run"))
@@ -666,6 +684,7 @@ class DedupAiTest(unittest.TestCase):
                     self.assertEqual(first["TotalRows"], 26)
                     self.assertEqual(first["ExampleHosts"], ["early", *[f"late{i}" for i in range(19)]] if cap else [])
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_cli_summary_reports_findings_duration_and_paths(self):
         executor = Mock(return_value=("SUSPICIOUS\t1\thigh\tSuspicious launch\nEND", {}))
         result = self.run_review(self.export(), "summary", executor)
@@ -692,6 +711,7 @@ class DedupAiTest(unittest.TestCase):
             self.run_review(source, "partial", Mock(), skip_ai=True)
         self.assertEqual(before, {p: p.read_bytes() for p in before})
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_hosts_never_reach_ai_or_state_and_fresh_samples_are_joined(self):
         executor = Mock(return_value=("SUSPICIOUS\t1\thigh\tSuspicious launch\nEND", {}))
         first = self.run_review(self.export(), "first", executor)
@@ -814,12 +834,61 @@ class DedupAiTest(unittest.TestCase):
             self.assertFalse(list((self.root/"live/fixture/hunts").glob(".autoruns-runtime-*")))
         executor.assert_called_once()
 
+    def test_filtered_review_refreshes_acquisition_scope_on_model_cache_hit(self):
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        full = "Windows.Sysinternals.Autoruns"
+        stream = execute([row("host", image="unknown.exe")], config=db.load(self.database),
+                         vql_file=dedup.template(), max_total_rows=20)
+        runner = Mock()
+        runner.run = AsyncMock(return_value=Mock(status="succeeded", output="END\n", usage={}))
+        args = hunt_workflow.parse_args([
+            "analyze", "--id", "fixture", "--case-root", str(self.root),
+            "--profile", "autoruns", "--hunt-id", "H.test", "--artifact", filtered,
+            "--autoruns-golden-db", str(self.database), "--no-autoruns-golden-sync",
+        ])
+        base_spec = {"artifact": full, "parameters": {"env": [{"key": "CollectAll", "value": "Y"}]}}
+        enabled = {"artifact": filtered, "parameters": {"env": [{"key": "CollectAll", "value": "Y"}]}}
+        disabled = {"artifact": filtered, "parameters": {"env": [{"key": "CollectAll", "value": "N"}]}}
+        omitted = {"artifact": filtered}
+        cases = [
+            ("true", [base_spec, enabled], sha256_json(enabled)),
+            ("false", [disabled, base_spec], sha256_json(disabled)),
+            ("artifact_default", [base_spec, omitted], sha256_json(omitted)),
+            ("unknown", [base_spec], None),
+        ]
+        with (
+            patch.object(hunt_workflow, "resolve_api_client", return_value=self.root / "api.yaml"),
+            patch.object(hunt_workflow, "resolve_agent_execution", return_value=_test_execution()),
+            patch.object(hunt_workflow, "VeloApiClient") as client,
+            patch.object(hunt_workflow.generic, "query_single_hunt") as get_hunt,
+            patch.object(dedup.ai, "_review_runner", return_value=runner),
+        ):
+            api = client.return_value.__enter__.return_value
+            api.org_id = "root"
+            for index, (expected, specs, expected_hash) in enumerate(cases):
+                with self.subTest(collect_all=expected):
+                    get_hunt.return_value = {"artifacts": [full, filtered], "start_request": {"specs": specs}}
+                    api.query_batches.return_value = iter([stream])
+                    result = hunt_workflow.command_autoruns(args)
+                    self.assertEqual(result["cache_hit"], index > 0)
+                    scope = result["acquisition_scope"]
+                    self.assertEqual(scope["collect_all"], expected)
+                    self.assertEqual(scope["spec_sha256"], expected_hash)
+                    saved = json.loads(Path(result["report_json"]).read_text())
+                    self.assertEqual(saved["specialized_analysis"]["autoruns_review"]["acquisition_scope"], scope)
+                    self.assertIn(f"Requested CollectAll: {expected}.", Path(result["report_markdown"]).read_text())
+        runner.run.assert_awaited_once()
+
     def test_hunt_directory_lock_excludes_another_publisher(self):
         root = self.root/"hunts/H.test"
         with dedup.publication.hunt_lock(root):
-            with self.assertRaisesRegex(RuntimeError, "Another Autoruns"):
+            with self.assertRaisesRegex(HuntPublicationBusy, "Another publisher"):
                 with dedup.publication.hunt_lock(root):
                     self.fail("second writer entered")
+            for analyze in (dedup.publication.live_hunt_analysis.analyze_live_hunt,
+                            dedup.publication.coordinator.analyze_hunt_flows):
+                with self.assertRaisesRegex(HuntPublicationBusy, "Another publisher"):
+                    analyze(None, hunt_root=root)
 
     def test_changed_csv_or_missing_completion_fails_before_ai(self):
         source=self.export()
@@ -903,6 +972,239 @@ class DedupAiTest(unittest.TestCase):
         with self.assertRaises(SystemExit), patch("sys.stderr",io.StringIO()):
             hunt_workflow.parse_args(["analyze","--profile","autoruns","--hunt-id","H.test",
                 "--artifact","Custom.Autoruns.Report"])
+
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_classification_cache_tracks_the_high_volume_profile(self):
+        source = self.export()
+        execute = Mock(return_value=("END", {}))
+        default = _test_execution()
+        for triage, synthesis, reused in (
+            ("triage-a", "synth-a", False),
+            ("triage-a", "synth-b", True),
+            ("triage-b", "synth-b", False),
+        ):
+            routes = {name: _test_execution(model=triage if name == "high-volume" else synthesis)
+                      for name in ("high-volume", "reasoning", "synthesis", "planner")}
+            execution = replace(default, route_set=RouteSet(default=default, routes=routes, configured=True))
+            result = self.run_review(source, "test", execute, execution=execution)
+            self.assertEqual(result["cache_hit"], reused)
+            self.assertEqual(result["manifest"]["model"], triage)
+        self.assertEqual(execute.call_count, 2)
+
+    def test_split_cache_reuses_correct_stages_and_resolves_candidates_to_source(self):
+        source = self.export(extra_rows=[row(image=r"C:\stable.exe"), row(image=r"C:\omit.exe")])
+        stages = []
+
+        def execute(*, prompt, workdir):
+            csv_rows = list(csv.DictReader(io.StringIO(prompt.split("\nCSV:\n", 1)[1])))
+            if dedup.assessment.CONTRACT in prompt:
+                stages.append("assess")
+                self.assertIn(f"Operator question:\n{dedup.REVIEW_QUESTION}\n", prompt.split("\nCSV:\n", 1)[0])
+                self.assertEqual({r["ImagePath"] for r in csv_rows}, {r"c:\omit.exe", r"c:\unknown.exe"})
+                records = [f"ASSESSMENT\t{r['RowId']}\tomit\t\tBenign fixture" if "omit" in r["ImagePath"]
+                           else f"ASSESSMENT\t{r['RowId']}\treportable\thigh\tVerified fixture evidence" for r in csv_rows]
+            else:
+                stages.append("triage")
+                self.assertNotIn(dedup.REVIEW_QUESTION, prompt)
+                self.assertIn("TotalRows counts source records", prompt)
+                self.assertNotIn("<TAB>severity", prompt)
+                self.assertNotIn("PRIVATE_HOST", prompt)
+                records = [("POTENTIAL_GOLDEN" if "stable" in r["ImagePath"] else "SUSPICIOUS")
+                           + f"\t{r['RowId']}\tSelected {r['ImagePath']}" for r in csv_rows]
+            return "\n".join([*records, "END"]), {}
+
+        def routed(triage_model, assessment_model, synthesis_model, triage_budget=500, assessment_budget=800):
+            default = _test_execution()
+            routes = {name: _test_execution(model=model) for name, model in (
+                ("high-volume", triage_model), ("reasoning", assessment_model),
+                ("synthesis", synthesis_model), ("planner", "planner"))}
+            for name, budget in (("high-volume", triage_budget), ("reasoning", assessment_budget)):
+                profile = routes[name]
+                routes[name] = replace(profile, route=replace(profile.route, execution_profile=name,
+                    analysis_profile={"max_analysis_item_tokens": budget}))
+            return replace(default, route_set=RouteSet(default=default, routes=routes, configured=True))
+
+        self.run_review(source, "legacy", Mock(return_value=("END", {})))
+        with patch.object(dedup.triage_mode, "enabled", return_value=True):
+            for models, expected in (
+                (("t1-a", "t2-a", "synth-a"), ["triage", "assess"]),
+                (("t1-a", "t2-a", "synth-b"), []),
+                (("t1-a", "t2-b", "synth-b"), ["assess"]),
+                (("t1-b", "t2-b", "synth-b"), ["triage", "assess"]),
+                (("t1-b", "t2-b", "synth-b", 500, 900), ["assess"]),
+                (("t1-b", "t2-b", "synth-b", 550, 900), ["triage", "assess"]),
+            ):
+                with self.subTest(models=models):
+                    stages.clear()
+                    result = self.run_review(source, "split", execute, execution=routed(*models))
+                    self.assertEqual(stages, expected)
+                    self.assertEqual(result["cache_hit"], not expected)
+                    self.assertEqual(result["contract"], dedup.SPLIT_CONTRACT)
+                    self.assertEqual(result["manifest"]["assessment_reviewed_count"], 2)
+                    self.assertEqual(result["manifest"]["assessment_maximum_evidence_tokens"],
+                                     models[4] if len(models) == 5 else 800)
+                    self.assertEqual(result["suspicious_rows"][0]["Severity"], "high")
+                    self.assertEqual(result["suspicious_rows"][0]["ImagePath"], r"c:\unknown.exe")
+                    candidate, = result["potential_golden_rows"]
+                    self.assertEqual(candidate["ImagePath"], r"c:\stable.exe")
+                    self.assertNotIn("Severity", candidate)
+            stages.clear()
+            self.run_review(source, "fresh", execute, execution=routed(*models), fresh_review=True)
+            self.assertEqual(stages, ["triage", "assess"])
+            with patch.object(dedup, "REVIEW_QUESTION", "What persistent launches require prompt follow-up?"):
+                stages.clear()
+                updated = self.run_review(source, "new-task", execute, execution=routed(*models))
+                self.assertEqual(stages, ["assess"])
+                self.assertFalse(updated["cache_hit"])
+                packet = dedup.flagged_items.load_item(Path(updated["flagged_items_dir"]),
+                                                       updated["manifest"]["flagged_item_ids"]["1"])
+                self.assertEqual(packet["question"], dedup.REVIEW_QUESTION)
+
+    def test_split_persists_complete_flagged_source_identity_before_reasoning(self):
+        source = self.export(extra_rows=[
+            row("CONTROL", image=r"C:\control.exe"),
+            row("STA BLE", image=r"C:\stable.exe"),
+        ])
+        hunt_root = self.root / "hunts/H.test"
+        directory = hunt_root / "analysis/flagged-items"
+        stats, rows, _ = dedup.load_source(
+            source, database=self.database, hunt_id="H.test", artifact=golden.DEFAULT_AUTORUNS_ARTIFACT,
+        )
+        expected = {r["ImagePath"]: r for r in rows if "control" not in r["ImagePath"]}
+        capture_root = self.root / "shadow"
+        assessed = []
+
+        def execute(*, prompt, workdir):
+            part = list(csv.DictReader(io.StringIO(prompt.split("\nCSV:\n")[1])))
+            if prompt.startswith("Assess each flagged"):
+                captured_path, = (capture_root / "batches").glob("*.json")
+                captured = json.loads(captured_path.read_bytes())
+                self.assertEqual(captured["status"], "accepted")
+                self.assertTrue(captured["allow_golden"])
+                self.assertIn("POTENTIAL_GOLDEN\t", captured["response"])
+                self.assertEqual([entry["evidence"] for entry in captured["rows"]], sorted(rows, key=dedup.identity))
+                saved = [dedup.flagged_items.load_item(directory, item["item_id"])
+                         for item in dedup.flagged_items.list_items(directory)]
+                self.assertEqual({r["evidence"]["ImagePath"]: r["evidence"] for r in saved}, expected)
+                self.assertEqual({r["kind"] for r in saved}, {"SUSPICIOUS", "POTENTIAL_GOLDEN"})
+                for record in saved:
+                    self.assertEqual(record["scope"]["review_csv_sha256"], stats["review_csv_sha256"])
+                    self.assertEqual(record["scope"]["identity_id"], dedup.digest(dedup.identity(record["evidence"])))
+                    self.assertEqual(record["scope"]["org_id"], "O.fixture")
+                    self.assertIsInstance(record["evidence"]["TotalRows"], int)
+                    self.assertTrue(record["evidence"]["ExampleHosts"])
+                assessed.append(True)
+                return "invalid reasoning response", {}
+            return "\n".join([
+                ("POTENTIAL_GOLDEN" if "stable" in r["ImagePath"] else "SUSPICIOUS")
+                + f"\t{r['RowId']}\tInspect persistence evidence."
+                for r in part if "control" not in r["ImagePath"]
+            ] + ["END"]), {}
+
+        with patch.dict(os.environ, {"AI_SKILLS_SHADOW_CAPTURE_DIR": str(capture_root)}), \
+                patch.object(dedup.triage_mode, "enabled", return_value=True):
+            with self.assertRaises(dedup.ai.AutorunsStageError):
+                self.run_review(source, "failed", execute, capture_context={"org_id": "O.fixture"})
+        self.assertTrue(assessed)
+        self.assertEqual(len(dedup.flagged_items.list_items(directory)), 2)
+        self.assertEqual(dedup.publication.saved_review(self.state())["flagged_items_dir"], str(directory))
+
+    def test_split_cache_hit_restores_missing_packet_from_verified_source(self):
+        source = self.export()
+        executor = Mock(side_effect=[
+            ("SUSPICIOUS\t1\tUnusual persistence.\nEND", {}),
+            ("ASSESSMENT\t1\treportable\thigh\tReview persistence.\nEND", {}),
+        ])
+        with patch.object(dedup.triage_mode, "enabled", return_value=True):
+            first = self.run_review(source, "first", executor)
+            item_id = first["manifest"]["flagged_item_ids"]["1"]
+            directory = Path(first["flagged_items_dir"])
+            packet = directory / f"{item_id}.json"
+            original = packet.read_bytes()
+            packet.unlink()
+            repeated = self.run_review(source, "repeat", executor)
+        self.assertTrue(repeated["cache_hit"])
+        self.assertEqual(packet.read_bytes(), original)
+        self.assertEqual(repeated["manifest"]["flagged_item_ids"], {"1": item_id})
+        self.assertEqual(executor.call_count, 2)
+
+    def test_shadow_capture_keeps_native_rows_and_distinguishes_cached_or_failed_triage(self):
+        source = self.export(extra_rows=[row("second-host", image=r"C:\unknown.exe")])
+        shadow = self.root / "shadow"
+        stats, native, _ = dedup.load_source(
+            source, database=self.database, hunt_id="H.test", artifact=golden.DEFAULT_AUTORUNS_ARTIFACT,
+        )
+        raw_response = "END\r\n"
+        executor = Mock(side_effect=[("invalid", {}), (raw_response, {})])
+        options = {"execution": _test_execution(), "capture_context": {"org_id": "O.fixture"}}
+        with patch.dict(os.environ, {"AI_SKILLS_SHADOW_CAPTURE_DIR": str(shadow)}), \
+                patch.object(dedup.triage_mode, "enabled", return_value=True):
+            with OperationLogger("hunt.analyze") as fresh:
+                self.run_review(source, "first", executor, **options)
+            with OperationLogger("hunt.analyze") as reused:
+                self.assertTrue(self.run_review(source, "repeat", executor, **options)["cache_hit"])
+            with OperationLogger("hunt.analyze") as part_reuse, patch.object(
+                dedup, "REVIEW_QUESTION", "Review the same identities for follow-up.",
+            ):
+                result = self.run_review(source, "new-question", executor, **options)
+                self.assertFalse(result["cache_hit"])
+                self.assertEqual(result["manifest"]["triage_reused_part_count"], 1)
+            executor.side_effect = None
+            executor.return_value = ("invalid", {})
+            with OperationLogger("hunt.analyze") as failed, self.assertRaises(dedup.ai.AutorunsStageError):
+                self.run_review(source, "failed", executor, fresh_review=True, **options)
+        self.assertEqual(executor.call_count, 4)
+        records = [json.loads(path.read_bytes()) for path in (shadow / "batches").glob("*.json")]
+        self.assertEqual(len(records), 4)
+        by_operation = {record["source"]["operation_id"]: record for record in records}
+        captured = by_operation[fresh.operation_id]
+        self.assertEqual(captured["status"], "accepted")
+        self.assertEqual(captured["response"], raw_response)
+        self.assertEqual(captured["question"], dedup.REVIEW_QUESTION)
+        self.assertTrue(captured["allow_golden"])
+        self.assertEqual(captured["rows"], [{"ref": "1", "evidence": native[0]}])
+        self.assertEqual(len(native[0]["ExampleHosts"]), 2)
+        self.assertEqual(native[0]["TotalRows"], 3)
+        for record in records:
+            self.assertEqual(record["source"]["hunt_id"], "H.test")
+            self.assertEqual(record["source"]["org_id"], "O.fixture")
+            self.assertEqual(record["source"]["review_csv_sha256"], stats["review_csv_sha256"])
+            self.assertEqual(record["source"]["prompt_sha256"], captured["source"]["prompt_sha256"])
+        for operation in (reused, part_reuse):
+            cached = by_operation[operation.operation_id]
+            self.assertEqual(cached["status"], "unavailable")
+            self.assertNotIn("response", cached)
+            self.assertEqual(cached["rows"], [])
+        rejected = by_operation[failed.operation_id]
+        self.assertEqual(rejected["status"], "failed")
+        self.assertEqual(rejected["rows"], captured["rows"])
+        self.assertNotIn("response", rejected)
+
+    def test_split_cache_rejects_incomplete_assessment_accounting(self):
+        source = self.export()
+        fixture = Mock(return_value=("END", {}))
+        with patch.object(dedup.triage_mode, "enabled", return_value=True):
+            result = self.run_review(source, "saved", fixture)
+            path = Path(result["report_json"])
+            state = json.loads(path.read_text())
+            manifest = dedup.publication.saved_review(state)["manifest"]
+            manifest["assessment_reviewed_count"] = 1
+            path.write_text(json.dumps(state))
+            with self.assertRaisesRegex(RuntimeError, "assessment coverage"):
+                self.run_review(source, "corrupt", fixture)
+        fixture.assert_called_once()
+
+    def test_split_empty_selection_preserves_cutoff_coverage_and_uses_zero_calls(self):
+        source = self.export(total=21, max_total_rows=20)
+        never = Mock(side_effect=AssertionError("no review for zero residual rows"))
+        with patch.object(dedup.triage_mode, "enabled", return_value=True):
+            for hit in (False, True):
+                result = self.run_review(source, "excluded", never, max_total_rows=20)
+                self.assertEqual(result["cache_hit"], hit)
+                self.assertEqual(result["result_review"], "partial")
+                self.assertEqual(result["manifest"]["triage_parts"], [])
+                self.assertEqual(result["manifest"]["assessment_reviewed_count"], 0)
+        never.assert_not_called()
 
     def test_route_query_setting_invalidates_cache(self):
         source=self.export()

@@ -264,7 +264,7 @@ def test_legacy_informational_is_retained_without_reclassification():
 
 
 @pytest.mark.parametrize("level", ["high", "informational", "unranked"])
-def test_runtime_restores_saved_priority_without_new_inference(tmp_path, level):
+def test_runtime_restores_saved_priority_without_new_inference(tmp_path, level, legacy_analysis):
     plan, chunks = runtime_fixtures.CollectionAnalysisRuntimeTest().build(
         artifact_count=1, rows=[{"Command": "synthetic.exe"}], limit=1000,
     )

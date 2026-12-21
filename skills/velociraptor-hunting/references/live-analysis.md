@@ -64,8 +64,8 @@ stacks and Autoruns stacks use the same resolved analyst specification. Inspect
 than repeating configuration discovery for each hunt. Setup saves per-profile
 input/output budgets and fills shared `[analysis_defaults]`. Limits resolve once
 per operation; Claude uses shared budgets when model limits are omitted.
-Analysis profiles choose only `high-volume`, `reasoning`, or `synthesis`; code
-derives the task. With `codex_app_server`, stack and chunk requests use
+Each analysis stage selects a route. Inspect its bound profile with
+`vraptor ai config`. With `codex_app_server`, stack and chunk requests use
 shared-daemon ephemeral turns rather than one Codex process per request.
 
 ## Start or Continue
@@ -179,9 +179,9 @@ needs no chunking or transport option. The complete pipeline is in
   streams profile-projected `hunt_results()` once per selected artifact,
   accounts for every row Velociraptor exposes—including rows already available
   from open flows—and streams token-bounded transient chunks into artifact-named
-  lanes on one hunt-scoped async scheduler and shared client. It does not
-  construct a complete hunt plan or pending prompt queue; the global row-count,
-  32 MiB, item-credit, and token-weight bounds pause acquisition.
+  lanes on one hunt-scoped async scheduler. Segment row and byte limits bound
+  acquisition, and each active model profile limits queued items and token
+  weight.
 - For a full run, stream the complete aggregate `hunt_results()` result set,
   including rows Velociraptor exposes from open flows. For `--update`, stream
   each selected successful-terminal `source()` result in server-side batches of
@@ -235,10 +235,13 @@ For a large artifact, the automated generic stack lane:
 9. Requeries retained high-value groups for exact impacted endpoint identities
    and relevant original rows, then sends the enriched evidence through a
    second validated tab-delimited analyst pass.
-10. Python owns supplied-part and row-count accounting. It validates sparse
-   `FLAG` records and requires exactly one `ASSESSMENT` for every follow-up
-   GroupId. One invalid result receives one retry, then the run fails closed
-   without a repair call or `hunt-failed-chunks.json` entry.
+10. Python validates the response and accounts for every supplied part and row.
+   Under split triage, reasoning returns one decision per supplied `GroupId`.
+   `ASSESSMENT` records the disposition, severity, summary and reason.
+   `DISMISS` records the group ID and the evidence that resolved the flag. The
+   stack retains dismissals under `omitted_by_assessment`. Legacy review uses
+   `FLAG` followed by `ASSESSMENT`. Invalid output receives one retry. A second
+   failure stops the run without a repair call or `hunt-failed-chunks.json` entry.
 11. Accounts expected groups compactly. Only notable or suspicious groups become
    live-query drill-down items.
 12. Requeries flagged groups using the original server-side scope and signature
@@ -246,8 +249,10 @@ For a large artifact, the automated generic stack lane:
 13. Builds filters against the original server-side Evidence expression,
    validates exact matches, applies approved filters, and reruns the probe.
 
-If unguided discovery AI is disabled, invalid twice, or yields no safe signature,
-retain the existing sample-first queue and record the fallback reason. When
+If the field statistics exceed the reasoning profile's evidence budget, discovery
+records `field_statistics_exceed_evidence_budget` before submitting a model request.
+For this condition, disabled AI, two invalid attempts or an empty signature,
+unguided discovery retains the sample-first queue and records the fallback reason. When
 operator preferences or guidance were supplied, stop with
 `awaiting_stack_field_input` and a bounded `operator_question` instead of
 silently selecting unrelated fields. The discovery sample never establishes
@@ -261,9 +266,14 @@ not promotion into `preferred-artifacts.json`.
 The default raw response budget remains 1,000 direct/sample/drill-down rows.
 The 200,000-token value is a per-part ceiling for automated streaming, not a
 whole-stack ceiling. Generic aggregate source groups have no total-result cap.
-At most 100 flagged groups are retained per pass; an overflow is explicit and
-keeps coverage incomplete. After those groups are decided, the next pass
-excludes their accounting keys and continues safely.
+In split triage, `--max-stack-groups` sets the per-pass reasoning limit
+(default 2,500). Remaining flags retain their references and notes for follow-up.
+When an individual enriched group exceeds the reasoning evidence budget, it stays
+pending with `pending_reason=reasoning_evidence_token_limit`. Coverage remains
+partial. On rerun the stack reviews eligible groups again, honoring saved operator
+decisions. Adjust the reasoning evidence budget to cover the oversized group.
+Legacy review retains up to 100 flagged groups per pass. Overflow keeps coverage
+incomplete. The next pass excludes decided accounting keys.
 
 Use [windows-live-analysis.md](windows-live-analysis.md) for Windows path,
 signer, PowerShell, DLL/.NET, and drill-down guidance.
@@ -444,6 +454,8 @@ profile uses the separate source-export, AI-cache and report contract linked abo
 
 ### Persistence classification and preflight
 
+In split analysis, selected evidence lives in the separate [flagged-item store](../../../docs/reference/analysis-synthesis.md#reassess-selected-flagged-items). Each saved row or group remains identifiable and available for reasoning after a failed assessment.
+
 `hunt-analysis-state.json` also records `source_identifiers`, normalized
 `coverage_state`, closure blockers, and `persistence_manifest`. The runtime
 classifies every live analysis file by both path and content. Row-shaped or
@@ -476,8 +488,9 @@ During execution these records are written immediately under `active_analysis`;
 at completion they are retained in the bounded `runs` entry.
 For targeted diagnosis on any live or snapshot hunt-analysis lane, add `--debug`. It atomically retains schema-3 value-free provider selection, configuration provenance, request-option presence, stage timing, usage, retries, HTTP status/error classification, validation failures, synthesis status, and the current operation id in `analysis/hunt-analysis-validation-debug.json`, capped at 512 attempt records and 1 MiB. Safe provider request IDs, known internal field names, and valid source references may be retained; unknown strings are hashed. Debug mode never enables prompt, model-output, raw-row, raw-stderr, raw-provider-payload, event-log, or runtime-file persistence. A later non-debug run preserves the last debug file but marks its reference as not current.
 All case-bound hunt commands append to the human-readable `<case-root>/<id>/logs/velociraptor-progress.log`; its `op-v1-*` id is shared with `DFIR-STATUS` and final structured output. Concurrent commands interleave safely under distinct operation ids and an adjacent mode-`0600` lock file serializes append and rotation with a bounded wait; logging failure never fails the hunt. Parallel task lifecycle events are unthrottled, API activity from worker threads remains correlated, and every operation ends with compact query/model/task/retry/row/batch/rotation/drop counts. INFO records bounded single-line sanitized server text and automatic numeric progress. Text may contain evidence-sensitive hostnames, usernames, paths, or VQL; recognized API keys, tokens, passwords, secrets, authorization values, URL credentials, PEM material, and configured credential values are redacted. Message length and SHA-256 are not logged. Queries have local `q-NNNN` ids and purposes; `response_rows` counts response records while `matched_rows` reports interpreted analysis counts. Unbounded queries, disk spills, and server silence are warned; silence is not proof of a remote stall. Unchanged queries receive five-minute reminders after initial wait/silence events. Set `VELO_PROGRESS_FILE_DEBUG=true`, or use analysis `--debug`, for batch/transport and provider detail. Use `logs status --id <id>` to check local process identity and retained operation overlaps; old logs without PID identity report `UNKNOWN`. Use `vraptor logs show --id <id>` or `vraptor logs follow --id <id>` with optional `--operation`, `--level`, `--since`, `--scope`, `--hunt-id`, and `--task-id` filters. Hunt status uses `hunt_flows()` metadata for aggregate collected-row counts rather than scanning `hunt_results()` with `count()`; per-artifact counts are emitted only for a single selected artifact, while multi-artifact counts remain `aggregate_only`.
-The analyst prompt exposes `_SourceRef` as reference-only metadata. Analysts
-return canonical ATT&CK tactic names and one exact reference per `EVIDENCE` or
+The analyst prompt exposes `_SourceRef` as reference-only metadata. The legacy
+analyst or the split reasoning stage returns canonical ATT&CK tactic names and
+one exact reference per `EVIDENCE` or
 `CONTEXT` line, never evidence values or field names. Python hydrates the
 authoritative row after validation. Final prose fields consume embedded tabs; fixed structural fields remain strict. Invalid output receives bounded
 correction attempts (two by default, three calls in total) and is never mechanically
@@ -524,9 +537,9 @@ without a total-result `LIMIT`. Aggregate batches are token-chunked lazily and
 submitted directly to the bounded analyst pool; full analyst occupancy pauses
 query consumption. The analyst must attest every group in each part. Expected
 groups are accounted compactly, while notable or suspicious groups retain a
-live-query pivot for original-row drill-down. At most 100 flagged groups are
-retained in one pass. If more are flagged, coverage remains incomplete and the
-next decisions pass excludes accounted groups before rerunning. Prompts, model
+live-query pivot for original-row drill-down. The compact command response shows
+at most 100 review items. Check pending flags and coverage in the saved state.
+The next decisions pass excludes accounted groups before rerunning. Prompts, model
 responses, aggregate rows, and part manifests remain transient by default. The
 [chunk prompt export](../../../docs/reference/chunk-prompt-debug.md)
 can retain selected stack parts and their returned messages.

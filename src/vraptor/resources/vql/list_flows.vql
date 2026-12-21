@@ -4,6 +4,7 @@ SELECT
   total_collected_rows,
   artifacts_with_results,
   request.timeout AS RequestTimeoutSeconds,
+  request.urgent AS RequestUrgent,
   request.artifacts AS RequestedArtifacts,
   serialize(format='json', item=request.specs) AS RequestSpecsJson,
   serialize(format='json', item=request.compiled_collector_args) AS CompiledCollectorArgsJson,

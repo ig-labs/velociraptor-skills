@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
+from vraptor.hunt import command as public_hunt
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = (
@@ -545,12 +546,14 @@ class RunVelociraptorHuntingScopeRegressionTest(unittest.TestCase):
                 side_effect=[paused_status, running_status, running_status],
             ),
             mock.patch.object(module, "prepare_baseline_snapshot", side_effect=capture_baseline),
+            mock.patch.object(module, "query_single_hunt", return_value=paused_status) as recheck,
             mock.patch.object(module, "start_hunt", side_effect=start),
             mock.patch.object(module, "baseline_and_readiness_payload", return_value={}),
             mock.patch.object(module, "persist_state", side_effect=lambda *args, **kwargs: args[4]),
         ):
             result = module.command_ensure(self.make_ensure_args(module))
 
+        recheck.assert_called_once_with(api_context.__enter__.return_value, "H.scope")
         self.assertEqual(events, ["baseline", "start"])
         self.assertEqual(result["action"], "forced_new_hunt")
         self.assertTrue(result["force_run_requested"])
@@ -968,6 +971,70 @@ class RunVelociraptorHuntingSearchStateRegressionTest(unittest.TestCase):
 
         create_mock.assert_not_called()
 
+    def test_autoruns_profile_selects_one_exact_artifact(self):
+        module = load_run_velociraptor_hunting_module()
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        command = ["run", "--id", "fixture", "--profile", "autoruns", "--question", "Review persistence"]
+        for selected in (None, "Windows.Sysinternals.Autoruns", filtered):
+            with self.subTest(selected=selected):
+                expected = selected or "IG.Windows.Sysinternals.Autoruns"
+                args = public_hunt.parse_args(command + (["--artifact", selected] if selected else []))
+                self.assertEqual(public_hunt.public_artifacts(args), [expected])
+                argv = public_hunt.generic_ensure_argv(
+                    args, artifact=expected, group="fixture", investigation_id="fixture",
+                    api_client=Path("api.yaml"), org_id="root",
+                )
+                native_args = module.parse_args(argv, finalize=False)
+                request = module.build_request_from_args(native_args)
+                self.assertEqual([spec.artifact for spec in request.expected_specs], [expected])
+                self.assertEqual(
+                    module.target_name_from_args(native_args, request),
+                    f"autoruns--{expected}" if selected else "autoruns",
+                )
+        for selectors in (
+            ["IG.Windows.Sysinternals.Autoruns.Filtered"],
+            ["Windows.Sysinternals.Autoruns", filtered],
+        ):
+            with self.subTest(selectors=selectors):
+                args = public_hunt.parse_args(command)
+                args.artifact = selectors
+                with self.assertRaises(RuntimeError):
+                    public_hunt.public_artifacts(args)
+                with self.assertRaises(RuntimeError):
+                    module.build_request_from_args(args)
+
+    def test_filtered_autoruns_cannot_reuse_the_unfiltered_hunt_pointer(self):
+        module = load_run_velociraptor_hunting_module()
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        with tempfile.TemporaryDirectory() as directory:
+            module.CASE_ROOT = Path(directory)
+            default = module.current_profile_path("fixture", "autoruns", "windows")
+            default.parent.mkdir(parents=True)
+            state = default.parent / "state.json"
+            state.write_text('{"hunt_id":"H.full"}', encoding="utf-8")
+            default.write_text(json.dumps({"state_file": str(state)}), encoding="utf-8")
+
+            saved = module.load_saved_state("fixture", None, "autoruns", target_os="windows")
+            self.assertEqual(saved["hunt_id"], "H.full")
+            with self.assertRaisesRegex(RuntimeError, "No saved hunt pointer"):
+                module.load_saved_state("fixture", None, "autoruns", filtered, "windows")
+            pointer = module.current_profile_path("fixture", f"autoruns--{filtered}", "windows")
+            filtered_state = default.parent / "filtered.json"
+            filtered_state.write_text('{"hunt_id":"H.filtered"}', encoding="utf-8")
+            pointer.write_text(json.dumps({"state_file": str(filtered_state)}), encoding="utf-8")
+            saved = module.load_saved_state("fixture", None, "autoruns", filtered, "windows")
+            self.assertEqual(saved["hunt_id"], "H.filtered")
+
+    def test_filtered_autoruns_hunt_requires_base_before_submission(self):
+        module = load_run_velociraptor_hunting_module()
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        request = module.collection.build_request(None, [filtered], [])
+        api = mock.Mock()
+        with mock.patch.object(module.collection, "query_available_artifacts", return_value=[filtered]):
+            with self.assertRaisesRegex(RuntimeError, r"missing artifact dependencies: Windows\.Sysinternals\.Autoruns\. "):
+                module.create_hunt(api, "fixture", filtered, request, "windows", [], [], [], True)
+        api.query.assert_not_called()
+
     def test_high_volume_evtx_hunt_requires_artifact_filter(self):
         module = load_run_velociraptor_hunting_module()
         args = module.argparse.Namespace(
@@ -1133,10 +1200,14 @@ class RunVelociraptorHuntingSearchStateRegressionTest(unittest.TestCase):
                 inventory_mode="quick",
                 max_row=1000,
                 timeout=0,
+                server_hunt_stats={"total_clients_with_results": 22},
             )
+            saved_manifest = json.loads(Path(manifest["manifest_file"]).read_text())
 
         self.assertEqual(len(api.calls), 1)
         self.assertNotIn("count() AS RowCount", api.calls[0])
+        self.assertEqual(saved_manifest["server_hunt_stats"], {"total_clients_with_results": 22})
+        self.assertEqual(module.review_action_payload(manifest)["server_hunt_stats"], saved_manifest["server_hunt_stats"])
         self.assertIn("ClientId AS Group1", api.calls[0])
         self.assertIn("Fqdn AS Group2", api.calls[0])
         self.assertIn("Hostname AS Group3", api.calls[0])

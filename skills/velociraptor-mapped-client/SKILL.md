@@ -1,14 +1,13 @@
 ---
 name: velociraptor-mapped-client
-description: Create, supervise, validate, and inspect a read-only Velociraptor mapped client for an E01/raw image, mounted Windows volume, or KapeFiles collection, locally or with a remote server, with a verified client id, LastSeen, supervisor, remap, and API-visible identity. Use for low-level mapping when velociraptor-engagement-setup is not used.
+description: Map offline Windows disk images, mounted volumes and Velociraptor KapeFiles collections as read-only clients. Verify existing Linux disk VMs for file-based review. Choose workstation or server execution, create or reuse supported mappings, verify health, and inspect, resume or stop owned mappings.
 ---
 
 # Velociraptor Mapped Client
 
 **Server prerequisite:** complete the [DetectRaptor bootstrap](../../docs/reference/detectraptor-bootstrap.md) for each new local or connected live/remote server before server work; a failed import blocks the workflow.
 
-Use this skill to expose local dead-disk evidence through Velociraptor without
-modifying the evidence source. Use the shared `vraptor` CLI; `vraptor analyze`
+Use this skill for offline evidence mapping on a workstation or the Velociraptor server. Use the shared `vraptor` CLI; `vraptor analyze`
 only reuses existing evidence. See the [shared CLI contract](../../docs/contracts/cli.md).
 
 Read the shared
@@ -20,6 +19,35 @@ when choosing `--server-profile`, case paths or readiness.
 
 The implementation is shared under `src/vraptor`. Do not add runtime
 scripts under this skill directory.
+
+## Choose execution location
+
+For an already running Linux disk VM, follow [mapped Linux disks](../velociraptor-host-analysis/references/linux-host-analysis.md#mapped-linux-disks).
+Keep its server connection and process intact. The Linux preflight verifies
+the existing mapping without executing local case scripts. A client check-in
+only confirms the mapper is communicating.
+
+Resolve where the evidence is stored, where the mapped client will run, and which server it will connect to before selecting commands.
+
+| Evidence and client location | Server | Workflow |
+| --- | --- | --- |
+| Workstation | Managed local server | `setup start --mode local-deaddisk` |
+| Workstation | Existing remote server | `setup start --mode remote-deaddisk` |
+| Velociraptor server | Same existing server | `mapped server start/status/stop`; see [server-hosted mapping](references/server-hosted.md) |
+| Existing explicit workspace | Existing server | Lower-level `mapped add-remote` and `mapped status` |
+| Query or notebook scope | Query execution host | [Query-local remapping](references/kapefiles-zip.md#vql-mapping-generation-and-notebook-use) |
+
+`remote-deaddisk` runs the mapped client on the machine executing the command.
+The remote server receives its results. Server-hosted mapping uses SSH to start
+a systemd service on the evidence server and survives SSH disconnects.
+
+Use [engagement setup](../velociraptor-engagement-setup/SKILL.md) to initialize
+the case or establish missing connection readiness. Reuse valid readiness.
+Choose the evidence format independently of execution location. Workstation
+mapping supports the formats below. The server-hosted command currently accepts
+Windows KapeFiles ZIPs on Linux with systemd. Its CLI has no protected-ZIP
+password-file option. Additional remote worker hosts and reboot recovery need
+separate implementation and validation.
 
 ## Required Inputs
 
@@ -132,7 +160,10 @@ Do not request local GUI workspace initialization for a remote mapped client.
 
 ## Create And Verify
 
-Use the engagement setup command when a durable readiness manifest is required:
+Use the engagement setup command when a durable readiness manifest is required.
+`setup start` accepts the evidence selectors documented above. The legacy
+`setup remote-deaddisk` auto-detects its input, while `setup local-deaddisk`
+verifies an existing mapping. These legacy forms have no `--evidence-type` option.
 
 ```bash
 vraptor setup start --mode remote-deaddisk \
@@ -161,7 +192,7 @@ selected with matching explicit API and endpoint configuration files.
 
 For several images on the same server, keep one investigation and give each
 `setup start` a distinct `--mapping-id` and hostname. See
-[multi-host setup](../velociraptor-engagement-setup/SKILL.md#several-mapped-hosts-in-one-investigation)
+[multi-host mapping](#several-mapped-hosts-in-one-investigation)
 for directory layout and per-host resume/stop. Do not create a separate case for
 each image when the user requests a shared investigation.
 
@@ -190,9 +221,38 @@ vraptor mapped add-remote \
   /path/to/evidence.E01
 ```
 
+## Several mapped hosts in one investigation
+
+Use one investigation ID per use case/server and a stable `--mapping-id` per
+image. For example, put both local images in `test-local` and both remote images
+in `test-remote`, under the configured case root:
+
+```bash
+vraptor setup start --mode local-deaddisk --id test-local --mapping-id wkstn01 \
+  --evidence-path /evidence/wkstn01.E01 --hostname test-local-wkstn01
+vraptor setup start --mode local-deaddisk --id test-local --mapping-id wkstn05 \
+  --evidence-path /evidence/wkstn05.E01 --hostname test-local-wkstn05
+vraptor setup resume --id test-local --mapping-id wkstn01
+vraptor setup status --id test-local --mapping-id wkstn05
+```
+
+The case shares one server/organization/API identity and, for managed local
+setup, one server runtime. Each host retains its own evidence binding, remap,
+writeback and readiness in `engagement.json`'s `mappings` records. Default runtime
+is `runtime/velociraptor/mappings/<mapping-id>/`; reports remain in
+`systems/<hostname>/`. Select `--mapping-id` for status/resume/stop when more than
+one mapping exists. Stop every mapping before stopping the shared local server.
+Existing single-mapping investigations keep their saved paths; when adding a
+named mapping, the original becomes `default`. Do not relocate existing cases.
+Case readiness is conservative if any mapping is stopped or failed; a command
+selecting an exact host validates that host's own saved readiness independently.
+
+
+Server-hosted mappings retain separate receipts under `server-mappings/`. Use the returned mapping ID with `mapped server status/stop`; these mappings are managed through that command family.
+
 ## Status
 
-For a managed investigation:
+For workstation-owned mappings in a managed investigation:
 
 ```bash
 vraptor setup status --id ir9005
@@ -207,6 +267,8 @@ server when no other active mapping uses it. Remote servers are never stopped.
 After startup fails before mapping initialization, `stop --stop-server` can
 still stop the owned local server.
 Evidence, remaps, writeback and datastore files are retained.
+
+For server-hosted lifecycle commands and live health checks, use [server-hosted mapping](references/server-hosted.md).
 
 For a lower-level mapping, inspect its explicit workspace and client:
 

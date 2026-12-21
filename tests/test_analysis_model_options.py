@@ -584,17 +584,44 @@ def test_host_hunt_and_autoruns_accept_same_options(tmp_path):
         "claude-sonnet-5",
         "--max-input-tokens",
         "max",
+        "--route-profile", "high-volume=triage",
+        "--route-profile", "reasoning=work",
     ]
     host_args = command.build_parser().parse_args(["--client-id", "C.test", *flags])
     hunt_args = hunt.parse_args(
         ["analyze", "--id", "test", "--hunt-id", "H.test", *flags]
     )
     assert host_args.max_input_tokens == hunt_args.max_input_tokens == "max"
+    assert host_args.route_profile == hunt_args.route_profile == [
+        "high-volume=triage", "reasoning=work",
+    ]
     assert model_options.OPTIONS <= hunt.AUTORUNS_ALLOWED_OPTIONS
     assert (
         "AI model and token overrides (this run only)"
         in command.build_parser().format_help()
     )
+
+
+def test_route_selection_keeps_profile_limits_and_max_fits_each_model(tmp_path):
+    path = configuration(tmp_path)
+    with path.open("a") as handle:
+        handle.write(
+            '\n[profiles.triage]\nprovider = "anthropic"\nmodel = "haiku"\n'
+            'max_input_tokens = 100000\nmax_output_tokens = 32000\n'
+        )
+    flags = ["--route-profile", "high-volume=triage", "--route-profile", "synthesis=work"]
+    execution, default_limits = resolve(path, *flags)
+    triage = execution.route_set.routes["high-volume"]
+    assert triage.route.analysis_profile["max_input_tokens"] == 100000
+    assert default_limits.maximum_input_tokens == 128000
+    assert execution.route_set.default.route.field_sources.get("model_context_tokens").kind != "cli"
+
+    execution, default_limits = resolve(path, *flags, "--max-input-tokens", "max")
+    triage = execution.route_set.routes["high-volume"]
+    assert limits.resolve_analysis_limits(execution=triage).maximum_input_tokens == 100000
+    assert default_limits.maximum_input_tokens == 968000
+    assert execution.route_set.routes["reasoning"] is execution.route_set.default
+    assert execution.route_set.routes["synthesis"] is execution.route_set.default
 
 
 def test_host_rejects_small_input_before_api(tmp_path):
@@ -719,3 +746,25 @@ def test_runtime_admission_keeps_resolved_maximum(tmp_path, monkeypatch):
     assert (
         runner.limits.maximum_output_tokens == resolved.maximum_output_tokens == 128000
     )
+
+
+@pytest.mark.parametrize("flags", [[], ["--max-input-tokens", "155000"]])
+def test_routed_budget_override_preserves_other_captured_settings(tmp_path, flags):
+    path = configuration(tmp_path, max_output_tokens=52000)
+    with path.open("a") as handle:
+        handle.write(
+            '\n[profiles.review]\nprovider = "anthropic"\nmodel = "claude-sonnet-5"\n'
+            'max_input_tokens = 162000\nmax_output_tokens = 46000\n'
+        )
+    captured_env = {"HOME": str(tmp_path), "AI_SKILLS_MAX_OUTPUT_TOKENS": "32000"}
+    args = arguments(path, "--route-profile", "synthesis=review", *flags)
+    execution, default_limits = model_options.resolve(
+        args, allow_missing_credentials=True,
+        resolver=lambda **kw: resolve_agent_execution(
+            repo_root=tmp_path, process_environment=captured_env, **kw,
+        ),
+    )
+    assert default_limits.maximum_output_tokens == 32000
+    routed = execution.route_set.analysis_limits.for_route("synthesis")
+    assert routed.maximum_output_tokens == 32000
+    assert routed.maximum_input_tokens == (155000 if flags else 162000)

@@ -24,6 +24,39 @@ Do not start broad execution, persistence, or registry-heavy fleet profiles
 without a concrete cross-host question. Move machine-specific questions to the
 `velociraptor-host-analysis` lane.
 
+## Native hunt views
+
+For routine review, use the built-in selectors directly. The launcher runs
+Python internally. No inline Python, jq pipeline or direct checkpoint scan
+is needed for the following questions. Keep the same case and connection.
+
+| Question | Command |
+| --- | --- |
+| Which hunts cover this artifact? | `vraptor hunt native lookup --id CASE --case-root PATH --artifact-regex REGEX --view summary` |
+| What are the live execution counters and gaps? | `vraptor hunt status --id CASE --case-root PATH --hunt-id H.ID --format text` |
+| Which hunt and group decisions, saved readiness, attempt and publication records exist? | `vraptor reports hunts --id CASE --case-root PATH --format json` |
+| Which saved targets differ from the approved roster? | `vraptor reports hunts --id CASE --case-root PATH --hunt-id H.ACTUAL --compare-to H.APPROVED` |
+| Does a saved roster or retained evidence identify this client? | `vraptor reports hunts --id CASE --case-root PATH --hunt-id H.ID --client-id C.ID` |
+| Which triage flags are bound to this client? | `vraptor analysis-results --id CASE --case-root PATH --hunt H.ID --flagged --client C.ID --limit 20` |
+| Which accepted candidates cite this reference? | `vraptor analysis-results --id CASE --case-root PATH --hunt H.ID --reference S0001-R12` |
+
+Lookup and status use the live API. Reports and flagged-item review are local.
+Use compact JSON for automation. Repeat the hunt selector for additional
+saved rosters or flag stores. Check coverage and continue paging until the
+required scope is accounted for. A roster records membership at capture time.
+It cannot establish scheduling, execution or absence of activity. A saved
+readiness timestamp cannot establish current connectivity.
+
+If a field is missing, identify the gap and check the relevant full native
+output before using a bounded fallback. Preserve exact scope, timestamps,
+source references and coverage in any fallback. Report the missing capability.
+
+Keep EVTX discovery on the default authoritative path outside a controlled
+[paging pilot](../../../docs/reference/detectraptor-analysis-contract.md#evtx).
+An error such as a missing source leaves the batch incomplete even when
+metadata rows were returned. Preserve the operation ID and last successful
+batch. Verify the exact artifact source before a retry.
+
 ## Grouped DetectRaptor Hunt
 
 ```bash
@@ -99,8 +132,27 @@ vraptor hunt native ensure \
   --force-run
 ```
 
-Use `--activate-paused` when the exact paused hunt should be resumed rather
-than replaced.
+### Resume a saved hunt
+
+For a request to start a specific paused hunt, keep its complete server bundle.
+Preview it by ID. Verify the server, organization, case, artifact parameters,
+timeout, label rules, OS restrictions and target roster against the authorization.
+
+```sh
+vraptor hunt resume --id IR1234 --case-root ~/cases --server-profile lab --hunt-id H.EXAMPLE
+```
+
+After approval, repeat the same command with `--approve-sha256` and the returned
+`approval_sha256`. The digest binds the preview. It does not grant permission.
+On drift, reconcile and review again. Never substitute a broad OS selector,
+split the bundle, force a new hunt or infer consent from a missing match.
+Legacy `--activate-paused` is reuse-only and rejects conflicting creation flags.
+
+After a submission error inspect every group member, including earlier
+successes. Read server status for every affected ID before another submission.
+Record any unintended scope and verify residual flows after a stop. Separate
+roster membership, effective scheduling, returned rows and evidence used.
+Keep out-of-scope results separate. Cancellation requires operator authority.
 
 `check` and `ensure` JSON include the discovery scope, candidate classification
 counts, ranked candidates, selection decision/reason, and a compact

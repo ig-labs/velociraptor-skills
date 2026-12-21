@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from vraptor.agent.config import HydratedProviderInputs
 from vraptor.agent.config import ResolvedAgentExecution
@@ -13,12 +14,15 @@ from vraptor.agent.diagnostics import DebugSession
 from vraptor.agent.runtime import AgentError
 from vraptor.agent.runtime import AgentProviderException
 from vraptor.agent.runtime import AgentRequest
+from vraptor.agent.runtime import AgentRuntimeLimits
 from vraptor.agent.runtime import AgentUsage
 from vraptor.agent.runtime import ApiAgentRunner
 from vraptor.agent.runtime import ProviderCapabilities
 from vraptor.agent.runtime import ProviderResponse
 from vraptor.agent.runtime import RetryPolicy
 from vraptor.agent.runtime import run_item_pool
+from vraptor.autoruns import ai_review
+from vraptor.logging import operations
 
 
 class FakeAdapter:
@@ -179,6 +183,42 @@ class AgentDiagnosticsTest(unittest.TestCase):
         self.assertEqual(attempt["provider_error_code"], "invalid_parameter")
         self.assertEqual(attempt["provider_error_param"], "max_output_tokens")
         self.assertEqual(attempt["provider_request_id"], "req-400")
+
+    def test_specialized_debug_stage_and_usage_with_and_without_routing(self):
+        limits = AgentRuntimeLimits(256, 256, 32, 32, "cl100k_base")
+        for routed, expected in ((False, "autoruns-ai-review"), (True, "stack-aggregate")):
+            with self.subTest(routed=routed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                debug_path = root / "validation-debug.json"
+                adapter = FakeAdapter(self.configuration("openai"), ProviderResponse("END"))
+                runner = ApiAgentRunner(
+                    adapter, limits=limits, route_limits={"high-volume": limits} if routed else None,
+                )
+                with (
+                    DebugSession(debug_path, scope_type="hunt", scope_id="H.1", lane="stack"),
+                    mock.patch.object(operations, "current_session") as session,
+                ):
+                    async def review(prompt):
+                        return await ai_review.run_agent_text_async(
+                            prompt=prompt, workdir=root, runner=runner, stage="stack-aggregate",
+                        )
+
+                    asyncio.run(review("review"))
+                    with self.assertRaisesRegex(ai_review.AutorunsAiReviewError, "maximum input tokens"):
+                        asyncio.run(review("oversized " * 100))
+
+                payload = json.loads(debug_path.read_text())
+                for key in ("requests", "provider_attempts", "local_input_limit_failures"):
+                    self.assertEqual([row["stage"] for row in payload[key]], [expected])
+                ledger = session.return_value.record_token_usage
+                ledger.assert_called_once()
+                self.assertEqual(ledger.call_args.kwargs["stage"], "stack-aggregate")
+                self.assertEqual(ledger.call_args.kwargs["route"], "high-volume")
+                self.assertEqual(adapter.last_request.metadata["stage"], "stack-aggregate")
+                manifest_path, = (root / ".api-runtime").glob("*.manifest.json")
+                manifest = json.loads(manifest_path.read_text())
+                self.assertEqual(manifest["metadata"], adapter.last_request.metadata)
+                self.assertNotIn("unrouted_debug_stage", manifest_path.read_text())
 
     def test_output_limit_failure_records_safe_terminal_telemetry(self):
         failure = AgentProviderException(

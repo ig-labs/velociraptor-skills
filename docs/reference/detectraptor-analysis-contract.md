@@ -15,9 +15,9 @@ The machine-readable priority, stack, disposition, and ownership contract is
   large detections by exact script-block payload after an exhaustive census,
   falling back to serialized message/event data when no script block exists.
   Group counts account for every source row with no signature ceiling, hash
-  equivalence, sampling, or exclusions. Every group is reviewed once with its
-  complete exact payload; only groups classified `notable` or `suspicious` are
-  batch-queried for timestamp and machine context, with no second AI pass. Configured
+  equivalence, sampling, or exclusions. Each group enters review with its
+  complete exact payload. Only groups referenced in findings are batch-queried
+  for timestamp and machine context. Python attaches those rows. Configured
   stack IDs otherwise define review-field priority and bounded follow-up pivots.
 - Keep Velociraptor hunt, flow, artifact, parameters, and source rows
   authoritative.
@@ -119,15 +119,65 @@ requeries. Do not sample, hash, exclude, or cap exact groups. Preserve
 `Detection.Ignore`, channel, event ID, event time, user, computer,
 `EventData`, and `Message`.
 
+Ordinary EVTX discovery uses one exhaustive `hunt_results()` query with
+the requested event-time and detection predicates, regardless of hunt size.
+The same predicates apply to each subsequent detection read.
+
+#### Controlled EVTX paging pilot
+
+Keep `AI_SKILLS_DETECTRAPTOR_PAGED_DISCOVERY` unset or `0` for routine use.
+Set it to `1` only for an isolated, authorized pilot command. First compare
+the same bounded reference population, source attribution, groups and findings
+under both paths. Start with one bulk reader. An unexplained discrepancy blocks
+rollout.
+
+The pilot requires at least one million reported rows, a known server identity,
+native `source()` support for `start_row` and `count`, and a unique client
+and flow inventory matching the basic population read by `hunt_results()`.
+Every flow must explicitly list the EVTX source alone. Include open flows and
+declared sources reporting zero rows. If eligibility fails before paging,
+retain the original whole-hunt query for the entire population. Never drop a
+flow to make the pilot eligible.
+
+Read at most 32 source pages per discovery query, each with up to 1,024
+rows. Each offset is local to a single client, flow and EVTX source. An
+exactly full source needs a trailing read to prove exhaustion. Check both
+the native row floor and the filtered census before accepting each batch.
+A missing page, oversized serialization (over 1 GiB), failed digest, server
+diagnostic or interrupted response prevents that batch from committing.
+In particular, `source: Not found` means a required server object could
+not be read. Even a complete set of response rows cannot establish successful
+discovery after this error. Keep coverage incomplete and preserve prior
+checkpoints. Do not infer an empty source or automatically launch a second
+whole-hunt query. Reconcile the source inventory and scope before any
+authorized replay.
+The page query count excludes the capability check and inventory reads.
+
+Atomic receipts under `analysis/detectraptor-discovery/` retain the server
+cutoff, aggregate metrics and fingerprints. They contain no payloads or
+host names. The cutoff records when discovery began and does not freeze
+live data. A restart reads each page again under the same server, organization,
+hunt, artifact, query and filters. It recomputes metrics for changed pages,
+including equal-size edits, and invalidates dependent partition results.
+Only the global detection totals and maxima drive the analysis mode.
+Exact payload grouping remains hunt-wide. Recheck both inventories before
+publication. If a source disappears, changes identity, shrinks or grows
+beyond the pages observed, resume against a fresh inventory. The final
+inventory check verifies counts and identities. Equal-count content changes
+after a page read are detected on a subsequent read of that page.
+
+#### EVTX review and output
+
 Discovery is a lower bound: represented rows may exceed it while a hunt grows,
 but must never be lower. Grouped review sends the complete exact payload, count,
-and first/last timestamps through the normal bounded CSV analyst workflow once.
-Use `_SourceRef` plus the standard sparse `reference-line-v3` response; clean
-groups require no per-group record. `Payload` is the final CSV column and normal
+and first/last timestamps through the bounded CSV workflow. Use `_SourceRef`
+in both the default [triage and assessment](analysis-synthesis.md#triage-and-assessment)
+workflow and the legacy `reference-line-v3` response. Clean groups require
+no per-group record. `Payload` is the final CSV column and normal
 CSV quoting preserves commas, tabs, quotes, and embedded newlines. Batch-query
 timestamps and machines only for source references returned in findings, then
-attach those rows without another semantic AI pass. Direct review receives
-complete evidence. The sparse protocol may also return only high-confidence
+attach those rows to the accepted findings. Direct review receives
+complete evidence. The legacy sparse protocol may also return high-confidence
 reusable benign candidates with `global` or `site` scope. Python, not the model,
 copies each candidate's complete exact payload into the trailing `Payload`
 column of `analysis/detectraptor_whitelist_candidates.csv`; standard CSV quoting

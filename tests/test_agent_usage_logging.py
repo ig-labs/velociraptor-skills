@@ -117,9 +117,13 @@ class AgentUsageLoggingTests(unittest.IsolatedAsyncioTestCase):
         runner = self.runner(FakeAdapter(outcomes=[error, runtime.ProviderResponse(
             "ok", "success-request", runtime.AgentUsage(2, 1, 3)
         )]), retry_policy=runtime.RetryPolicy(max_retries=1))
-        await self.run_request(runner, request(metadata={"attempt": 3, "stage": "host-synthesis"}))
+        await self.run_request(runner, request(metadata={
+            "attempt": 3, "stage": "host-synthesis", "analysis_routing": {"route": "synthesis"},
+        }))
         self.assertEqual([row["attempt"] for row in self.records], [1, 2])
         self.assertEqual([row["correction_attempt"] for row in self.records], [2, 2])
+        self.assertEqual([(row["stage"], row["route"]) for row in self.records],
+                         [("host-synthesis", "synthesis")] * 2)
         self.assertEqual(sum(row["usage"]["total_tokens"] for row in self.records), 8)
 
     async def test_validation_correction_counts_both_successful_provider_responses(self):
@@ -147,6 +151,7 @@ class AgentUsageLoggingTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_usage_remains_unavailable(self):
         await self.run_request(self.runner(FakeAdapter(outcomes=[runtime.ProviderResponse("ok")])))
         self.assertEqual(self.records[0]["usage_status"], "unavailable")
+        self.assertEqual(self.records[0]["route"], "unknown")
 
     async def test_ledger_and_manifest_preserve_retry_counters_without_double_counting(self):
         failed_raw = {"input_tokens": 5, "output_tokens": 2,

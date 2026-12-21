@@ -13,6 +13,28 @@ FORBIDDEN_METADATA_PREFIXES = (
     "stats:",
 )
 
+LINE_CLASSES = frozenset({
+    "list_item", "heading", "escaped_tab", "tab_placeholder", "tab_record", "plain_text",
+})
+
+
+def line_shape(line: str) -> dict[str, Any]:
+    """Describe a rejected line without copying its token, values or prose."""
+    stripped = line.lstrip()
+    if stripped.startswith(("- ", "* ", "+ ", "• ")):
+        kind = "list_item"
+    elif stripped.startswith("#"):
+        kind = "heading"
+    elif "\t" in line:
+        kind = "tab_record"
+    elif r"\t" in line:
+        kind = "escaped_tab"
+    elif "<TAB>" in line:
+        kind = "tab_placeholder"
+    else:
+        kind = "plain_text"
+    return {"line_class": kind, "field_count": line.count("\t") + 1}
+
 
 @dataclass(frozen=True)
 class LineProtocolError(ValueError):

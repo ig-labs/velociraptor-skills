@@ -9,6 +9,7 @@ import concurrent.futures
 from contextlib import nullcontext
 import csv
 import io
+from glob import escape as escape_glob
 import json
 import math
 import os
@@ -29,7 +30,9 @@ from vraptor.agent import diagnostics as agent_diagnostics
 from vraptor.analyze import limits as analysis_limits
 from vraptor.common import atomic_io
 from vraptor.common.clock import now_utc, parse_utc
-from vraptor.common.hashing import canonical_json, sha256_bytes
+from vraptor.autoruns import FILTERED_AUTORUNS_ARTIFACT, LEGACY_FILTERED_AUTORUNS_ARTIFACT
+from vraptor.autoruns import linux as linux_autoruns
+from vraptor.common.hashing import canonical_json, sha256_bytes, sha256_json
 from vraptor import case_layout
 from vraptor.agent.profiles import PROFILE_NAMES
 from vraptor.agent.profiles import RESPONSE_DEPTH_NAMES
@@ -38,12 +41,17 @@ from vraptor.agent.profiles import normalize_profile_name
 from vraptor.agent.profiles import normalize_response_depth
 from vraptor.common.cli_arguments import non_negative_int, positive_int as positive
 from vraptor.agent.config import ResolvedAgentExecution
-from vraptor.agent.config import resolve_agent_execution
+from vraptor.agent.config import resolve_agent_execution, routing_configured
 from vraptor import paths as dfir_paths
 from vraptor.hunt import analysis
 from vraptor.hunt import operations as generic
+from vraptor.hunt import status_view
+from vraptor.hunt import linux_profiles
+from vraptor.hunt import activation
+from vraptor.hunt.submission import Submission
 from vraptor.collect import requests as collection
 from vraptor.artifacts import policy as artifact_policy
+from vraptor.artifacts.linux_inventory import validate_inventory
 from vraptor.artifacts import profiles as artifact_profiles
 from vraptor.analyze import cli_arguments as analysis_cli_arguments
 from vraptor.analyze import model_options
@@ -53,6 +61,7 @@ from vraptor.analyze import coordinator as flow_analysis_coordinator
 from vraptor.analyze import flow_runtime as flow_analysis_runtime
 from vraptor.analyze import cli_output as analysis_cli_output
 from vraptor.analyze import summary as analysis_summary
+from vraptor.analyze import triage_mode
 from vraptor import context as engagement_context
 from vraptor.logging import operations as operation_log
 from vraptor.artifacts import persistence as persistence_policy
@@ -67,12 +76,14 @@ GRPC_TARGET_RESPONSE_BYTES = 48 * 1024 * 1024
 GRPC_BATCH_SAFETY_FACTOR = 0.90
 SNAPSHOT_VERSION = 3
 SNAPSHOT_STATE_VERSION = 1
-GROUP_PATTERN = re.compile(r"(?:^|\s)dfir-group=([^\s]+)")
+GROUP_PATTERN = generic.GROUP_PATTERN
+extract_group = generic.extract_group
 GROUP_MANIFEST_VERSION = 1
 RETRY_POLICY_VERSION = 1
 DEFAULT_RETRY_BATCH_SIZE = 100
 SELECTED_ARTIFACTS_KEY = "_dfir_selected_artifacts"
 SELECTED_GROUP_KEY = "_dfir_selected_group"
+LINUX_GROUP_KEY = "_dfir_linux_group"
 DEFAULT_HUNT_ANALYSIS_QUESTION = (
     "What activity is malicious, security-relevant, or useful cross-host context?"
 )
@@ -155,6 +166,8 @@ def stored_task_output(args: argparse.Namespace) -> tuple[str, str]:
         group_root = case_layout.hunt_groups_dir(case_root, investigation_id)
         for path in sorted(group_root.glob("*.json"))[:500]:
             payload = generic.read_json(path)
+            if not _manifest_matches(path, payload, investigation_id) or not _complete_group_members(payload):
+                continue
             if any(
                 str(item.get("hunt_id") or "") == hunt_id
                 for item in payload.get("hunts") or []
@@ -187,15 +200,13 @@ def safe_token(value: str) -> str:
     return token or "value"
 
 
-def extract_group(description: str) -> str:
-    match = GROUP_PATTERN.search(str(description or ""))
-    return match.group(1) if match else ""
-
-
 def generate_group(profile: str | None) -> str:
     prefix = {
         "detectraptor": "DR",
         "lateral-movement": "TTP",
+        "linux-triage": "LINUX-TRIAGE",
+        "linux-authentication": "LINUX-AUTH",
+        "linux-persistence": "LINUX-PERSIST",
     }.get(str(profile or ""), "HUNT")
     return f"{prefix}-{timestamp_token()}"
 
@@ -258,41 +269,42 @@ def group_manifest_path(case_root: Path, investigation_id: str, group: str) -> P
     )
 
 
-def group_manifest_candidates(
-    case_root: Path,
-    group: str,
-    *,
-    investigation_id: str | None = None,
-) -> list[Path]:
-    token = f"{safe_token(group)}.json"
-    if investigation_id:
-        candidate = group_manifest_path(case_root, investigation_id, group)
-        return [candidate] if candidate.is_file() else []
-    return sorted(case_root.glob(f"*/hunts/groups/{token}"))
+def _manifest_matches(path: Path, payload: dict[str, Any], investigation_id: str) -> bool:
+    group = payload.get("group") if isinstance(payload, dict) else None
+    return bool(
+        isinstance(group, str) and group.strip()
+        and payload.get("investigation_id") == investigation_id
+        and path.name == f"{safe_token(group)}.json"
+    )
+
+
+def _complete_group_members(payload: dict[str, Any]) -> bool:
+    members = payload.get("hunts")
+    return isinstance(members, list) and bool(members) and all(
+        isinstance(item, dict)
+        and isinstance(item.get("hunt_id"), str)
+        and re.fullmatch(r"H\.[\w-]+", item["hunt_id"], re.ASCII)
+        and isinstance(item.get("artifact"), str)
+        and item["artifact"].strip()
+        for item in members
+    )
 
 
 def load_group_manifest(
     case_root: Path,
     group: str,
     *,
-    investigation_id: str | None = None,
+    investigation_id: str,
 ) -> tuple[dict[str, Any] | None, Path | None]:
-    matches: list[tuple[dict[str, Any], Path]] = []
-    for path in group_manifest_candidates(
-        case_root,
-        group,
-        investigation_id=investigation_id,
-    ):
-        payload = generic.read_json(path)
-        if str(payload.get("group") or "") == group:
-            matches.append((payload, path))
-    if len(matches) > 1:
-        paths = ", ".join(str(path) for _, path in matches)
-        raise RuntimeError(
-            f"Multiple local hunt-group manifests match {group}: {paths}. "
-            "Pass a narrower --case-root or use --hunt-id."
-        )
-    return matches[0] if matches else (None, None)
+    path = group_manifest_path(case_root, investigation_id, group)
+    if not path.is_file():
+        return None, None
+    payload = generic.read_json(path)
+    if not _manifest_matches(path, payload, investigation_id) or payload["group"] != group:
+        raise RuntimeError(f"Hunt-group manifest collision or case mismatch at {path}.")
+    if not _complete_group_members(payload):
+        raise RuntimeError(f"Hunt group {group} contains missing or malformed members.")
+    return payload, path
 
 
 def write_group_manifest(
@@ -305,15 +317,11 @@ def write_group_manifest(
     hunts: list[dict[str, Any]],
     task_mode: str = "targeted_hunt",
     response_depth: str = "standard",
+    linux_scope: dict[str, Any] | None = None,
 ) -> Path:
     path = group_manifest_path(case_root, investigation_id, group)
-    existing = generic.read_json(path) if path.is_file() else {}
-    existing_group = str(existing.get("group") or "")
-    if existing_group and existing_group != group:
-        raise RuntimeError(
-            f"Refusing hunt-group manifest collision at {path}: "
-            f"found {existing_group}, expected {group}."
-        )
+    previous, _ = load_group_manifest(case_root, group, investigation_id=investigation_id)
+    existing = previous or {}
     timestamp = now_utc()
     payload = {
         "manifest_version": GROUP_MANIFEST_VERSION,
@@ -359,6 +367,8 @@ def write_group_manifest(
         "server_authoritative": True,
         "local_manifest_role": "operator_group_selection_cache",
     }
+    if linux_scope:
+        payload.update(linux_scope)
     generic.write_json(path, payload)
     return path
 
@@ -371,6 +381,18 @@ def retry_state_path(hunt_root: Path) -> Path:
     return hunt_root / "coverage" / "retry-state.json"
 
 
+def build_retry_policy(*, retry_after_hours: int, max_attempts: int, batch_size: int) -> dict[str, Any]:
+    return {
+        "policy_version": RETRY_POLICY_VERSION,
+        "enabled": True,
+        "retry_after_hours": retry_after_hours,
+        "max_attempts": max_attempts,
+        "batch_size": batch_size,
+        "mode": "baseline_clients_without_flows",
+        "updated_at": now_utc(),
+    }
+
+
 def configure_retry_policy(
     hunt_root: Path,
     *,
@@ -380,15 +402,9 @@ def configure_retry_policy(
 ) -> dict[str, Any] | None:
     if retry_after_hours is None:
         return None
-    policy = {
-        "policy_version": RETRY_POLICY_VERSION,
-        "enabled": True,
-        "retry_after_hours": retry_after_hours,
-        "max_attempts": max_attempts,
-        "batch_size": batch_size,
-        "mode": "baseline_clients_without_flows",
-        "updated_at": now_utc(),
-    }
+    policy = build_retry_policy(
+        retry_after_hours=retry_after_hours, max_attempts=max_attempts, batch_size=batch_size,
+    )
     path = retry_policy_path(hunt_root)
     generic.write_json(path, policy)
     return {**policy, "policy_file": str(path)}
@@ -418,16 +434,27 @@ def retry_missing_clients(
     hunt_root: Path,
     baseline: dict[str, Any] | None,
     current_time: datetime | None = None,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Queue due baseline clients that have no flow.
+
+    ``policy`` applies to this call only and is never saved; without it the hunt's saved
+    policy file decides. Attempt counts are always recorded in the hunt's retry state.
+    """
     from vraptor.results import require_remote_mutation
     require_remote_mutation("retry_missing_clients")
+    if (baseline or {}).get("target_os") == "linux" and baseline.get("target_scope_mode") == "label":
+        return {"status": "disabled", "hunt_id": hunt_id, "queued_count": 0, "reason": "live_linux_cohort"}
     policy_file = retry_policy_path(hunt_root)
-    if not policy_file.is_file():
-        return {"status": "disabled", "hunt_id": hunt_id, "queued_count": 0}
-    policy = generic.read_json(policy_file)
+    saved_policy = policy is None
+    if saved_policy:
+        if not policy_file.is_file():
+            return {"status": "disabled", "hunt_id": hunt_id, "queued_count": 0}
+        policy = generic.read_json(policy_file)
     if not policy.get("enabled"):
         return {"status": "disabled", "hunt_id": hunt_id, "queued_count": 0}
-    if baseline is None:
+    baseline_ids = generic.baseline_roster_ids(baseline)
+    if baseline_ids is None:
         return {
             "status": "baseline_unavailable",
             "hunt_id": hunt_id,
@@ -435,7 +462,6 @@ def retry_missing_clients(
             "reason": "Missing-client retry requires the target baseline captured by hunt run.",
         }
 
-    baseline_ids = generic.baseline_client_ids(baseline)
     captured_at = parse_utc(baseline.get("captured_at"))
     now = (current_time or datetime.now(timezone.utc)).astimezone(timezone.utc)
     retry_after = timedelta(hours=int(policy["retry_after_hours"]))
@@ -536,7 +562,7 @@ def retry_missing_clients(
         "queued_count": len(queued),
         "failed_count": len(failed),
         "remaining_eligible_count": max(len(eligible) - len(queued), 0),
-        "policy_file": str(policy_file),
+        "policy_file": str(policy_file) if saved_policy else "",
         "state_file": str(state_file) if state_file.is_file() else "",
     }
 
@@ -552,6 +578,10 @@ def manifest_request_signatures(payload: dict[str, Any]) -> dict[str, str]:
 
 
 def public_artifacts(args: argparse.Namespace) -> list[str]:
+    if args.profile in linux_profiles.PROFILES:
+        return linux_profiles.select(args)
+    if getattr(args, "linux_live_label", None) is not None:
+        raise RuntimeError("--linux-live-label requires a Linux hunt profile.")
     if args.profile == "detectraptor":
         if args.env:
             raise RuntimeError(
@@ -570,9 +600,13 @@ def public_artifacts(args: argparse.Namespace) -> list[str]:
             )
         return requested
     if args.profile in {"lateral-movement", "autoruns"}:
-        if args.artifact:
-            raise RuntimeError(f"The {args.profile} profile owns its curated artifact; do not add --artifact.")
-        return [generic.profile_artifact_labels(args.profile)[0]]
+        if not args.artifact:
+            return generic.profile_artifact_labels(args.profile)
+        if args.profile == "lateral-movement":
+            raise RuntimeError("The lateral-movement profile owns its curated artifact; do not add --artifact.")
+        if len(args.artifact) != 1:
+            raise RuntimeError("The autoruns profile requires exactly one artifact selector.")
+        return [generic.select_profile_artifact("autoruns", args.artifact[0])]
     artifacts = generic.unique_ordered(list(args.artifact or []))
     if len(artifacts) != 1:
         raise RuntimeError("Targeted hunt execution requires exactly one --artifact.")
@@ -603,9 +637,13 @@ def generic_ensure_argv(
     ]
     if group:
         argv.extend(["--group", group])
-    if args.profile:
+    if args.profile in linux_profiles.PROFILES:
+        argv.extend(["--linux-live-label", args.linux_live_label, "--artifact", artifact])
+        for key, value in linux_profiles.members(args.profile)[artifact].items():
+            argv.extend(["--env", f"{key}={value}"])
+    elif args.profile:
         argv.extend(["--profile", args.profile])
-        if args.profile == "detectraptor":
+        if args.profile in {"detectraptor", "autoruns"}:
             argv.extend(["--artifact", artifact])
     else:
         argv.extend(["--artifact", artifact])
@@ -649,6 +687,7 @@ def find_reusable_group(
 ) -> str:
     contexts: list[dict[str, Any]] = []
     group_coverage: Counter[str] = Counter()
+    target = "linux" if args.profile in linux_profiles.PROFILES else "windows"
     for artifact in artifacts:
         generic_args = generic.parse_args(
             generic_ensure_argv(
@@ -659,7 +698,7 @@ def find_reusable_group(
                 api_client=api_client,
                 org_id=org_id,
             ),
-            forced_target="windows",
+            forced_target=target,
             expose_target=False,
             finalize=False,
         )
@@ -682,7 +721,7 @@ def find_reusable_group(
                 "exclude_labels": exclude_labels,
                 "request_signature": generic.request_signature(
                     request,
-                    "windows",
+                    target,
                     include_labels,
                     exclude_labels,
                 ),
@@ -701,6 +740,12 @@ def find_reusable_group(
     if groups_root.is_dir():
         for path in groups_root.glob("*.json"):
             payload = generic.read_json(path)
+            if not _manifest_matches(path, payload, investigation_id) or not _complete_group_members(payload):
+                continue
+            if (args.profile in linux_profiles.PROFILES or payload.get("profile") in linux_profiles.PROFILES) and (
+                payload.get("profile") != args.profile or payload.get("linux_live_label") != args.linux_live_label
+            ):
+                continue
             if manifest_request_signatures(payload) != expected_signatures:
                 continue
             local_matches.append(
@@ -720,7 +765,7 @@ def find_reusable_group(
                 investigation_id,
                 str(context["target_name"]),
                 context["request"],
-                "windows",
+                target,
                 list(context["include_labels"]),
                 list(context["exclude_labels"]),
             )
@@ -748,6 +793,10 @@ def find_reusable_group(
 def command_run(args: argparse.Namespace) -> dict[str, Any]:
     from vraptor.results import require_remote_mutation
     require_remote_mutation("command_run")
+    try:
+        activation.reject_conflicts(args)
+    except ValueError as error:
+        return activation.blocked(str(error))
     autoruns_profile = args.profile == "autoruns"
     if autoruns_profile and getattr(args, "retry_missing_after_hours", None) is not None:
         raise RuntimeError("autoruns does not enable automatic missing-client retries.")
@@ -760,6 +809,9 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
         existing_group, _ = load_group_manifest(
             resolve_case_root(args), requested_group, investigation_id=investigation_id,
         )
+        if existing_group and existing_group.get("profile") in linux_profiles.PROFILES:
+            if args.profile != existing_group["profile"] or args.force_run:
+                raise RuntimeError("Use a separate --group to preserve the existing Linux hunt selection.")
         if existing_group and (
             autoruns_profile or str(existing_group.get("profile") or "")
             in {"autoruns", "autoruns_test"}
@@ -776,7 +828,8 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError(f"API client config not found at {api_client}")
     org_id = resolve_org_id(args)
     reusable_group = ""
-    if not requested_group and not args.force_run:
+    journal = Submission(resolve_case_root(args), investigation_id, provisional_group)
+    if not requested_group and not args.force_run and not journal.path.exists():
         reusable_group = find_reusable_group(
             args,
             artifacts=artifacts,
@@ -787,7 +840,22 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
     group = requested_group or reusable_group or provisional_group
     if not args.investigation_id and reusable_group:
         investigation_id = reusable_group
+        journal = Submission(resolve_case_root(args), investigation_id, group)
+    journal.record["group"] = group
 
+    def submit(journal):
+        return activation.guarded(args, journal, lambda: _run_group(
+            args, artifacts, investigation_id, api_client, org_id, group, task_mode, response_depth, journal
+        ))
+
+    return journal.run(api_client, org_id, submit)
+
+
+def _run_group(args, artifacts, investigation_id, api_client, org_id, group, task_mode, response_depth, journal):
+    linux = args.profile in linux_profiles.PROFILES
+    if args.activate_paused and not linux and not generic.normalized_label_scope(args.include_label or []):
+        return activation.blocked("Specify --include-label or use hunt resume for an exact OS-scoped hunt.")
+    autoruns_profile = args.profile == "autoruns"
     generic_args_by_artifact: list[tuple[str, argparse.Namespace]] = []
     for artifact in artifacts:
         generic_args = generic.parse_args(
@@ -799,18 +867,60 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
                 api_client=api_client,
                 org_id=org_id,
             ),
-            forced_target="windows",
+            forced_target="linux" if linux else "windows",
             expose_target=False,
         )
+        if linux:
+            generic_args.linux_profile = args.profile
         generic_args_by_artifact.append((artifact, generic_args))
 
+    linux_scope = {}
+    previous = None
+    if linux:
+        specs = [generic.build_request_from_args(item).expected_specs[0] for _, item in generic_args_by_artifact]
+        with VeloApiClient(api_client, org_id=org_id) as api:
+            gaps = validate_inventory(
+                api, specs, recommended=() if args.artifact or args.activate_paused else (linux_autoruns.ARTIFACT,),
+            )
+            authority = collection.submission_authority(api)
+        journal.record["authority"] = authority
+        generic_args_by_artifact = [(name, item) for name, item in generic_args_by_artifact if name not in gaps]
+        artifacts = [name for name, _ in generic_args_by_artifact]
+        linux_scope = {
+            **authority, "target_os": "linux", "linux_live_label": args.linux_live_label,
+            "inventory_gaps": gaps, "pending_artifacts": artifacts,
+        }
+        previous, _ = load_group_manifest(resolve_case_root(args), group, investigation_id=investigation_id)
+        linux_profiles.check_manifest(previous, args.profile, artifacts, linux_scope, args.question)
+
     preflight: list[dict[str, Any]] = []
+    checks = []
     for artifact, generic_args in generic_args_by_artifact:
         check = generic.command_check(generic_args)
+        if linux:
+            digest = check.get("linux_scope_sha256")
+            if (not digest or check.get("linux_authority") != authority
+                    or check.get("linux_live_label") != args.linux_live_label
+                    or linux_scope.setdefault("linux_scope_sha256", digest) != digest):
+                raise RuntimeError("The live Linux hunt roster or server changed during group preflight.")
+            generic_args.linux_scope_sha256 = digest
+        generic_args.submission = journal
+        if not args.force_run and check.get("selection_decision") == "reuse_exact_case_hunt":
+            generic_args.preflight_hunt_id = str(check.get("hunt_id") or "")
+        journal.record["members"].append({
+            "artifact": artifact, "hunt_id": getattr(generic_args, "preflight_hunt_id", ""),
+            "binding_sha256": check.get("activation_binding"),
+        })
+        if args.activate_paused:
+            checks.append(check)
         preflight.append(
             {
                 "artifact": artifact,
+                "request_signature": check.get("request_signature", ""),
+                **({"warning": linux_profiles.CRON_WARNING} if linux and artifact == "Linux.Sys.Crontab" else {}),
+                "run_identity_sha256": check.get("run_identity_sha256", ""),
                 "discovery_count": int(check.get("discovery_count") or 0),
+                "evidence_overlap": check.get("evidence_overlap", {}),
                 "candidate_classification_counts": dict(
                     check.get("candidate_classification_counts") or {}
                 ),
@@ -823,6 +933,13 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
                 ),
             }
         )
+    if args.activate_paused:
+        refusal = activation.prepare_group(generic_args_by_artifact, checks)
+        if refusal:
+            return {**refusal, "preflight": [
+                {key: item[key] for key in ("artifact", "hunt_id", "selection_reason")}
+                for item in preflight
+            ]}
     template_blocks = [
         item
         for item in preflight
@@ -860,10 +977,46 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
             f"{details}. Pass --force-run to create fresh hunts."
         )
 
+    # A partial group can resume the exact preflighted selection, never quietly
+    # replace an earlier verified member with another server hunt.
+    pinned_members = {item["artifact"]: item["hunt_id"] for item in (previous or {}).get("hunts", [])}
+    if pinned_members:
+        for name, member in generic_args_by_artifact:
+            if name in pinned_members and pinned_members[name] != getattr(member, "preflight_hunt_id", ""):
+                raise RuntimeError(f"Saved Linux hunt changed for {name}. Reconcile before continuing.")
+
     hunts: list[dict[str, Any]] = []
-    for artifact, generic_args in generic_args_by_artifact:
-        result = generic.command_ensure(generic_args)
-        retry_policy = None if autoruns_profile else configure_retry_policy(
+
+    def persist_selection():
+        if linux:
+            completed = {item["artifact"] for item in hunts}
+            linux_scope["pending_artifacts"] = [a for a in artifacts if a not in completed]
+        return write_group_manifest(
+            case_root=resolve_case_root(args),
+            investigation_id=investigation_id,
+            group=group,
+            profile=args.profile or "targeted-artifact",
+            question=args.question,
+            hunts=hunts,
+            task_mode=task_mode,
+            response_depth=response_depth,
+            linux_scope=linux_scope,
+        )
+
+    by_id = {}
+    for index, ((artifact, generic_args), item) in enumerate(zip(generic_args_by_artifact, preflight, strict=True)):
+        journal.member_index = index
+        pinned = getattr(generic_args, "activation_hunt_id", None)
+        if pinned and pinned in by_id:
+            result = {**by_id[pinned], "action": "reused_existing_hunt",
+                      "request_signature": item["request_signature"],
+                      "run_identity_sha256": item["run_identity_sha256"]}
+        else:
+            result = generic.command_ensure(generic_args)
+            if result.get("status") == "incomplete" or not result.get("hunt_id"):
+                return {**result, "preflight": preflight, "status": "incomplete"}
+            by_id[result["hunt_id"]] = result
+        retry_policy = None if (autoruns_profile or linux) else configure_retry_policy(
             case_layout.hunt_dir(
                 resolve_case_root(args),
                 investigation_id,
@@ -912,16 +1065,12 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
             }
         )
 
-    manifest_path = write_group_manifest(
-        case_root=resolve_case_root(args),
-        investigation_id=investigation_id,
-        group=group,
-        profile=args.profile or "targeted-artifact",
-        question=args.question,
-        hunts=hunts,
-        task_mode=task_mode,
-        response_depth=response_depth,
-    )
+        if linux and len(hunts) < len(artifacts) and (
+            set(pinned_members) <= {item["artifact"] for item in hunts}
+        ):
+            persist_selection()
+
+    manifest_path = persist_selection()
     payload = {
         "action": "hunt_group_ensured",
         "group": group,
@@ -937,6 +1086,15 @@ def command_run(args: argparse.Namespace) -> dict[str, Any]:
         "server_authoritative": True,
         "local_state_role": "rebuildable_cache",
     }
+    if linux:
+        payload.update(linux_scope)
+        payload["automatic_missing_client_retries"] = False
+        payload["monitor_argv"] = [
+            "vraptor", "hunt", "monitor", "--id", investigation_id,
+            "--api-client", str(api_client), "--org-id", org_id,
+            "--case-root", str(resolve_case_root(args)), "--group", group, "--initial-review",
+            "--expected-group-sha256", sha256_json(generic.read_json(manifest_path)),
+        ]
     if autoruns_profile:
         payload["analysis_use_case"] = "autoruns"
         payload["automatic_missing_client_retries"] = False
@@ -972,6 +1130,8 @@ def command_retry_missing(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(
                 f"Local hunt-group manifest not found for {args.group}."
             )
+        if manifest.get("profile") in linux_profiles.PROFILES:
+            raise RuntimeError("Linux hunt groups do not support automatic missing-client retries.")
         hunt_ids = generic.unique_ordered(
             [
                 str(item.get("hunt_id") or "")
@@ -984,16 +1144,13 @@ def command_retry_missing(args: argparse.Namespace) -> dict[str, Any]:
                 f"Hunt-group manifest {manifest_path} contains no hunt ids."
             )
 
-    missing_baselines = [
-        hunt_id
-        for hunt_id in hunt_ids
-        if load_cached_baseline(
-            case_root,
-            hunt_id,
-            investigation_id=args.investigation_id,
-        )
-        is None
-    ]
+    missing_baselines = []
+    for hunt_id in hunt_ids:
+        baseline = load_cached_baseline(case_root, hunt_id, investigation_id=args.investigation_id)
+        if baseline is None:
+            missing_baselines.append(hunt_id)
+        elif baseline.get("target_os") == "linux" and baseline.get("target_scope_mode") == "label":
+            raise RuntimeError("Live Linux cohorts do not support automatic missing-client retries.")
     if missing_baselines:
         raise RuntimeError(
             "Missing-client retry requires a saved target baseline for every "
@@ -1026,30 +1183,78 @@ def command_retry_missing(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def hunt_belongs_to_case(row: dict[str, Any], investigation_id: str) -> bool:
+    # A group named after the current case cannot establish engagement
+    # membership on its own. Require an independent description, tag or label.
+    identity = {
+        **row, "hunt_description": GROUP_PATTERN.sub("", str(row.get("hunt_description") or "")),
+        "tags": [tag for tag in generic.hunt_tags(row) if not tag.startswith("dfir-group:")],
+        "hunt_tags": [], "labels": [],
+    }
+    classification, _, _ = generic.classify_hunt_candidate(identity, investigation_id, parameters_compatible=True)
+    return classification == generic.HUNT_CANDIDATE_EXACT_CASE
+
+
+def validate_linux_member(row, manifest, selected_artifacts):
+    """Verify the authoritative scheduler condition and saved per-artifact request before review."""
+    hunt_id = row.get("hunt_id")
+    case = manifest["investigation_id"]
+    label = manifest["linux_live_label"]
+    selected = set(selected_artifacts)
+    if not hunt_id or not hunt_belongs_to_case(row, case):
+        raise RuntimeError(f"Unverifiable Linux hunt case for {hunt_id}.")
+    scope = generic.resolve_hunt_target_scope("linux", [label], [])
+    generic.raise_for_hunt_scope_validation_errors(row, scope)
+    try:
+        actual = activation.validate(row, case, hunt_id, recovery=True)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid native Linux hunt {hunt_id}: {exc}") from exc
+    members = [item for item in manifest["hunts"] if item["hunt_id"] == hunt_id]
+    allowed = linux_profiles.members(manifest["profile"])
+    if (not selected or not selected <= allowed.keys() or len(selected) != len(members)
+            or selected != {item["artifact"] for item in members}):
+        raise RuntimeError(f"Linux hunt {hunt_id} has an unverifiable artifact selection.")
+    for item in members:
+        name = item["artifact"]
+        env = [f"{k}={v}" for k, v in allowed[name].items()]
+        request = collection.build_request(None, [name], env)
+        signature = generic.request_signature(request, "linux", [label], [])
+        compatible, _ = generic.requested_spec_compatibility(actual.expected_specs, request.expected_specs)
+        if item.get("request_signature") != signature or not compatible:
+            raise RuntimeError(f"Linux hunt {hunt_id} no longer matches its saved {name} request.")
+
+
 def discover_hunt_rows(
     api: Any,
     *,
     hunt_id: str | None,
     group: str | None,
     case_root: Path | None = None,
+    investigation_id: str | None = None,
 ) -> list[dict[str, Any]]:
     if hunt_id:
         row = generic.query_single_hunt(api, hunt_id)
         if row is None:
             raise RuntimeError(f"Hunt {hunt_id} was not found.")
         return [row]
-    if case_root is not None and group:
-        manifest, _ = load_group_manifest(case_root, group)
+    if not group or not investigation_id:
+        raise RuntimeError("Group discovery requires an exact group and engagement ID.")
+
+    if case_root is not None:
+        manifest, _ = load_group_manifest(case_root, group, investigation_id=investigation_id)
         if manifest is not None:
+            linux = manifest.get("profile") in linux_profiles.PROFILES
+            if linux != (manifest.get("target_os") == "linux") or (not linux and manifest.get("linux_live_label")):
+                raise RuntimeError(f"Linux hunt group {group} has inconsistent profile or OS scope.")
+            if linux:
+                authority = collection.submission_authority(api)
+                if not manifest.get("linux_live_label") or any(manifest.get(k) != v for k, v in authority.items()):
+                    raise RuntimeError(f"Linux hunt group {group} has a missing label or different server authority.")
             selected_by_hunt: dict[str, list[str]] = {}
             hunt_order: list[str] = []
-            for item in manifest.get("hunts") or []:
-                if not isinstance(item, dict):
-                    continue
-                selected_hunt_id = str(item.get("hunt_id") or "")
-                selected_artifact = str(item.get("artifact") or "")
-                if not selected_hunt_id or not selected_artifact:
-                    continue
+            for item in manifest["hunts"]:
+                selected_hunt_id = item["hunt_id"]
+                selected_artifact = item["artifact"]
                 if selected_hunt_id not in selected_by_hunt:
                     selected_by_hunt[selected_hunt_id] = []
                     hunt_order.append(selected_hunt_id)
@@ -1061,6 +1266,17 @@ def discover_hunt_rows(
                     raise RuntimeError(
                         f"Hunt group {group} references missing hunt {selected_hunt_id}."
                     )
+                # A saved group may reuse an existing hunt without changing its
+                # original server marker. The native case and ID must still match.
+                if row.get("hunt_id") != selected_hunt_id or (not linux and not hunt_belongs_to_case(row, investigation_id)):
+                    raise RuntimeError(f"Hunt group {group} has an unverifiable current-case member {selected_hunt_id}.")
+                if linux:
+                    validate_linux_member(row, manifest, selected_by_hunt[selected_hunt_id])
+                    row[LINUX_GROUP_KEY] = {
+                        field: manifest[field] for field in (
+                            "profile", "linux_live_label", "pending_artifacts", "inventory_gaps",
+                        ) if field in manifest
+                    }
                 row[SELECTED_ARTIFACTS_KEY] = generic.unique_ordered(
                     selected_by_hunt[selected_hunt_id]
                 )
@@ -1069,11 +1285,11 @@ def discover_hunt_rows(
             if not rows:
                 raise RuntimeError(f"Hunt group manifest {group} contains no hunts.")
             return rows
-    marker = generic.hunt_group_marker(str(group or ""))
     rows = [
         row
         for row in generic.query_hunts(api)
-        if marker and marker in str(row.get("hunt_description") or "")
+        if extract_group(str(row.get("hunt_description") or "")) == group
+        and hunt_belongs_to_case(row, investigation_id)
     ]
     if not rows:
         raise RuntimeError(f"No Velociraptor hunts were found for group {group}.")
@@ -1142,6 +1358,12 @@ def hunt_analysis_question(
     case_root: Path,
     hunt_root: Path,
 ) -> str:
+    if getattr(args, "update", False):
+        saved = hunt_root / "analysis" / "hunt-analysis-state.json"
+        if saved.is_file():
+            positions = (generic.read_json(saved).get("inventory") or {}).get("source_positions") or {}
+            if positions.get("question"):
+                return str(positions["question"])
     group = str(getattr(args, "group", "") or row.get(SELECTED_GROUP_KEY) or "")
     if group:
         manifest, _path = load_group_manifest(
@@ -1277,8 +1499,10 @@ def resolve_live_analysis_mode(
 
 
 def find_cached_state(case_root: Path, hunt_id: str) -> tuple[dict[str, Any] | None, Path | None]:
-    pattern = f"*/hunts/{hunt_id}/state.json"
-    matches = sorted(case_root.glob(pattern))
+    hunt_id = case_layout.safe_component(hunt_id, label="hunt id")
+    matches = list(case_root.glob(f"*/hunts/{escape_glob(hunt_id)}/state.json"))
+    if len(matches) > 1:
+        raise ValueError(f"Multiple saved cases contain hunt {hunt_id}; select the case with --id")
     if not matches:
         return None, None
     path = matches[0]
@@ -1299,20 +1523,11 @@ def load_cached_baseline(
         state = generic.read_json(state_path) if state_path.is_file() else None
     else:
         state, state_path = find_cached_state(case_root, hunt_id)
-    candidates: list[Path] = []
-    if state:
-        value = str(state.get("baseline_targets_file") or "").strip()
-        if value:
-            candidates.append(Path(value).expanduser())
-    if state_path:
-        candidates.append(state_path.with_name("baseline-targets.json"))
-    for path in candidates:
-        if path.is_file():
-            payload = generic.read_json(path)
-            if isinstance(payload, dict):
-                payload.setdefault("baseline_targets_file", str(path))
-                return payload
-    return None
+    if state_path is None:
+        return None
+    return generic.read_scoped_baseline(
+        state, state_path.with_name("baseline-targets.json"), investigation_id or state_path.parents[2].name, hunt_id,
+    )
 
 
 def resolve_review_scope(
@@ -1356,15 +1571,15 @@ def review_readiness_payload(
         "baseline_scope_required": False,
         "baseline_scope_reason": "not_required_for_ad_hoc_review",
         "baseline_scope_captured_at": "",
-        "baseline_target_count": 0,
+        "baseline_target_count": None,
         "baseline_targets_file": "",
         "review_readiness": "ready_for_review",
         "coverage_readiness": "result_set_only",
         "target_execution_coverage": "not_assessed",
         "strict_complete": False,
-        "completion_ratio": 0.0,
-        "response_ratio": 0.0,
-        "failed_ratio": 0.0,
+        "completion_ratio": None,
+        "response_ratio": None,
+        "failed_ratio": None,
         "retry_after": "",
         "completion_reason": (
             "Ad-hoc review is scoped to the result set reported by the selected "
@@ -1425,9 +1640,14 @@ def status_for_row(
             f"Velociraptor flow metadata reports {total_rows} collected rows, "
             "but baseline coverage is not complete."
         )
+    saved_review = {}
+    if investigation_id:
+        from vraptor.analyze import hunt_recovery
+        saved_review = hunt_recovery.local_status(case_layout.hunt_dir(case_root, investigation_id, hunt_id))
     return {
         **summary,
         **readiness,
+        **({"analysis_review": saved_review} if saved_review else {}),
         "group": str(
             row.get(SELECTED_GROUP_KEY)
             or extract_group(str(summary.get("hunt_description") or ""))
@@ -1501,6 +1721,7 @@ def command_status(args: argparse.Namespace) -> dict[str, Any]:
             hunt_id=args.hunt_id,
             group=args.group,
             case_root=case_root,
+            investigation_id=args.investigation_id,
         )
         hunts = [
             status_for_row(
@@ -1513,6 +1734,7 @@ def command_status(args: argparse.Namespace) -> dict[str, Any]:
         ]
     return {
         "action": "live_hunt_status",
+        **(rows[0].get(LINUX_GROUP_KEY) or {} if rows else {}),
         "selector": {
             "hunt_id": args.hunt_id or "",
             "group": args.group or "",
@@ -2705,7 +2927,7 @@ def snapshot_hunt(
 
 
 def command_snapshot(args: argparse.Namespace) -> dict[str, Any]:
-    resolved_limits = analysis_limits.resolve_analysis_limits()
+    resolved_limits = analysis_limits.resolve_planning_limits()
     resolved_policy = artifact_policy.load_artifact_policy()
     api_client = resolve_api_client(args, args.investigation_id)
     if not api_client.exists():
@@ -2713,7 +2935,11 @@ def command_snapshot(args: argparse.Namespace) -> dict[str, Any]:
     output_root = resolved_hunts_root(args)
     output_root.mkdir(parents=True, exist_ok=True)
     case_root = resolve_case_root(args)
-    max_tokens = resolved_limits.maximum_evidence_tokens_per_item
+    # Immutable CSV chunks must fit any route selected during snapshot replay.
+    max_tokens = min(
+        (limits.maximum_evidence_tokens_per_item for limits in resolved_limits.by_route.values()),
+        default=resolved_limits.maximum_evidence_tokens_per_item,
+    )
     token_encoding = resolved_limits.token_encoding
     with VeloApiClient(api_client, org_id=resolve_org_id(args)) as api:
         rows = discover_hunt_rows(
@@ -2721,6 +2947,7 @@ def command_snapshot(args: argparse.Namespace) -> dict[str, Any]:
             hunt_id=args.hunt_id,
             group=args.group,
             case_root=case_root,
+            investigation_id=args.investigation_id,
         )
         snapshots = [
             snapshot_hunt(
@@ -2930,6 +3157,41 @@ def validate_autoruns_args(args):
         raise RuntimeError("--fresh-autoruns-review requires AI and a prompt or failed-evidence capture flag.")
 
 
+def filtered_autoruns_acquisition_scope(hunt: dict, artifact: str) -> dict | None:
+    """Report only the requested CollectAll setting and the selected server spec digest."""
+    if artifact not in (FILTERED_AUTORUNS_ARTIFACT, LEGACY_FILTERED_AUTORUNS_ARTIFACT):
+        return None
+    scope = {"collect_all": "unknown", "spec_sha256": None}
+    request = hunt.get("start_request")
+    if not isinstance(request, dict) and isinstance(hunt.get("Request"), dict):
+        request = hunt["Request"].get("start_request")
+    specs = request.get("specs") if isinstance(request, dict) else None
+    if not isinstance(specs, list):
+        return scope
+    selected = [spec for spec in specs if isinstance(spec, dict) and spec.get("artifact") == artifact]
+    if len(selected) != 1:
+        return scope
+
+    spec = selected[0]
+    scope["spec_sha256"] = sha256_json(spec)
+    parameters = spec.get("parameters", {})
+    if not isinstance(parameters, dict):
+        return scope
+    raw_env = parameters.get("env", [])
+    env = generic.collection.spec_env_from_parameters(parameters)
+    if not isinstance(raw_env, list) or len(env) != len(raw_env):
+        return scope
+    if "CollectAll" not in env:
+        scope["collect_all"] = "artifact_default"
+    else:
+        value = env["CollectAll"].casefold()
+        if value in {"true", "y", "yes", "ok"}:
+            scope["collect_all"] = "true"
+        elif value in {"false", "n", "no", ""}:
+            scope["collect_all"] = "false"
+    return scope
+
+
 def command_autoruns(args):
     from vraptor.autoruns import dedup_ai as dedup
     from vraptor.autoruns import golden
@@ -2951,13 +3213,17 @@ def command_autoruns(args):
         execution, limits = model_options.resolve(
             args, resolver=resolve_agent_execution, allow_missing_credentials=skip_ai,
         )
+        limits = limits.with_routes(execution)
         if skip_ai:
             execution = None
+    elif skip_ai:
+        execution = None
+        limits = analysis_limits.resolve_planning_limits()
     else:
-        execution = None if skip_ai else resolve_agent_execution()
+        execution = resolve_agent_execution()
         limits = analysis_limits.resolve_analysis_limits(execution=execution)
         if execution is not None:
-            limits = limits.for_execution(execution)
+            limits = limits.for_execution(execution).with_routes(execution)
     maximum = analysis_cli_arguments.resolve_live_review_tokens(
         args.max_review_tokens, limits)
     if progress is not None:
@@ -2973,6 +3239,7 @@ def command_autoruns(args):
                 hunt = generic.query_single_hunt(api, args.hunt_id)
                 if hunt is None or args.artifact[0] not in generic.hunt_artifact_names(hunt):
                     raise RuntimeError("Requested hunt/artifact was not found.")
+                acquisition_scope = filtered_autoruns_acquisition_scope(hunt, args.artifact[0])
                 if not (fresh_review or getattr(args, "no_autoruns_golden_sync", False)
                         or getattr(args, "existing_only", False)):
                     if progress is not None:
@@ -2993,6 +3260,7 @@ def command_autoruns(args):
                     artifact=args.artifact[0], database=database, output_dir=work / "source",
                     query_timeout_seconds=args.query_timeout_seconds, vql_file=dedup.template(),
                     workflow="autoruns", max_total_rows=args.stack_max_total_rows)
+                server_identity = getattr(api, "server_identity", "") or str(api_client)
             debug_root = hunt_root / "analysis"
             if fresh_review and args.debug:
                 debug_root = prompt_debug.new_debug_directory(hunt_root.parent.parent, "autoruns-metadata")
@@ -3017,12 +3285,14 @@ def command_autoruns(args):
                     artifact=args.artifact[0], hunt_root=hunt_root, execution=execution,
                     maximum_evidence_tokens=maximum, progress=progress,
                     skip_ai=skip_ai, max_total_rows=args.stack_max_total_rows,
-                    started_at=started_at, fresh_review=fresh_review, capture_context=capture_context)
+                    started_at=started_at, fresh_review=fresh_review, capture_context=capture_context,
+                    server_identity=server_identity, acquisition_scope=acquisition_scope)
         finally:
             shutil.rmtree(work)
 
 
 def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
+    triage_mode.selected()  # Validate before a requested retry can queue work.
     if getattr(args, "profile", None) == "autoruns":
         return command_autoruns(args)
     skip_ai = bool(getattr(args, "skip_ai", False))
@@ -3035,14 +3305,25 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
             args, resolver=resolve_agent_execution,
             allow_missing_credentials=skip_ai or bool(args.snapshot),
         )
+    elif args.snapshot:
+        resolved_limits = analysis_limits.resolve_planning_limits()
+    elif routing_configured():
+        override_execution = resolve_agent_execution(allow_missing_credentials=skip_ai)
+        resolved_limits = analysis_limits.AnalysisLimits()
     else:
         resolved_limits = analysis_limits.resolve_analysis_limits()
+    if override_execution is not None:
+        resolved_limits = resolved_limits.with_routes(override_execution)
     resolved_policy = artifact_policy.load_artifact_policy(
         list(args.artifact_reference or [])
     )
+    # The two stack passes narrow this common CLI ceiling to their own profiles.
+    review_envelope = max(
+        (resolved_limits, resolved_limits.for_route("reasoning")),
+        key=lambda policy: policy.maximum_evidence_tokens_per_item,
+    )
     args.max_review_tokens = analysis_cli_arguments.resolve_live_review_tokens(
-        getattr(args, "max_review_tokens", None),
-        resolved_limits,
+        getattr(args, "max_review_tokens", None), review_envelope,
     )
     requested_time_scope = analysis_time_scope.from_args(args)
     task_mode, response_depth = resolve_task_output(args)
@@ -3083,12 +3364,14 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
             hunt_id=args.hunt_id,
             group=args.group,
             case_root=case_root,
+            investigation_id=args.investigation_id,
         )
         if progress_reporter is not None:
             progress_reporter.emit(
                 phase="inventory",
                 status="complete",
                 force=True,
+                work_unit="hunts",
                 submitted=len(rows),
             )
         if not args.hunt_id:
@@ -3122,6 +3405,8 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
                 )
             selected_row = dict(row)
             if list(getattr(args, "artifact", []) or []):
+                if row.get(LINUX_GROUP_KEY) and not set(args.artifact) <= set(row[SELECTED_ARTIFACTS_KEY]):
+                    raise RuntimeError("Use --hunt-id to review a subset of a saved Linux group.")
                 selected_row[SELECTED_ARTIFACTS_KEY] = generic.unique_ordered(
                     [str(value) for value in args.artifact]
                 )
@@ -3153,16 +3438,19 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
                     "stack-mode server aggregations cannot preserve exact source-row "
                     "provenance after filtering."
                 )
+            baseline = load_cached_baseline(case_root, hunt_id, investigation_id=args.investigation_id)
+            baseline_ids = generic.baseline_roster_ids(baseline)
+            linux_cohort = (row.get(LINUX_GROUP_KEY) or generic.LINUX_LIVE_TAG in generic.hunt_tags(row)
+                            or any(linux_autoruns.matches(name) for name in generic.hunt_artifact_names(row)))
             retries.append(
-                {"status": "disabled", "requested_count": 0} if getattr(args, "existing_only", False) else retry_missing_clients(
+                {"status": "disabled", "requested_count": 0,
+                 "reason": "existing_evidence_only" if getattr(args, "existing_only", False) else "live_linux_cohort",
+                 "saved_policy_present": retry_policy_path(output_root / hunt_id).is_file()}
+                if getattr(args, "existing_only", False) or linux_cohort else retry_missing_clients(
                     api,
                     hunt_id=hunt_id,
                     hunt_root=output_root / hunt_id,
-                    baseline=load_cached_baseline(
-                        case_root,
-                        hunt_id,
-                        investigation_id=args.investigation_id,
-                    ),
+                    baseline=baseline,
                 )
             )
             selected_row = analysis_status_for_row(
@@ -3184,6 +3472,7 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
             if not skip_ai and analyst_spec is None:
                 analyst_spec = resolve_agent_execution()
                 resolved_limits = resolved_limits.for_execution(analyst_spec)
+                review_envelope = resolved_limits
                 args.max_review_tokens = min(args.max_review_tokens, resolved_limits.maximum_evidence_tokens_per_item)
             if not specialized_live_analysis:
                 normalized_hunt_state = generic.normalize_hunt_state(
@@ -3205,6 +3494,10 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
                         limits=resolved_limits, time_scope=requested_time_scope,
                         detection_regex=str(args.detection_regex).strip(),
                         reported_result_rows=int(selected_row.get("reported_result_row_count") or 0),
+                        baseline_client_ids=baseline_ids,
+                        baseline_captured_at=str((baseline or {}).get("captured_at") or ""),
+                        targeted_client_count=selected_row.get("baseline_recorded_target_count"),
+                        server_hunt_stats=selected_row.get("server_hunt_stats"),
                         progress_callback=progress_reporter.update if progress_reporter else None,
                     )
                     prepared["analysis_mode"] = analysis_mode["mode"]
@@ -3227,9 +3520,10 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
                                 hunt_state=normalized_hunt_state,
                             )
                         ),
-                        targeted_client_count=int(
-                            selected_row.get("baseline_target_count") or 0
-                        ),
+                        baseline_client_ids=baseline_ids,
+                        baseline_captured_at=str((baseline or {}).get("captured_at") or ""),
+                        targeted_client_count=selected_row.get("baseline_recorded_target_count"),
+                        server_hunt_stats=selected_row.get("server_hunt_stats"),
                         review_scope=str(
                             selected_row.get("review_scope")
                             or REVIEW_SCOPE_MANAGED_COLLECTION
@@ -3310,9 +3604,7 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
                     max_stack_groups=args.max_stack_groups,
                     stack_max_total_rows=args.stack_max_total_rows,
                     max_review_tokens=args.max_review_tokens,
-                    maximum_review_tokens=(
-                        resolved_limits.maximum_evidence_tokens_per_item
-                    ),
+                    maximum_review_tokens=review_envelope.maximum_evidence_tokens_per_item,
                     token_encoding=resolved_limits.token_encoding,
                     autoruns_ai_review_enabled=bool(analyst_spec and analyst_spec.enabled),
                     skip_ai=skip_ai,
@@ -3334,10 +3626,12 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
             phase="publishing",
             status="running",
             force=True,
+            work_unit="hunts",
             completed=len(analyses),
         )
     payload = {
         "action": "live_hunt_group_analysis",
+        **(rows[0].get(LINUX_GROUP_KEY) or {} if rows else {}),
         **({"ai_review_status": "skipped", "review_complete": False} if skip_ai else {}),
         "investigation_id": args.investigation_id,
         "group": args.group or "",
@@ -3353,6 +3647,11 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
         "snapshot_created": False,
         "output": str(output_root),
     }
+    if pending := payload.get("pending_artifacts"):
+        payload.update(status="partial", review_complete=False)
+        payload["chat_summary"] += "\nPending Linux hunt submissions: " + ", ".join(pending)
+    if gaps := payload.get("inventory_gaps"):
+        payload["chat_summary"] += "\nUnavailable Linux sources: " + ", ".join(gaps)
     return payload
 
 
@@ -3413,15 +3712,18 @@ def add_live_selector(parser: argparse.ArgumentParser) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(
-        description="Run, inspect, snapshot, and analyze server-authoritative Velociraptor hunts."
+        description="Run, inspect, snapshot, and analyze server-authoritative Velociraptor hunts.",
+        epilog="Use vraptor hunt save-flags --help to save flagged records from an immutable snapshot.",
     )
     add_connection_args(parser)
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="Reuse or create a bounded hunt group.")
     add_connection_args(run, subcommand=True)
-    run.add_argument("--profile", choices=("detectraptor", "lateral-movement", "autoruns"))
-    run.add_argument("--artifact", action="append", default=[])
+    run.add_argument("--profile", choices=("detectraptor", "lateral-movement", "autoruns", *linux_profiles.PROFILES))
+    run.add_argument("--linux-live-label", action="append", help=linux_profiles.LIVE_LABEL_HELP)
+    run.add_argument("--artifact", action="append", default=[],
+                     help="Select one or more exact profile members instead of the defaults. " + linux_profiles.CRON_WARNING)
     run.add_argument("--question", required=True)
     run.add_argument(
         "--task-mode",
@@ -3451,7 +3753,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     run.add_argument("--exclude-label", action="append", default=[])
     run.add_argument("--force-run", action="store_true")
     run.add_argument("--start-paused", action="store_true")
-    run.add_argument("--activate-paused", action="store_true")
+    run.add_argument("--activate-paused", action="store_true",
+                     help="Require exact reusable hunts and --include-label. Never create a hunt.")
     run.add_argument(
         "--authorize-template-create",
         action="store_true",
@@ -3482,10 +3785,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
 
     status = commands.add_parser("status", help="Query live status without exporting results.")
+    status_view.add_arguments(status)
     add_connection_args(status, subcommand=True)
     add_live_investigation_arg(status)
     add_live_selector(status)
     add_case_root_arg(status)
+
+    monitor = commands.add_parser("monitor", help="Watch selected hunts and review late streaming results.")
+    add_connection_args(monitor, subcommand=True)
+    add_live_investigation_arg(monitor)
+    add_case_root_arg(monitor)
+    selection = monitor.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--hunt-id", action="append", help="Exact existing hunt ID; repeat for several hunts.")
+    selection.add_argument("--group", help="Saved hunt group in the current case.")
+    monitor.add_argument("--timeout-seconds", type=non_negative_int, default=600,
+                         help="Foreground budget in seconds. Zero performs one reconciliation without waiting.")
+    monitor.add_argument("--format", choices=("text", "json"), default="text", dest="output_format")
+    monitor.add_argument("--status-only", action="store_true", help="Inspect collection and review coverage without inference.")
+    monitor.add_argument("--initial-review", action="store_true",
+                         help="Start the first streaming review of eligible Linux group members, then review updates.")
+    monitor.add_argument("--expected-group-sha256", help=argparse.SUPPRESS)
+
+    resume = commands.add_parser("resume", help="Preview or approve activation of one exact saved hunt.")
+    add_connection_args(resume, subcommand=True)
+    add_live_investigation_arg(resume)
+    add_case_root_arg(resume)
+    resume.add_argument("--hunt-id", required=True, help="Exact server hunt ID to verify.")
+    resume.add_argument("--linux-live-label", action="append", help=linux_profiles.LIVE_LABEL_HELP)
+    resume.add_argument("--approve-sha256", help="Activate only the complete bundle and roster matching this preview.")
 
     retry_missing = commands.add_parser(
         "retry-missing",
@@ -3736,9 +4063,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=positive,
         default=live_hunt_analysis.DEFAULT_MAX_STACK_GROUPS,
         help=(
-            "Maximum normalized aggregate groups in a manual fallback review. "
-            "Automated generic stacks stream all source groups and retain at "
-            "most 100 flagged groups per pass."
+            "Maximum normalized groups in manual review, or flagged groups sent to "
+            "reasoning per triage-assessment pass. Generic stacks stream all source "
+            "groups. Legacy review retains at most 100 flagged groups per pass."
         ),
     )
     analyze.add_argument(
@@ -3761,6 +4088,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     analysis_cli_arguments.add_fresh_autoruns_argument(analyze)
     args = parser.parse_args(raw_argv)
+    if args.command == "status":
+        status_view.validate_options(parser, args)
     args._supplied_options = {
         value.split("=", 1)[0] for value in raw_argv if value.startswith("--")
     }
@@ -3782,7 +4111,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(str(exc))
         if args.use_case:
             parser.error("autoruns does not accept a separate --use-case.")
-    if args.command == "run" and args.profile == "autoruns":
+    if args.command in {"run", "resume"} and args.linux_live_label is not None:
+        if len(args.linux_live_label) != 1 or not args.linux_live_label[0].strip():
+            parser.error("Pass exactly one --linux-live-label.")
+        args.linux_live_label = args.linux_live_label[0]
+    if args.command == "run" and (args.profile == "autoruns" or args.profile in linux_profiles.PROFILES):
         retry_options = sorted(
             args._supplied_options.intersection({
                 "--retry-missing-after-hours", "--retry-max-attempts", "--retry-batch-size",
@@ -3790,7 +4123,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
         if retry_options:
             parser.error(
-                "autoruns does not accept automatic retry options: "
+                f"{args.profile} does not accept automatic retry options: "
                 + ", ".join(retry_options)
             )
     if (
@@ -3879,8 +4212,17 @@ def main(argv: list[str] | None = None, *, existing_only: bool = False) -> int:
         )
         if args.command == "run":
             payload = command_run(args)
+        elif args.command == "resume":
+            payload = activation.resume(args, resolve_case_root(args), resolve_api_client(args), resolve_org_id(args))
         elif args.command == "status":
             payload = command_status(args)
+            if getattr(args, "view", None) == "summary":
+                payload = status_view.project(payload, args)
+        elif args.command == "monitor":
+            from vraptor.hunt import monitor_output
+            from vraptor.hunt.monitor import command_monitor
+            args._monitor_progress = monitor_output.Progress()
+            payload = command_monitor(args, sys.modules[__name__])
         elif args.command == "retry-missing":
             payload = command_retry_missing(args)
         elif args.command == "snapshot":
@@ -3919,14 +4261,20 @@ def main(argv: list[str] | None = None, *, existing_only: bool = False) -> int:
                 payload,
                 output_format=str(args.output_format),
             )
+        elif args.command == "monitor" and args.output_format == "text":
+            print(monitor_output.render(payload))
+        elif args.command == "status" and getattr(args, "status_format", None) == "text":
+            print(status_view.render(payload))
         else:
             print(json.dumps(payload, indent=2, sort_keys=False))
-        if existing_only:
-            if payload.get("review_complete") is False or bool(getattr(args, "skip_ai", False)):
-                return 2
-            statuses = [payload.get("status", "")] + [item.get("status", "") for item in payload.get("analyses", [])]
-            if any(status in {"failed", "partial", "complete_with_failures", "provisional", "incomplete"} for status in statuses):
-                return 2
+        if args.command in {"run", "resume"} and payload.get("status") == "incomplete":
+            return 2
+        if args.command == "monitor":
+            return monitor_output.exit_code(payload, status_only=args.status_only)
+        if existing_only and (payload.get("review_complete") is False or bool(getattr(args, "skip_ai", False))):
+            return 2
+        if args.command == "analyze" and analysis_cli_output.has_unfinished_status(payload):
+            return 2
         return 0
     except (RuntimeError, ValueError, OSError, grpc.RpcError) as exc:
         operation_log.record_exception(exc, stage="hunt_workflow")

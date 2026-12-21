@@ -6,6 +6,15 @@ schema_version = 2
 [selection]
 default_profile = "azure"
 
+# Saved routes apply automatically. Define a review profile before using this
+# example. Each omitted route uses the selected profile (selection.default_profile
+# unless overridden). Omit [routing] to use that profile for all stages.
+# [routing]
+# high-volume = "azure"
+# reasoning = "review"
+# synthesis = "review"
+# planner = "review"
+
 # Check these token budgets against your deployed model's context/output limits.
 # Legacy/shared fallback. Profile input/output pairs override these two budgets
 # and derive context and evidence limits. Environment overrides take precedence.
@@ -42,6 +51,10 @@ max_concurrency = 20
 api_key_env = "AZURE_OPENAI_API_KEY"
 max_input_tokens = 272000
 max_output_tokens = 128000
+# Optional region tag. Set it on profiles to compare their data residency at resolve time.
+# region = "eu"
+# Optional per-profile evidence ceiling within the input budget:
+# max_analysis_item_tokens = 150000
 # For Entra: set auth_mode = "entra", remove api_key_env, install vraptor[azure].
 # Explicit deployment context/output limits are recommended for OpenAI/Azure too.
 

@@ -1,5 +1,7 @@
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from vraptor.artifacts import policy as artifact_policy
@@ -30,8 +32,77 @@ class VelociraptorCollectionCatalogTest(unittest.TestCase):
         self.assertEqual(policy["schema_version"], 1)
         self.assertEqual(
             collection_catalog.IR_COLLECTION_BUNDLES,
-            ("ir-standard-live", "ir-standard-disk"),
+            ("ir-fast-live", "ir-standard-live", "ir-standard-disk"),
         )
+
+    def test_named_profiles_resolve_urgent_and_normal_artifacts_together(self):
+        process = "Windows.System.Pslist"
+        fallback = "DetectRaptor.Windows.Detection.Amcache"
+        deeper = "Windows.Forensics.SRUM"
+        request = collection.build_request(None, [], [], collection_bundle="ir-fast-live")
+        api = mock.Mock()
+        api.query_file.return_value = [
+            {"name": artifact} for artifact in [process, fallback, deeper]
+        ]
+
+        collection.resolve_policy_request_for_api(api, request)
+
+        self.assertEqual(set(request.urgent_artifacts), {process, fallback})
+        self.assertEqual(
+            {spec.artifact: spec.urgent for spec in request.expected_specs},
+            {process: True, fallback: True, deeper: False},
+        )
+        self.assertIn(process, collection.build_request("all", [], []).urgent_artifacts)
+        self.assertNotIn(deeper, collection.build_request("all", [], []).urgent_artifacts)
+        self.assertEqual(
+            collection.build_request("network", [], []).urgent_artifacts,
+            ["Windows.Network.NetstatEnriched", "Windows.System.DNSCache", process],
+        )
+        self.assertEqual(collection.build_request(None, [process], []).urgent_artifacts, [])
+
+    def test_fast_live_excludes_targeted_followups_even_when_available(self):
+        excluded = {
+            "DetectRaptor.Windows.Detection.LolDriversMalicious",
+            "DetectRaptor.Windows.Detection.LolDriversVulnerable",
+            "DetectRaptor.Windows.Detection.HijackLibsEnv",
+            "DetectRaptor.Windows.Detection.HijackLibsMFT",
+            "DetectRaptor.Windows.Detection.ZoneIdentifier",
+        }
+        standard = collection_catalog.resolve_collection_policy(bundle="ir-standard-live")
+        available = standard["candidate_artifacts"]
+        fast = collection_catalog.resolve_collection_policy(
+            bundle="ir-fast-live", available_artifacts=available
+        )
+
+        self.assertTrue(excluded <= set(standard["selected_artifacts"]))
+        self.assertFalse(excluded & set(fast["candidate_artifacts"]))
+        self.assertEqual(
+            set(fast["selected_artifacts"]),
+            set(standard["selected_artifacts"]) - excluded,
+        )
+        self.assertEqual(
+            {row["alternatives"][0] for row in fast["logical_sources"]
+             if row["status"] == "excluded_by_bundle"},
+            excluded,
+        )
+        self.assertEqual(fast["status"], "ready")
+
+    def test_custom_parameters_require_explicit_urgency(self):
+        artifact = "Windows.System.TaskScheduler"
+        argv = [
+            "plan", "--id", "IR1", "--client-id", "C.1234",
+            "--collection-type", "persistence-expanded",
+            "--artifact", artifact, "--env", "UploadCommands=Y",
+        ]
+        request = collection.build_request_from_args(collection.parse_args(argv))
+        spec = next(spec for spec in request.expected_specs if spec.artifact == artifact)
+        self.assertEqual(spec.env["UploadCommands"], "Y")
+        self.assertFalse(spec.urgent)
+        self.assertNotIn(artifact, request.urgent_artifacts)
+
+        args = collection.parse_args([*argv, "--urgent-artifact", artifact])
+        explicit = collection.build_request_from_args(args)
+        self.assertIn(artifact, explicit.urgent_artifacts)
 
     def test_policy_targets_cannot_be_silently_mixed_with_legacy_scope(self):
         with self.assertRaisesRegex(RuntimeError, "cannot be combined"):
@@ -138,6 +209,105 @@ class VelociraptorCollectionCatalogTest(unittest.TestCase):
             "identity-state:local-administrators",
             resolution["unavailable_recommended"],
         )
+
+    def test_autoruns_policy_selects_one_runnable_variant_for_live_hosts(self):
+        base = "Windows.Sysinternals.Autoruns"
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        for mode, inventory, selected, status, missing_dependencies in (
+            ("live", [base], base, "selected", []),
+            ("live", [base, filtered], base, "selected", []),
+            ("live", [filtered], "", "unavailable_recommended", [base]),
+            ("live", [], "", "unavailable_recommended", []),
+            ("mapped-disk", [base, filtered], "", "not_applicable", []),
+        ):
+            with self.subTest(mode=mode, inventory=inventory):
+                resolution = collection_catalog.resolve_collection_policy(
+                    groups=["persistence-state"], target_mode=mode, available_artifacts=inventory
+                )
+                source = next(row for row in resolution["logical_sources"] if row["logical_id"] == "autoruns")
+                self.assertIn(filtered, source["alternatives"])
+                self.assertEqual((source["selected_artifact"], source["status"]), (selected, status))
+                self.assertEqual(source.get("missing_dependencies", []), missing_dependencies)
+
+    def test_filtered_autoruns_plan_checks_dependency_without_requesting_a_second_collection(self):
+        base = "Windows.Sysinternals.Autoruns"
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        client = collection.ClientRecord(client_id="C.1234", hostname="host01", last_seen="")
+        for inventory, status, missing in (([base, filtered], "ready", []), ([filtered], "failed", [base])):
+            with self.subTest(inventory=inventory):
+                api = mock.Mock()
+                api.query_file.return_value = [{"name": name} for name in inventory]
+                request = collection.build_request(None, [filtered], [])
+                plan = collection.plan_collection(api, "TEST", "host01", request, client=client)
+                self.assertEqual(plan["requested_artifacts"], [filtered])
+                self.assertEqual(plan["expected_spec_arguments"][0]["artifact"], filtered)
+                self.assertFalse(plan["flows_queued"])
+                self.assertEqual(json.loads(api.query_file.call_args.args[1]["Artifacts"]), [base, filtered])
+                preflight = plan["artifact_preflight"]
+                self.assertEqual(preflight["status"], status)
+                self.assertEqual(preflight["available_artifacts"], [filtered])
+                self.assertEqual(preflight["missing_dependencies"], missing)
+                if missing:
+                    with self.assertRaisesRegex(RuntimeError, "missing artifact dependencies: Windows"):
+                        collection.raise_for_missing_server_artifacts(preflight)
+
+    def test_filtered_override_preserves_group_scope_and_request_identity(self):
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        client = collection.ClientRecord(client_id="C.1234", hostname="host01", last_seen="")
+        for scope in (["--bundle", "ir-standard-live"],
+                      ["--collection-group", "persistence-state", "--target-mode", "live"]):
+            with self.subTest(scope=scope):
+                args = ["plan", "--id", "TEST", "--client-id", client.client_id, *scope]
+                default = collection.build_request_from_args(collection.parse_args(args))
+                request = collection.build_request_from_args(collection.parse_args([*args, "--artifact", filtered]))
+                api = mock.Mock()
+                api.query_file.side_effect = lambda _q, env, **kw: [{"name": n} for n in json.loads(env["Artifacts"])]
+                plan = collection.plan_collection(api, "TEST", "host01", request, client=client)
+                expected = [filtered if name == "IG.Windows.Sysinternals.Autoruns" else name
+                            for name in default.requested_artifacts]
+                self.assertEqual(plan["requested_artifacts"], expected)
+                self.assertEqual(plan["artifact_preflight"]["status"], "ready")
+                self.assertFalse(plan["flows_queued"])
+                state = collection.build_state_payload(client, "TEST", request, [])
+                restored = collection.request_from_state(state, [])
+                self.assertEqual(restored.collection_resolution["requested_variant"], filtered)
+                self.assertEqual([s.artifact for s in restored.expected_specs], expected)
+                self.assertEqual(collection.request_id_for_request(restored), plan["request_id"])
+
+    def test_ensure_blocks_unavailable_filtered_override_and_saves_exact_request(self):
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        base = "Windows.Sysinternals.Autoruns"
+        client = collection.ClientRecord(client_id="C.1234", hostname="host01", last_seen="")
+        for missing, expected_field in ((base, "missing_dependencies"), (filtered, "missing_artifacts")):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                collection, "CASE_ROOT", Path(tmp)
+            ):
+                args = collection.parse_args(["ensure", "--id", "TEST", "--client-id", client.client_id,
+                                              "--bundle", "ir-standard-live", "--artifact", filtered])
+                request = collection.build_request_from_args(args)
+                api = mock.Mock()
+                api.query_file.side_effect = lambda _q, env, **kw: [
+                    {"name": n} for n in json.loads(env["Artifacts"]) if n != missing
+                ]
+                with self.assertRaisesRegex(RuntimeError, "preflight failed"):
+                    collection.ensure_collection(api, "TEST", "host01", request, 60, False, client=client)
+                self.assertEqual({c.args[0] for c in api.query_file.call_args_list}, {"list_artifact_availability.vql"})
+                state = collection.read_state(collection.get_state_path("TEST", "host01"))
+                self.assertIn(filtered, state["requested_artifacts"])
+                self.assertNotIn(base, state["requested_artifacts"])
+                self.assertEqual(state["collection_resolution"]["status"], "blocked")
+                self.assertEqual(state["artifact_preflight"][expected_field], [missing])
+
+    def test_policy_rejects_inapplicable_or_mixed_filtered_selector(self):
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        for scope in (
+            ["--collection-group", "identity-state", "--target-mode", "live", "--artifact", filtered],
+            ["--bundle", "ir-standard-disk", "--artifact", filtered],
+            ["--bundle", "ir-standard-live", "--artifact", filtered, "--artifact", "Windows.System.Services"],
+            ["--bundle", "ir-standard-live", "--artifact", filtered, "--supersedes-request-id", "old"],
+        ):
+            with self.subTest(scope=scope), self.assertRaisesRegex(RuntimeError, "not applicable|cannot be combined|artifact-only"):
+                collection.build_request_from_args(collection.parse_args(["plan", "--id", "TEST", "--client-id", "C.1234", *scope]))
 
     def test_bundle_degrades_instead_of_aborting_other_lanes(self):
         resolution = collection_catalog.resolve_collection_policy(

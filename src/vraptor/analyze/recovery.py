@@ -6,13 +6,17 @@ import copy
 import hashlib
 import json
 import re
+import shutil
 import threading
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypeVar
 
-from vraptor.analyze import report_priority
+from vraptor.analyze import line_protocol, report_priority
 from vraptor.common import atomic_io
 from vraptor.common import clock
+from vraptor.common import hashing
 
 FAILED_CHUNK_ENTRY_LIMIT = 500
 WAIVER_REASON_LIMIT = 500
@@ -23,6 +27,7 @@ _CHUNK_POSITION_KEYS = (
 _IDENTITY_PATTERNS = {
     "artifact": r"[A-Za-z0-9_.:/ -]{1,200}",
     "flow_id": r"F\.[A-Za-z0-9]{1,64}",
+    "source_binding": r"[a-f0-9]{64}",
     "hunt_id": r"H\.[A-Za-z0-9]{1,64}",
     "chunk_id": r"(?:[a-z]+(?:-[a-z]+)*-v[0-9]+-)?[0-9a-f]{16,64}",
 }
@@ -71,6 +76,64 @@ def fingerprint(value: Any) -> str:
     ).hexdigest()
 
 
+def copies_source_value(value: Any, narrative: str, *, field: str = "") -> bool:
+    """Check case-folded decision prose against source values, including embedded JSON."""
+    pending = [(field, value)]
+    while pending:
+        name, item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.items())
+        elif isinstance(item, list):
+            pending.extend((name, member) for member in item)
+        elif item is not None:
+            literal = str(item).strip().casefold()
+            if str(name).casefold().lstrip("_") in {"computer", "hostname", "fqdn"}:
+                literal = literal.partition(".")[0]
+            if literal and literal in narrative:
+                return True
+            if isinstance(item, str) and item.lstrip().startswith(("{", "[")):
+                try:
+                    pending.append((name, json.loads(item)))
+                except ValueError:
+                    pass
+                except RecursionError:
+                    return True
+    return False
+
+
+def prose_retainable(prose: Iterable[str], source_values: Iterable[tuple[str, Any]]) -> bool:
+    """Apply the same literal-source check to every adapter's checkpoint prose."""
+    narrative = "\n".join(filter(None, prose)).casefold()
+    return not narrative or not any(
+        copies_source_value(value, narrative, field=field) for field, value in source_values
+    )
+
+
+def worker_decision_retainable(
+    worker: Mapping[str, Any], source_rows: Mapping[str, Mapping[str, Any]], *,
+    provenance: Mapping[str, Mapping[str, Any]] | None = None, exempt_fields: Collection[str] = (),
+) -> bool:
+    """Select worker prose and evidence fields for both streaming and flow decisions."""
+    prose = [
+        *worker.get("limitations", ()), *worker.get("bounded_follow_up", ()),
+        *(item.get("summary", "") for key in ("findings", "relevant_context", "uplift_candidates")
+          for item in worker.get(key, ())),
+        *(item.get("priority_rationale", "") for item in worker.get("findings", ())),
+    ]
+
+    def source_values():
+        for row in (provenance or {}).values():
+            for key in ("hostname", "fqdn", "client_id"):
+                yield key, row.get(key)
+        for row in source_rows.values():
+            for key, value in row.items():
+                identity_field = key in {"_Hostname", "_Fqdn", "_ClientId"}
+                if key not in exempt_fields and (identity_field or not key.startswith("_")):
+                    yield key, value
+
+    return prose_retainable(prose, source_values())
+
+
 def reference_only(value: Any) -> Any:
     if isinstance(value, list):
         return [reference_only(item) for item in value]
@@ -83,7 +146,12 @@ def reference_only(value: Any) -> Any:
     return value
 
 
-def worker_text(worker: dict) -> str:
+def assessment_text(result: dict) -> str:
+    """Recover the validated reasoning protocol, including dismissed references."""
+    return result["assessment_text"]
+
+
+def worker_text(worker: dict, *, allow_unmapped_tactic: bool = False) -> str:
     """Serialize accepted decisions for revalidation against freshly queried rows."""
     lines = ["RESULT\t" + worker["result"]]
     for finding in worker.get("findings", []):
@@ -93,7 +161,7 @@ def worker_text(worker: dict) -> str:
                     "FINDING",
                     finding["id"],
                     finding["confidence"],
-                    ",".join(finding["domains"]),
+                    ",".join(finding["domains"]) or ("-" if allow_unmapped_tactic else ""),
                     finding["summary"],
                 ]
             )
@@ -162,12 +230,13 @@ class ChunkRecovery:
             return copy.deepcopy(item["result"])
         return None
 
-    def accept(self, task: Any, result: dict) -> None:
+    def accept(self, task: Any, result: dict, *, repair: Any = None) -> None:
         compact = reference_only(result)
         self.payload["accepted"][task.task_id] = {
             "input_sha256": fingerprint(task.prompt),
             "result": compact,
             "result_sha256": fingerprint(compact),
+            **({"repair": safe_repair(repair)} if repair else {}),
         }
         atomic_io.write_json_atomic(self.path, self.payload, sort_keys=True)
 
@@ -183,6 +252,163 @@ class ChunkRecovery:
         if isinstance(item, dict) and item.get("input_sha256") == fingerprint(task.prompt):
             return safe_repair(item.get("repair"))
         return {}
+
+
+class ChunkStore:
+    """Store one atomic, input-bound decision per task in the supplied directory."""
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.identity = hashing.sha256_json([directory.parent.name, directory.name], ensure_ascii=False)
+        self.accessed = False
+        self.failed = False
+
+    @classmethod
+    def for_scope(cls, root: Path, scope: dict[str, Any]) -> ChunkStore:
+        """Open a generation under the caller's checkpoint root."""
+        return cls(root / hashing.sha256_json(scope))
+
+    def _checkpoint(self, task: Any) -> ChunkRecovery:
+        self.accessed = True
+        key = task.task_id
+        filename = key if re.fullmatch(r"[a-f0-9]{64}", key) else fingerprint(key)
+        return ChunkRecovery(self.directory / (filename + ".json"), self.identity, reuse=True)
+
+    def get(self, task: Any) -> dict | None:
+        return self._checkpoint(task).get(task)
+
+    def lookup(self, task: Any) -> tuple[dict | None, str]:
+        """Distinguish a fresh slot from a changed input or unreadable receipt."""
+        checkpoint = self._checkpoint(task)
+        item = checkpoint.payload["accepted"].get(task.task_id)
+        if isinstance(item, dict) and item.get("input_sha256") != fingerprint(task.prompt):
+            return None, "changed"
+        decision = checkpoint.get(task)
+        if decision is None:
+            return None, "invalid" if checkpoint.path.exists() else "missing"
+        return decision, ""
+
+    def repair(self, task: Any) -> dict:
+        return self._checkpoint(task).repair(task)
+
+    def accept(self, task: Any, result: dict, *, repair: Any = None) -> None:
+        self._checkpoint(task).accept(task, result, repair=repair)
+
+    def retire(self) -> None:
+        if self.directory.is_dir() and not self.directory.is_symlink():
+            shutil.rmtree(self.directory)
+
+
+class FlowChunkRecovery:
+    """Bind individual host decisions to current source rows and exact rendered inputs."""
+
+    def __init__(
+        self, legacy_path: Path, *, scope: dict, legacy_identity: str, reuse: bool, allow_legacy: bool,
+    ):
+        self.store = ChunkStore(legacy_path.with_suffix("") / fingerprint(scope))
+        self.reuse = reuse
+        self.legacy = (
+            ChunkRecovery(legacy_path, legacy_identity, reuse=True)
+            if reuse and allow_legacy and legacy_path.is_file() else None
+        )
+        self.legacy_hits: set[str] = set()
+        if not reuse:
+            self.store.retire()
+
+    @staticmethod
+    def reset(legacy_path: Path) -> None:
+        ChunkStore(legacy_path.with_suffix("")).retire()
+        legacy_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _bound(task: Any) -> Any:
+        digest = task.metadata["recovery_source_digest"]
+        if not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Invalid source digest on host chunk task")
+        return replace(task, task_id=digest)
+
+    def get(self, task: Any) -> dict | None:
+        if not self.reuse:
+            return None
+        decision = self.store.get(self._bound(task))
+        if decision is None and self.legacy is not None:
+            decision = self.legacy.get(task)
+            if decision is not None:
+                self.legacy_hits.add(task.task_id)
+        return decision
+
+    def accept(self, task: Any, result: dict, *, repair: Any = None) -> None:
+        self.store.accept(self._bound(task), result, repair=repair)
+        self.legacy_hits.discard(task.task_id)
+
+    def repair(self, task: Any) -> dict:
+        if self.legacy is not None and task.task_id in self.legacy_hits:
+            return self.legacy.repair(task)
+        return self.store.repair(self._bound(task))
+
+    def promote_legacy(self, task: Any, result: dict, save: SaveDecision) -> None:
+        if task.task_id in self.legacy_hits:
+            save(result, repair=self.repair(task))
+
+
+class DecisionStore(Protocol):
+    def get(self, task: Any) -> dict | None: ...
+
+    def accept(self, task: Any, result: dict, *, repair: Any = None) -> None: ...
+
+
+T = TypeVar("T")
+R = TypeVar("R")
+
+
+def _restore_chunk(
+    store: DecisionStore | None, task: Any, validate: Callable[[dict], T], *,
+    retain: Callable[[dict], bool] | None = None,
+) -> T | None:
+    """Revalidate a stored decision against current evidence before reuse or migration."""
+    if store is None:
+        return None
+    saved = store.get(task)
+    if saved is None:
+        return None
+    try:
+        if retain is not None and not retain(saved):
+            return None
+        return validate(saved)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, RuntimeError):
+        return None
+
+
+class SaveDecision(Protocol):
+    def __call__(self, decision: dict, *, repair: Any = None) -> bool: ...
+
+
+def review_chunk(
+    store: DecisionStore | None, task: Any, validate: Callable[[dict], T], *,
+    retain: Callable[[dict], bool] | None = None,
+    reuse: Callable[[T], R], submit: Callable[[SaveDecision], R],
+) -> R:
+    """Reuse a valid decision or submit work with its matching checkpoint writer.
+
+    Dispatch is synchronous so an adapter can enqueue work, return an awaitable,
+    or reuse a result immediately without reserving a model worker.
+    """
+    def save(decision: dict, *, repair: Any = None) -> bool:
+        if store is None or (retain is not None and not retain(decision)):
+            return False
+        if repair is None:
+            store.accept(task, decision)
+        else:
+            store.accept(task, decision, repair=repair)
+        return True
+
+    cached = _restore_chunk(store, task, validate, retain=retain)
+    if cached is not None:
+        promote = getattr(store, "promote_legacy", None)
+        if promote is not None:
+            promote(task, cached, save)
+        return reuse(cached)
+    return submit(save)
 
 
 def _non_negative_int(value: Any) -> bool:
@@ -214,16 +440,18 @@ def _safe_diagnostic_value(key: str, value: Any) -> bool:
     """Retain protocol vocabulary and references, never arbitrary model identifiers."""
     from vraptor.analyze.host import ATTACK_TACTICS
 
-    if key == "line":
+    if key in {"line", "field_count", "expected_fields"}:
         return isinstance(value, int) and not isinstance(value, bool) and value >= 0
     if not isinstance(value, str) or len(value) > 100:
         return False
+    if key == "line_class":
+        return value in line_protocol.LINE_CLASSES
     if key in {"code", "reason"}:
         return re.fullmatch(r"[a-z][a-z0-9_]{0,99}", value) is not None
     records = {
         "RESULT", "FINDING", "FINDINGS", "PRIORITY", "EVIDENCE", "CONTEXT",
         "RELEVANT_CONTEXT", "LIMITATION", "LIMITATIONS", "FOLLOW_UP", "UPLIFT",
-        "DISPOSITION", "DISPOSITIONS", "ANSWER", "TEXT", "END",
+        "DISMISS", "DISPOSITION", "DISPOSITIONS", "ANSWER", "TEXT", "END",
     }
     if key == "record":
         return value in records
@@ -255,6 +483,7 @@ def safe_defects(raw_defects: list) -> list[dict]:
             "candidate_id",
             "finding_id",
             "line",
+            "line_class", "field_count", "expected_fields",
             "allowed",
             "received", "missing", "reason",
         ):
@@ -304,6 +533,32 @@ def safe_repair(value: Any) -> dict:
     if causes:
         result["causes"] = causes
     return result
+
+
+def final_failures(checkpoint: dict) -> list[dict]:
+    """Read only host-level failures from a verified request checkpoint."""
+    diagnostics = (checkpoint.get("result") or {}).get("troubleshooting") or {}
+    cache = checkpoint.get("synthesis_cache") or {}
+    failures = cache.get("failed_stages", diagnostics.get("failed_stages"))
+    return [entry for entry in failures or []
+            if entry.get("stage") == "host-synthesis" and entry.get("status") == "failed"]
+
+
+def prior_validation_defects(task, failures: list[dict] | None) -> list[dict]:
+    """Only carry protocol hints across a retry of the exact same failed input."""
+    stage = task.metadata.get("stage")
+    for record in failures or ():
+        if (record.get("task_id") != task.task_id or record.get("stage") != stage
+                or record.get("status") != "failed"
+                or (record.get("inputs") or {}).get("input_sha256") != fingerprint(task.prompt)):
+            continue
+        attempts = record.get("attempt_history") or []
+        if not attempts or attempts[-1].get("category") != "validation_failed":
+            continue
+        # Re-project on read. Old files may contain provider text or obsolete fields.
+        defects = safe_defects([d for d in attempts[-1].get("defects") or [] if isinstance(d, dict)])
+        return [d for d in defects if d.get("code")][:8]
+    return []
 
 
 def task_diagnostics(record: dict) -> dict:
@@ -367,6 +622,8 @@ def task_diagnostics(record: dict) -> dict:
         "coverage": record.get("coverage", {}),
         **({"inputs": inputs} if inputs else {}),
         "attempt_history": attempts,
+        **({"prior_feedback": True} if record.get("prior_feedback") is True else {}),
+        **({"reused": True} if record.get("reused") is True else {}),
         **({"repair": repair} if repair else {}),
         **({"omitted_attempt_count": len(history) - 7} if len(history) > 7 else {}),
         "action": (
@@ -385,7 +642,7 @@ class FailedChunkLedger:
     marks one waived.
     """
 
-    def __init__(self, path: Path, scope: dict[str, str]):
+    def __init__(self, path: Path, scope: dict[str, str], *, legacy_scope: dict[str, str] | None = None):
         self.path = path
         self.payload: dict[str, Any] = {
             "schema_version": 1,
@@ -399,10 +656,10 @@ class FailedChunkLedger:
                 saved = json.loads(path.read_text(encoding="utf-8"))
                 if (
                     saved.get("schema_version") == 1
-                    and saved.get("scope") == self.payload["scope"]
+                    and (saved.get("scope") == scope or (legacy_scope is not None and saved.get("scope") == legacy_scope))
                     and isinstance(saved.get("chunks"), dict)
                 ):
-                    self.payload = saved
+                    self.payload = {**saved, "scope": dict(scope)}
             except (OSError, ValueError, AttributeError):
                 pass
 
@@ -458,8 +715,9 @@ class FailedChunkLedger:
                 {**dict(diagnostics.get("coverage") or {}), **dict(diagnostics.get("inputs") or {})}
             )
             decision = dict(prior.get("decision") or {})
-            if prior.get("status") == "waived" and decision.get("input_sha256") != inputs.get(
-                "input_sha256"
+            if prior.get("status") == "waived" and (
+                decision.get("input_sha256") != inputs.get("input_sha256")
+                or (prior.get("source_binding") and prior["source_binding"] != identity.get("source_binding"))
             ):
                 # A waived chunk is sent again only after its rendered input changed.
                 decision["lapsed_at"] = now
@@ -557,13 +815,30 @@ class FailedChunkLedger:
             }
             self._save()
 
-    def waiver(self, key: str, input_sha256: str) -> str | None:
-        """Return the waiver reason while the chunk's rendered input is unchanged."""
-        entry = self.payload["chunks"].get(key) or {}
-        decision = dict(entry.get("decision") or {})
-        if entry.get("status") == "waived" and decision.get("input_sha256") == input_sha256:
-            return str(decision.get("reason") or "")
-        return None
+    def waiver(self, key: str, input_sha256: str, *, source_binding: str = "") -> str | None:
+        """Carry a waiver only across the same input and bound evidence."""
+        with self._lock:
+            entries = self.payload["chunks"]
+            entry = entries.get(key) or {}
+            if entry.get("status") != "waived" and source_binding:
+                matches = [
+                    (prior_key, old) for prior_key, old in entries.items()
+                    if old.get("status") == "waived" and old.get("source_binding") == source_binding
+                    and (old.get("decision") or {}).get("input_sha256") == input_sha256
+                ]
+                if len(matches) == 1:
+                    prior_key, old = matches[0]
+                    entry = {**copy.deepcopy(old), "task_id": key.rsplit(":", 1)[-1],
+                             "prior_key": prior_key}
+                    entries[key] = entry
+                    old.update(status="superseded", superseded_at=clock.now_utc())
+                    self._prune()
+                    self._save()
+            decision = entry.get("decision") or {}
+            if (entry.get("status") == "waived" and decision.get("input_sha256") == input_sha256
+                    and (not entry.get("source_binding") or entry["source_binding"] == source_binding)):
+                return str(decision.get("reason") or "")
+            return None
 
     def revoke_waivers(self) -> None:
         with self._lock:

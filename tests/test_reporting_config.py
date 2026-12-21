@@ -352,7 +352,7 @@ def test_publication_budgets_reserve_minimum_navigation(field):
 @pytest.mark.parametrize("command", [
     ["analyze"], ["summarize"], ["analysis-results"], ["reports", "render"],
     ["collect", "analyze"], ["hunt", "analyze"], ["hunt", "run"],
-    ["hunt", "analyze-saved"],
+    ["hunt", "analyze-saved"], ["investigate", "act"],
 ])
 def test_supported_report_routes_resolve_saved_policy_without_overrides(tmp_path, monkeypatch, command):
     path = document(tmp_path, {"reporting": {"detailed_findings": 7}})

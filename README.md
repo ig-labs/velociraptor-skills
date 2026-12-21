@@ -226,6 +226,19 @@ Velociraptor/KAPE ZIP exports. See [analysis recovery](docs/reference/analysis-r
 The skills now document a [DetectRaptor prerequisite check](docs/reference/detectraptor-bootstrap.md);
 this is an operator workflow, not an automatic CLI import hook.
 
+New analyses use split triage and assessment: the `high-volume` route flags
+evidence and the `reasoning` route reviews the flags and assigns priority.
+Bind those routes, `synthesis` and the optional `planner` to saved AI profiles
+in the analyst TOML or with `--route-profile ROUTE=PROFILE`; unbound stages use
+the selected profile. See [analysis route profiles](docs/model-execution.md#analysis-route-profiles).
+`vraptor investigate run` drives a bounded investigation of a client or hunt,
+with `--json` for agents or `--chat` for an operator console. The Deep Agents
+planner needs the optional `vraptor[deepagents]` extra; see the
+[investigation run contract](docs/contracts/investigation-run.md).
+Linux hosts and mapped Linux disks use inventory-validated plans from
+`artifacts linux-plan`; see [Linux host analysis](skills/velociraptor-host-analysis/references/linux-host-analysis.md).
+`reports recovery` and `reports hunts` inspect saved review and hunt coverage offline.
+
 ## Repository synchronization
 
 Managed files are maintained upstream in `ai_skills` and imported with

@@ -1,40 +1,36 @@
 ---
 name: velociraptor-hunting
-description: Velociraptor cross-host hunt workflow for Windows, Linux, and macOS. Discover, classify, create, or safely reuse hunts, run grouped or targeted Windows hunts, retry missing clients, analyze live results, review DetectRaptor, correlate artifacts, extract evidence only on request, analyze explicit snapshots or saved exports, and verify operator-requested stops while Velociraptor remains authoritative. Review candidate Autoruns CSVs offline and prepare approved GoldenDB updates. For one endpoint use velociraptor-host-analysis; to choose artifacts use velociraptor-artifact-selection.
+description: Velociraptor cross-host hunt workflow for Windows, Linux, and macOS. Discover, classify, create, or safely reuse hunts, run grouped Windows and live Linux hunts, retry missing clients, analyze live results, review DetectRaptor, correlate artifacts, extract evidence only on request, analyze explicit snapshots or saved exports, and verify operator-requested stops while Velociraptor remains authoritative. Review candidate Autoruns CSVs offline and prepare approved GoldenDB updates. For one endpoint use velociraptor-host-analysis; to choose artifacts use velociraptor-artifact-selection.
 ---
 
 # Velociraptor Hunting
 
+Use [`vraptor investigate run`](../../docs/contracts/investigation-run.md#deep-agents-cli)
+with an exact hunt ID or saved run ID (Deep Agents, `planner` route).
+Use `--json` unattended. Relay questions to the operator, who alone grants authority.
+`--auto` and console `/retry` apply only to clients.
+Run `utils/link-codex-agents.sh --check` offline, then verify role availability in the case session. Keep one analyzer per hunt.
+
 ## Prefer existing hunt evidence
 
-Always prefer reviewing suitable existing hunts before proposing new collection,
-including when the user gives a question or artifact rather than a hunt ID. Reuse
-the known inventory or discover existing hunts read-only, check their case, target,
-artifact/parameter, time and result coverage, then use the analysis branch below.
-A compatible multi-artifact hunt can satisfy a narrower question. Review available
-results even when the hunt is stopped or some flows failed; state the coverage gaps.
+Use [native views](references/windows-hunt-orchestration.md#native-hunt-views) first for status, rosters and flags. Avoid ad hoc Python or jq parsing. Identify any missing field.
 
-Only consider new collection when existing evidence cannot answer the requested
-scope/freshness or the user explicitly requests fresh collection. Explain the
-specific gap and retain collection authorization requirements. A missing local
-baseline, stopped state, or absent prior analysis alone does not justify a new
-hunt. Different-case/template evidence remains outside the current case unless
-the user explicitly selects it for review.
+Search case hunts by question or artifact first. Check target, parameters,
+time and rows. A subset may suffice. Report stopped or partial coverage.
+
+Before collection, check `hunt native check` → `evidence_overlap`, explain
+coverage or freshness gaps and get approval. A missing local baseline alone
+is insufficient. Explicitly select other-case or template evidence.
 
 ## Analyze an existing hunt
 
-For requests such as "run analysis on H.ID", use this branch directly. The named
-hunt is the evidence scope; collection discovery, `check`/`ensure`, and a separate
-native `status` call are not prerequisites. The analysis command performs live
-metadata and flow-status preflight itself, including for hunts without local
-collection state. It reviews exposed results from RUNNING or STOPPED hunts.
+For H.ID, review RUNNING or STOPPED results. Check live metadata and flow
+status even without local state.
 
-1. Reuse the session's verified server profile, case root, investigation ID,
-   readiness and analyst setup. If they are missing, resolve them from saved
-   engagement/configuration; ask only for an unresolved connection or scope.
-   Apply the server prerequisite below, reusing a successful session check.
-2. Run one existing-evidence analysis. Replace the example values with the exact
-   saved context; `--case-root` is the parent of the investigation directory:
+1. Reuse verified server profile, case root, investigation ID, same-server
+   readiness and analyst settings. Ask only for connection or scope gaps
+   left after checking saved settings.
+2. Analyze existing evidence once. `--case-root` is the case folder's parent.
 
    ```bash
    vraptor analyze --hunt H.EXAMPLE --id IR1234 --case-root ~/cases \
@@ -43,9 +39,10 @@ collection state. It reviews exposed results from RUNNING or STOPPED hunts.
 
    Omit `--artifact` to review the hunt's declared artifacts. Preserve requested
    artifact/time filters and saved task policy; do not invent new bounds or model
-   overrides. General Autoruns review needs `--profile autoruns` plus one exact
+   overrides. Windows Autoruns review needs `--profile autoruns` plus one exact
    Autoruns `--artifact`; use its specialized reference below for mixed hunts.
-   Keep default text/progress output and monitor this invocation until terminal.
+   Monitor to completion. Report changed findings, coverage, failures or decisions.
+   Answer status requests from the latest observation.
 3. Review `analysis-hunt.md`. For standard streaming results, retrieve retained
    candidates without inference (specialized Autoruns/stack review uses its native
    report and classification state):
@@ -55,27 +52,32 @@ collection state. It reviews exposed results from RUNNING or STOPPED hunts.
      ~/cases/IR1234/hunts/H.EXAMPLE/analysis/hunt-analysis-state.json --limit 25
    ```
 
-   Continue using the returned next offset until the selected candidates are
-   covered. Correlate findings and evidence, make the bounded enrichment decision,
+   Page through the selected candidates using the returned next offset. Correlate findings and evidence, make the bounded enrichment decision,
    then save `hunts/<hunt-id>/assessment-hunt.md` under the case directory using
    the [caller assessment contract](../../docs/reference/analysis-synthesis.md#caller-assessment-files).
-   Report result-review coverage separately from target execution; missing target
-   baselines mean `not_assessed`, not blocked result review. A running hunt remains
-   a point-in-time review. Caller assessment does not require another analysis run.
+   Label counts by hunt ID and scope (target roster, native counters or filtered artifact).
+   Without a baseline, target execution is `not_assessed`. Keep result review separate.
+   Use [triage criteria](references/task-intent-and-output.md#coverage-and-triage-candidates).
+   Caller assessment does not require another analysis run.
 
-These commands cover the ordinary request without help discovery. Read the
-[existing-hunt reference](references/existing-hunt-analysis.md) only for saved
-review versus refresh, paging, specialized results, or a concrete failure, and
-source-specific help only for an undocumented option or installed-version
-mismatch. The collection and advanced-review sections below are conditional.
+If synthesis fails, use the checkpoint's recovery command. See
+[existing hunts](references/existing-hunt-analysis.md) for refresh, paging
+and specialized results. Check installed help for version differences.
+
+For a failed-assessments-only request on an exhausted streaming hunt, check the
+[archived run and exact failed chunk IDs](../../docs/reference/analysis-synthesis.md#recover-failed-hunt-assessments)
+with `reassess failed-chunks`. Keep the original scope and run separate synthesis
+on the joined candidates. A failed check leaves the request partial. Never expand
+that request into a full rerun.
 
 **Server prerequisite:** complete the [DetectRaptor bootstrap](../../docs/reference/detectraptor-bootstrap.md) for each new local or connected live/remote server before server work; a failed import blocks the workflow.
 
-Existing-evidence analysis uses `vraptor analyze`; collection, retries and
-GoldenDB uploads remain explicit. See the [shared CLI contract](../../docs/contracts/cli.md).
-`--synthesis full` is the default. Add `--synthesis none` only when preliminary-only
-analysis or caller-only final review is requested; classification still runs and
-the caller reviews its candidates. `--skip-ai` disables all model calls for
+Use `vraptor analyze` for existing evidence. Collection, retries and GoldenDB uploads
+remain explicit. See the [shared CLI contract](../../docs/contracts/cli.md).
+`--synthesis full` is the default. Use `--synthesis none` only for preliminary-only
+or caller-only review. Use `vraptor summarize --checkpoint PATH` for later synthesis.
+Verify final review before calling a multi-input hunt complete.
+`--skip-ai` disables all model calls for
 deterministic preparation without an AI assessment; follow the
 [shared output and status contract](../../docs/reference/analysis-skip-ai.md) and see the
 [synthesis contract](../../docs/reference/analysis-synthesis.md) for saved-summary execution and
@@ -85,14 +87,17 @@ Use `--debug-chunk-prompts 0` for every rendered part across selected hunts,
 including DetectRaptor and Autoruns, with responses and retries. A positive N
 captures the first N parts. The flag alone captures one.
 For a cached Autoruns profile add `--fresh-autoruns-review` to preserve saved hunt
-files. For provider errors and local input limits, see [`--debug` diagnostics](../../docs/reference/chunk-prompt-debug.md).
+files. `--debug` is metadata-only. See [prompt exports and failed evidence](../../docs/reference/chunk-prompt-debug.md).
 
-**AI analyst settings:** inspect with `vraptor ai config` and `vraptor ai doctor`; run-only overrides include `--model`, `--reasoning-effort`, `--execution-profile`, `--ai-config-file`, `--max-input-tokens` and `--max-output-tokens` ([full list](../../docs/model-execution.md#analysis-model-overrides)). Setup: [AI analyst configuration](../velociraptor-engagement-setup/references/configuration.md#ai-analyst-configuration). Budgets and execution: [model execution](../../docs/model-execution.md).
+New analyses default to `triage-assessment`. Reasoning assigns priority.
+Unbound routes use the selected profile. Check `vraptor ai config`.
+Override with `--route-profile ROUTE=PROFILE`.
+[Capture batches](../../docs/reference/analysis-synthesis.md#capture-triage-batches-for-shadow-review) or [reassess groups](../../docs/reference/analysis-synthesis.md#reassess-selected-flagged-items).
+See [budgets](../../docs/model-execution.md#analysis-model-overrides)
+and [setup](../velociraptor-engagement-setup/references/configuration.md#ai-analyst-configuration).
 
-Use native Velociraptor hunts for cross-host questions. This skill owns their
-discovery, lifecycle, live analysis, explicit extraction, and saved review. Use
-`velociraptor-artifact-selection` when the artifact, parameters, or safe pivots
-are unknown. Use `velociraptor-host-analysis` for one-machine deep dives.
+Use `velociraptor-artifact-selection` for unknown artifacts, parameters or
+pivots, and `velociraptor-host-analysis` for one endpoint.
 
 Follow the shared [Velociraptor operation authorization policy](../../docs/reference/velociraptor-operation-authorization.md)
 and use the shared [server-profile and engagement context](../../docs/reference/velociraptor-engagement-context.md).
@@ -101,12 +106,21 @@ to every material result before final publication. Read the
 [analysis reduction contract](../../docs/reference/analysis-reduction-contract.md) before custom
 reduction, filtering, or closure decisions.
 
+## Linux hunt groups
+
+Use [Linux hunt groups](../../docs/reference/velociraptor-hunt-flow-analysis.md#linux-hunt-groups)
+for `linux-triage`, `linux-authentication` or `linux-persistence`.
+`--linux-live-label` requires a controlled label reserved for live Linux clients,
+including future members. Use `hunt monitor --group GROUP --initial-review`
+for initial and incremental review. Linux Autoruns is live-only.
+`Custom.Linux.Disk.*` requires a verified single-client disk plan.
+
 ## Autoruns and GoldenDB
 
-General Autoruns hunt AI review (`--profile autoruns`, one hunt, one exact
-Autoruns `--artifact`) needs a schema-10 GoldenDB (schema 9 remains readable);
-`hunt run --profile autoruns` selects the collector and output directories are
-created automatically. Follow the
+Windows Autoruns hunt AI review (`--profile autoruns`, one hunt, one exact
+Autoruns `--artifact`) needs a schema-10 GoldenDB (schema 9 remains readable).
+Use `hunt run --profile autoruns --artifact Windows.Sysinternals.Autoruns.Filtered`
+for filtered collection. Output paths are automatic. See the
 [dedup AI and regex-only GoldenDB workflow](references/windows-persistence-autoruns.md#dedup-ai-review-and-regex-only-goldendb).
 The retired `autoruns_test` and `autoruns_dedup` profile names are rejected. For
 mixed hunts, select other artifacts separately. For focused stack count changes,
@@ -134,15 +148,21 @@ follow [goldendb-maintenance.md](references/goldendb-maintenance.md):
 - Select exact incident/hunt intent or declared assessment discovery before scoping work; apply [task-intent and output policy](references/task-intent-and-output.md). Velociraptor server hunt state, flows, and result rows are authoritative.
 - Before creating anything, enumerate every server hunt containing all requested artifacts. Artifact matching is case-insensitive and a request may be a subset of an existing multi-artifact bundle.
 - Classify candidates as exact current case, generic template, different-IR template, or unrelated. Engagement identifiers and IR labels compare case-insensitively.
-- For collection scheduling, reuse only an exact current-case candidate with compatible requested artifact parameters and target scope. For evidence review, prefer existing in-scope results and disclose their coverage. A compatible multi-artifact bundle may satisfy a smaller request; do not create a duplicate single-artifact hunt.
+- Reuse only exact current-case hunts with matching parameters and scope. Prefer compatible multi-artifact hunts over duplicate single-artifact hunts. Disclose coverage.
 - Calculate canonical run identity from source mode, artifact, effective parameters, timeout, OS or label scope, and available source-version data.
-- For collection scheduling, rank exact matches as terminal success,
-  in-flight/paused, then failed/cancelled/stopped/unknown; reuse only the first
-  two classes as collection runs. This does not exclude available evidence from
-  the other states from review or require `--force-run` to analyze it.
-- Generic and different-IR candidates are templates only. Return their complete
-  artifact set and parameters, never treat their results as current-case evidence,
-  and never activate, retarget, clone, stop, or mutate them automatically.
+- Parameterized hunts validate the server start request and compiled collector
+  before activation. Standard server-generated Boolean coercions do not change
+  the requested values. Directly invoked embedded client dependencies and
+  the native empty exclusion list are supported. Verify the full native
+  request and positive scope of a held hunt before recovery. Avoid creating
+  a duplicate. See [parameter binding](../../docs/reference/velociraptor-hunt-flow-analysis.md#parameter-binding-and-validation).
+- A missing flow index on a verified, never-started paused hunt is reported as an
+  inference, not result or target coverage. All validation still applies; see
+  [paused hunt recovery](../../docs/reference/velociraptor-hunt-flow-analysis.md#paused-hunt-with-no-flow-index).
+- Prefer successful terminal matches, then active or paused ones.
+  Stopped and failed hunts remain reviewable without `--force-run`.
+- For generic or other-IR templates, report all artifacts and parameters.
+  Never reuse their results or change their state automatically.
 - Require explicit `--authorize-template-create` after template review before
   creating a separate current-case hunt. Require `--force-run` before bypassing
   an exact prior current-case hunt. Record both decisions.
@@ -152,12 +172,10 @@ follow [goldendb-maintenance.md](references/goldendb-maintenance.md):
 - Query live results with bounded server-side VQL. Keep ordinary returned rows
   in process memory.
 - Persist compact state, filters, decisions, summaries, complete required
-  aggregates, and exact suspicious drill-down evidence only.
-- Treat `analysis-hunt.md` as generated analysis memory, not a hand-maintained
-  report. Persist analyst findings, bounded review coverage, source watermarks
-  or query hashes, limitations, and case-note references in
-  `analysis/hunt-analysis-state.json` before regenerating it. Attach available host,
-  identity, session, process, file, network, and time context to the finding it explains; do not emit a disconnected enrichment catalogue.
+  aggregates, suspicious drill-down evidence and P2 flagged items.
+- Regenerate `analysis-hunt.md` from `analysis/hunt-analysis-state.json`.
+  Save findings, coverage, watermarks or query hashes, limitations and note
+  references first. Attach context to the finding it explains.
 - Treat snapshot, CSV export, and JSONL download as explicit evidence
   extraction. Never extract only to simplify implementation.
 - Never stage prompts, API responses, review rows, decisions, databases, or
@@ -167,11 +185,12 @@ follow [goldendb-maintenance.md](references/goldendb-maintenance.md):
 
 Targeting and case rules:
 
-- `--target windows|linux|macos` scopes by OS when no include label is set.
+- `--target windows|linux` scopes by OS without include labels; use labels
+  for macOS.
 - `--include-label` or `--host-label` takes precedence over OS.
-- `--exclude-label` may be combined with either form.
+- `--exclude-label` narrows only a label-scoped hunt.
 - No OS or include label means all eligible clients.
-- Case-aware commands use `--server-profile` for the Velociraptor deployment and `--engagement-id` for local storage. If the engagement id is omitted, it falls back to the server profile. Labels remain explicit and independent.
+- `--engagement-id` selects local storage and defaults to `--server-profile`. Labels are independent.
 
 ## Collection lifecycle and advanced review
 
@@ -204,23 +223,20 @@ manual review-memory publication apply only when those operations are needed.
    artifacts stream every row Velociraptor exposes, including rows already
    available from open flows, through token-bounded transient chunks; see
    [acquisition and transport sizing](references/live-analysis.md#acquisition-and-transport-sizing).
-   Default stdout is bounded text with `chat_summary`. Keep text output for
-   interactive and operator-initiated runs. Use `--format json` only when an
-   explicit downstream integration will parse the structured response; do not
-   select JSON merely for agent convenience.
-8. Rerun the same full command to rebuild from Velociraptor, or pass `--update`
-   after a successful full analysis to merge flows completed since the persisted
-   server cutoff. The cursor advances only after accepted analysis publication
-   (validated synthesis in `full`, validated preliminary candidates in `none`):
-   either a fully validated result or the grounded deterministic
-   `complete_with_failures` fallback, which retains partial coverage. A failed
-   chunk or hard synthesis failure leaves the prior checkpoint and cursor
-   unchanged.
-9. Keep live analysis in streaming mode. Use `--analysis-mode stack` when the
-   question requires prevalence or structured reduction; stacking changes the
-   server-side reduction, not the streamed execution model. Only flagged groups
-   become drill-down items, requeried for impacted machines and original rows
-   before a second AI assessment. Declared Autoruns workflows select
+   Use text with `chat_summary` for operators and `--format json` for integrations.
+8. Rerun to rebuild from Velociraptor. After a successful full run, `--update`
+   merges flows completed since the saved cutoff. Publishing validated synthesis
+   (`full`), preliminary candidates (`none`) or a grounded `complete_with_failures`
+   fallback advances the cursor. Failed chunks or hard synthesis failures preserve
+   the checkpoint and cursor. Retries revalidate decisions against current rows.
+   Separate endpoint completion from scoped rows and chunks reviewed.
+   `--synthesis none` leaves final review `not_requested`.
+   See [recovery](../../docs/reference/analysis-recovery.md) and
+   [`hunt monitor`](../../docs/reference/velociraptor-hunt-flow-analysis.md#monitor-existing-hunts) for multiple hunts.
+9. Live analysis streams results. Use `--analysis-mode stack` for server-side
+   prevalence or structured reduction. Only flagged groups are requeried for
+   impacted machines and original rows before a second AI assessment.
+   Declared Autoruns workflows select
    their specialized streaming stacks automatically; indicators, filters, and
    decisions require explicit stacking. Without a curated signature the runtime
    derives a validated ephemeral rare-first stack; never update
@@ -312,9 +328,9 @@ vraptor hunt native ensure --investigation-id IR1234 --target linux \
   --artifact Linux.Sys.Users
 ```
 
-Use native `check`/`ensure` for Linux or macOS and for one-off expert scopes.
-Use `--activate-paused` to resume an exact paused hunt. Use `--force-run` to
-intentionally create a new exact run.
+For a paused ID, [preview the whole saved bundle](references/windows-hunt-orchestration.md#resume-a-saved-hunt)
+with `vraptor hunt resume --hunt-id H.ID` before approved activation.
+`--activate-paused` is reuse-only. Reconcile every ID after errors.
 
 ### Status and Live Analysis
 
@@ -330,7 +346,8 @@ authoritative `hunt_results()`; `--update` resumes from the last successfully
 published server cutoff, except detection-partitioned EVTX analysis, which
 rejects `--update` and requires a full rerun. Strict `--time-after`/`--time-before`
 bounds and repeatable logical `--time-field` roles filter server-side before
-transport; bounded hunts require stream mode. The verified matrix, default
+transport. Use the `event` role for EVTX. Bounded hunts require stream mode.
+The verified matrix, default
 mappings and source-specific roles are in
 [analysis-time-filter-support.md](references/analysis-time-filter-support.md).
 Bounded mixed-artifact runs persist exact expressions and `complete`, `partial`,
@@ -351,20 +368,9 @@ vraptor hunt analyze --id IR1234 --hunt-id H.1234 --analysis-mode stack \
   --filter-reference /path/to/hunt-filters.json
 ```
 
-### Optional Query Timeout
-
-Live `hunt analyze` accepts `--query-timeout-seconds N`. The default `0` adds
-no timeout ceiling. A positive integer caps each API query, including inventory,
-accounting, stacks and original-row drill-downs; shorter internal timeouts still
-win. It is not an overall command, AI, or collection timeout, and streamed
-queries include time paused for downstream analysis capacity. The option is
-rejected with `--snapshot`. See the
+Live `hunt analyze --query-timeout-seconds N` caps each API query including
+streaming waits. Default 0 preserves internal deadlines. See the
 [query deadline contract](../../docs/reference/velociraptor-logging.md#optional-live-analysis-query-deadline).
-
-```bash
-vraptor hunt analyze --id IR1234 --hunt-id H.1234 --profile autoruns \
-  --artifact IG.Windows.Sysinternals.Autoruns --query-timeout-seconds 1800
-```
 
 ### Missing-Client Retry
 
@@ -398,8 +404,7 @@ vraptor hunt native stop --investigation-id IR1234 --hunt-id H.1234
 
 ## DetectRaptor Requirements
 
-Use the [fleet adapter](references/detectraptor-analysis.md) (recovery lanes,
-concurrency, progressive publication, and report consolidation) and the shared
+Use the [fleet adapter](references/detectraptor-analysis.md) and the
 [DetectRaptor contract](../../docs/reference/detectraptor-analysis-contract.md).
 DetectRaptor defaults to stream-only review: use accounted streaming rather than
 generic stack analysis, and do not sample, generate filters, or apply
@@ -410,6 +415,9 @@ candidates to `analysis/detectraptor_whitelist_candidates.csv`, never generated
 ignore rules. Follow machine-validated priority, use prevalence only as context,
 retrieve exact host rows, perform cross-artifact correlation, and require
 fleet/replay validation for reusable rule-uplift proposals.
+
+Before replay, inspect `vraptor reports hunts --id CASE --case-root PATH` offline.
+Revalidate compatible decisions. Use `--check --require-audit` for required independent review.
 
 ## Persistence and Output Contract
 
@@ -472,11 +480,10 @@ Autoruns focused and GoldenDB outputs are defined in
 - In `ad_hoc_review`, accept the selected Velociraptor hunt as authoritative,
   mark target execution `not_assessed`, and allow complete result-set review.
   Do not translate result-set completion into a claim about nonresponding hosts.
-- At most 1,000 raw/direct/sample/drill-down rows are returned per pass.
-  Automated generic stacking reviews the complete aggregate stream without a
-  source-group cap and retains at most 100 flagged drill-down items. Manual or
-  specialized fallback queues remain bounded by their configured group and
-  200,000-token ceilings.
+- A pass returns up to 1,000 raw/direct/sample/drill-down rows. Generic stacks
+  review all aggregates. Split review assesses up to `--max-stack-groups` flags
+  per pass. Legacy retains up to 100. Manual and specialized queues keep their
+  configured group and 200,000-token limits.
 - Known-bad matches remain visible through approved suppressions.
 - Detection names define analyst scope; suppress the profile-approved
   evidence-bearing field, not the detection name.

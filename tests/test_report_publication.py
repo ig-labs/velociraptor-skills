@@ -160,6 +160,82 @@ def test_hunt_candidates_rerender_without_host_or_provider_state(tmp_path):
     assert payload["model_calls"] == 0
 
 
+def _hunt_checkpoint_with_status(tmp_path):
+    hunt = tmp_path / "H.test"
+    analysis = hunt / "analysis"
+    analysis.mkdir(parents=True)
+    accepted = result()
+    path = analysis / "hunt-analysis-state.json"
+    path.write_text(json.dumps({
+        "scope_id": hunt.name, "question": "Assess", "inventory": {"completed_client_count": 1,
+        "server_hunt_stats": {"total_clients_scheduled": 22, "total_finished_clients": 22}},
+        "checkpoint": {"accepted_result": accepted, "accepted_fingerprint": synthesis.fingerprint(accepted)},
+    }))
+    captured = "2025-01-01T00:00:00Z"
+    shared = {"hunt_id": hunt.name, "investigation_id": "training"}
+    (hunt / "baseline-targets.json").write_text(json.dumps({
+        **shared, "captured_at": captured, "target_count": 2,
+        "targets": [{"client_id": "C.one"}, {"client_id": "C.two", "hostname": "host-two"}],
+    }))
+    status = {**shared, "baseline_scope_available": True, "baseline_scope_captured_at": captured,
+              "baseline_target_count": 2, "updated_at": "2025-01-02T00:00:00Z", "flow_count": 1,
+              "flows_sample": [{"ClientId": "C.one", "FlowId": "F.one", "Flow": {"state": "FINISHED"}}]}
+    status_path = hunt / "state.json"
+    status_path.write_text(json.dumps(status))
+    return path, status_path, status
+
+
+def test_saved_hunt_status_participates_in_derived_report_identity(tmp_path):
+    path, status_path, status = _hunt_checkpoint_with_status(tmp_path)
+    first = report_command.render_checkpoint(path)
+    first_text = Path(first["report"]).read_text()
+    assert "22 clients scheduled, 22 finished" in first_text
+    assert "Distinct hosts with a successful flow: 1" in first_text
+    assert "2025-01-02T00:00:00Z" in first_text
+    assert "host-two (C.two)" in first_text
+    expected = {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in (status_path, status_path.with_name("baseline-targets.json"))}
+    assert json.loads(Path(first["manifest"]).read_text())["hunt_status_sources"] == expected
+    assert first["report"] == report_command.render_checkpoint(path)["report"]
+    status["flows_sample"].append({"ClientId": "C.two", "FlowId": "F.two", "Flow": {"state": "FINISHED"}})
+    status.update(updated_at="2025-01-03T00:00:00Z", flow_count=2)
+    status_path.write_text(json.dumps(status))
+    second = report_command.render_checkpoint(path)
+    assert second["report"] != first["report"]
+    assert Path(first["report"]).read_text() == first_text
+    assert "2 successfully completed" in Path(second["report"]).read_text()
+
+
+def test_saved_hunt_status_changed_during_render_prevents_publication(tmp_path, monkeypatch):
+    path, status_path, status = _hunt_checkpoint_with_status(tmp_path)
+    render = report_command.render_saved_report
+
+    def change_status(*args, **kwargs):
+        status["updated_at"] = "2025-01-03T00:00:00Z"
+        status_path.write_text(json.dumps(status))
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(report_command, "render_saved_report", change_status)
+    with pytest.raises(RuntimeError, match="status or baseline changed"):
+        report_command.render_checkpoint(path)
+    assert not (path.parent / "rendered-reports").exists()
+
+
+def test_hunt_report_prefers_verified_checkpoint_inventory(tmp_path, monkeypatch):
+    path, _, _ = _hunt_checkpoint_with_status(tmp_path)
+    state = json.loads(path.read_text())
+    state["inventory"]["host_execution"] = {
+        "denominator_basis": "baseline_targets", "target_count": 25, "completed_count": 23,
+        "responded_count": 24, "open_count": 1, "no_observed_flow_count": 1,
+    }
+    path.write_text(json.dumps(state))
+    monkeypatch.setattr(report_command, "render_saved_execution", lambda *a, **kw: pytest.fail("unexpected status read"))
+    payload = report_command.render_checkpoint(path)
+    text = Path(payload["report"]).read_text()
+    assert "25 baseline targets" in text and "23 successfully completed" in text
+    assert "hunt_status_sources" not in json.loads(Path(payload["manifest"]).read_text())
+
+
 def test_failed_hunt_update_rerenders_current_partial_candidates_not_previous_review(tmp_path):
     partial = result()
     partial.update(artifact="hunt-evidence", review_status="not_requested")

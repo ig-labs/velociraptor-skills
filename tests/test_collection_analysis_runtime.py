@@ -7,6 +7,8 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from vraptor.analyze import limits as analysis_limits
 from vraptor.common import token_budget
 from vraptor.agent.config import ResolvedAgentExecution
@@ -853,6 +855,7 @@ class CollectionAnalysisRuntimeTest(unittest.TestCase):
             "unknown_due_to_coverage",
         )
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_parallel_direct_artifacts_then_one_host_synthesis(self):
         plan, chunks = self.build(
             artifact_count=2,
@@ -909,6 +912,7 @@ class CollectionAnalysisRuntimeTest(unittest.TestCase):
         self.assertEqual(run["status"], "failed")
         self.assertEqual(run["host_result"]["final_review"]["status"], "failed")
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_partial_collection_evidence_cannot_close_as_complete(self):
         source = payload(1, 2)
         source["artifact_flows"][0]["flow_state"] = "ERROR"
@@ -976,6 +980,7 @@ class CollectionAnalysisRuntimeTest(unittest.TestCase):
         self.assertEqual(run["status"], "failed")
         self.assertEqual(run["tasks"][0]["attempts"], 1)
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_chunked_artifact_retries_invalid_chunk_then_synthesizes_once(self):
         rows = [
             {"When": f"2026-08-10T00:{index:02d}:00Z", "Command": "x " * 80}
@@ -1014,6 +1019,7 @@ class CollectionAnalysisRuntimeTest(unittest.TestCase):
         self.assertEqual(stages.count("host-synthesis"), 1)
         self.assertEqual(run["status"], "complete")
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_artifact_synthesis_over_limit_preserves_all_accepted_chunks(self):
         rows = [
             {"When": f"2026-08-10T00:{index:02d}:00Z", "Command": "x " * 80}
@@ -1139,6 +1145,35 @@ class CollectionAnalysisRuntimeTest(unittest.TestCase):
         )
         self.assertEqual(synthesis_record["attempts"], 0)
 
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_each_synthesis_stage_preflights_its_own_budget(self):
+        rows = [{"When": "2026-01-01", "Command": "x " * 80}] * 4
+        plan, chunks = self.build(artifact_count=1, rows=rows, limit=150)
+        self.assertGreater(plan["chunk_count"], 1)
+        small = replace(TEST_LIMITS, maximum_input_tokens=20, maximum_evidence_tokens_per_item=10,
+                        instruction_reserve_tokens=3, prior_context_reserve_tokens=3, safety_reserve_tokens=3)
+        for small_route, blocked_stage, allowed_stage in (
+            ("reasoning", "artifact-synthesis", "host-synthesis"),
+            ("synthesis", "host-synthesis", "artifact-synthesis"),
+        ):
+            with self.subTest(small_route=small_route):
+                by_route = dict.fromkeys(analysis_limits.ANALYSIS_ROUTES, TEST_LIMITS)
+                by_route[small_route] = small
+                working = collection_analysis_runtime.with_route_limits(plan, replace(TEST_LIMITS, by_route=by_route))
+                calls = []
+
+                def execute(task):
+                    calls.append(task.metadata["stage"])
+                    return successful(task, chunk_output(task) if task.metadata["stage"] == "chunk" else synthesis_output(task))
+
+                result = execute_analysis_workload(plan=working, chunk_csv=chunks, question="Assess", spec=spec(),
+                                                   workdir=Path("/case"), output_dir=Path("/case/agents"), execute=execute)
+                self.assertEqual(calls.count("chunk"), len(chunks))
+                self.assertIn(allowed_stage, calls)
+                self.assertNotIn(blocked_stage, calls)
+                blocked = next(record for record in result["tasks"] if record["stage"] == blocked_stage)
+                self.assertEqual(blocked["attempts"], 0)
+
     def test_retry_prompt_contains_all_structured_defects_without_values(self):
         rendered = collection_analysis_runtime.render_retry_prompt(
             "ORIGINAL PROMPT",
@@ -1160,7 +1195,8 @@ class CollectionAnalysisRuntimeTest(unittest.TestCase):
 
         self.assertIn("RETRY CORRECTION", rendered)
         self.assertEqual(rendered.count("DEFECT\t"), 2)
-        self.assertIn('"value":"authentiction"', rendered)
+        self.assertNotIn("authentiction", rendered)
+        self.assertIn('"allowed":["Credential Access","Execution"]', rendered)
         self.assertIn('"ref":"S0001-R99"', rendered)
         self.assertNotIn("whoami", rendered)
 
@@ -1322,6 +1358,7 @@ class CollectionAnalysisRuntimeTest(unittest.TestCase):
         self.assertEqual(records["scheduled-retry"]["attempts"], 2)
         self.assertIn("scheduled-retry", accepted)
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_partial_artifact_propagates_to_multi_artifact_host_status(self):
         rows = [
             {"When": f"2026-08-10T00:{index:02d}:00Z", "Command": "x " * 80}

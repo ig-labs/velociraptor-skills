@@ -79,6 +79,7 @@ def test_correction_environment_zero_is_a_valid_override():
     )
 
 
+@pytest.mark.usefixtures("legacy_analysis")
 @pytest.mark.parametrize("failed_stage", ["chunk", "artifact-synthesis"])
 def test_failed_stage_retry_reuses_accepted_chunks_and_rehydrates_current_source(
     tmp_path,
@@ -105,12 +106,10 @@ def test_failed_stage_retry_reuses_accepted_chunks_and_rehydrates_current_source
                 if fail and failed_stage == "chunk" and task.task_id == failed_task
                 else chunk_output(task),
             )
-        return successful(
-            task,
-            "bad"
-            if fail and failed_stage == "artifact-synthesis"
-            else synthesis_output(task),
-        )
+        output = synthesis_output(task)
+        if fail and failed_stage == "artifact-synthesis":
+            output = output.replace("FINDINGS\nNone.", "FINDINGS\nCONTEXT\tPRIVATE_MODEL_TEXT")
+        return successful(task, output)
 
     checkpoint = tmp_path / "recovery.json"
 
@@ -131,12 +130,21 @@ def test_failed_stage_retry_reuses_accepted_chunks_and_rehydrates_current_source
             )
         )
 
-    run(False)
+    first = run(False)
     before = list(calls)
     if failed_stage == "chunk":
         assert sum(task_id == failed_task for _, task_id in before) == 3
     else:
         assert sum(stage == "artifact-synthesis" for stage, _ in before) == 3
+        [failed] = [task for task in first["tasks"] if task["status"] == "failed"]
+        diagnostic = recovery.task_diagnostics(failed)
+        assert diagnostic["stage"] == "artifact-synthesis"
+        assert diagnostic["attempt_history"][-1]["defects"] == [{
+            "code": "unsupported_record", "record": "FINDINGS", "line": 1,
+            "allowed": ["FINDING", "EVIDENCE", "PRIORITY"],
+            "line_class": "tab_record", "field_count": 2,
+        }]
+        assert "PRIVATE_MODEL_TEXT" not in json.dumps(diagnostic)
     assert "PRIVATE_SOURCE_VALUE" not in checkpoint.read_text()
     fail = False
     result = run(True)
@@ -145,6 +153,8 @@ def test_failed_stage_retry_reuses_accepted_chunks_and_rehydrates_current_source
         [failed_task] if failed_stage == "chunk" else []
     )
     assert result["status"] == "complete"
+    if failed_stage == "artifact-synthesis":
+        assert [stage for stage, _ in retried] == ["artifact-synthesis"]
     before = len(calls)
     run(True, identity="changed-question-or-source")
     assert sum(stage == "chunk" for stage, _ in calls[before:]) == len(chunks)
@@ -162,6 +172,126 @@ def test_corrupt_checkpoint_is_not_reused(tmp_path):
     path.write_text(json.dumps(saved))
     assert recovery.ChunkRecovery(path, "identity", reuse=True).get(task) is None
     assert "excluded" not in path.read_text()
+
+
+@pytest.mark.usefixtures("legacy_analysis")
+def test_flow_resume_validates_legacy_decisions_before_promoting_them(tmp_path):
+    rows = [{"When": str(i), "Command": "retained" * 40} for i in range(4)]
+    plan, chunks = runtime_fixtures.CollectionAnalysisRuntimeTest().build(
+        artifact_count=1, rows=rows, limit=150
+    )
+    legacy_path = tmp_path / "artifact.json"
+    calls = []
+
+    def execute(task):
+        if task.metadata["stage"] == "chunk":
+            calls.append(task.task_id)
+            return successful(task, chunk_output(task))
+        return successful(task, synthesis_output(task))
+
+    def review(checkpoint):
+        calls.clear()
+        result = asyncio.run(runtime.execute_analysis_workload_async(
+            plan=plan, chunk_csv=chunks, question="What happened?", spec=spec(),
+            workdir=tmp_path, output_dir=tmp_path, execute=execute,
+            perform_scope_synthesis=False, chunk_recovery=checkpoint,
+        ))
+        assert result["status"] == "complete"
+        return list(calls)
+
+    initial = review(recovery.ChunkRecovery(legacy_path, "original", reuse=False))
+    assert len(initial) > 1
+    # An intact result checksum alone cannot establish that a saved decision
+    # passes the worker protocol.
+    saved = json.loads(legacy_path.read_text())
+    invalid = saved["accepted"][initial[0]]
+    invalid["result"]["result"] = "invalid"
+    invalid["result_sha256"] = recovery.fingerprint(invalid["result"])
+    legacy_path.write_text(json.dumps(saved))
+
+    def migrated(server, *, identity="original", allow_legacy=True):
+        return recovery.FlowChunkRecovery(
+            legacy_path, scope={"server": server}, legacy_identity=identity,
+            reuse=True, allow_legacy=allow_legacy,
+        )
+
+    assert sorted(review(migrated("unverified-server", allow_legacy=False))) == sorted(initial)
+    assert sorted(review(migrated("different-plan", identity="changed"))) == sorted(initial)
+    assert review(migrated("original-server")) == [initial[0]]
+    legacy_path.unlink(missing_ok=True)
+    assert review(migrated("original-server")) == []
+    recovery.FlowChunkRecovery.reset(legacy_path)
+    assert sorted(review(migrated("original-server"))) == sorted(initial)
+
+
+def test_flow_waiver_tracks_unchanged_provenance_across_replanning(tmp_path):
+    ledger = recovery.FailedChunkLedger(tmp_path / "failed.json", {"kind": "host"})
+    prompt_hash = recovery.fingerprint("same rendered input")
+    source_hash = recovery.fingerprint("flow A, row 10")
+    changed_hash = recovery.fingerprint("flow B, row 10")
+
+    def fail(key, binding):
+        ledger.record_failure(
+            key,
+            {"task_id": key.split(":")[1], "inputs": {"input_sha256": prompt_hash}},
+            identity={"artifact": "Artifact", "source_binding": binding},
+            budget={}, next_steps={},
+        )
+
+    initial = "Artifact:old-chunk"
+    new = "Artifact:new-chunk"
+    fail(initial, source_hash)
+    ledger.waive(initial, "Reviewed row 10")
+    assert ledger.waiver(new, prompt_hash, source_binding=changed_hash) is None
+    assert ledger.waiver(new, prompt_hash, source_binding=source_hash) == "Reviewed row 10"
+    assert ledger.entries()[initial]["status"] == "superseded"
+    assert ledger.waiver(new, prompt_hash, source_binding=changed_hash) is None
+    fail(new, changed_hash)
+    assert ledger.entries()[new]["decision"]["lapsed_at"]
+
+
+@pytest.mark.usefixtures("legacy_analysis")
+def test_flow_rechecks_checkpoint_prose_on_load_and_save(tmp_path):
+    text = "sample-source-value"
+    plan, chunks = runtime_fixtures.CollectionAnalysisRuntimeTest().build(
+        artifact_count=1, rows=[{"When": "today", "Command": text}], limit=500,
+    )
+    path = tmp_path / "artifact.json"
+    first_task = []
+    output = f"RESULT\tno_reportable_findings\nLIMITATION\tObserved {text}.\nEND"
+
+    def execute(task):
+        if task.metadata["stage"] == "chunk":
+            first_task.append(task)
+            return successful(task, output)
+        return successful(task, synthesis_output(task))
+
+    def review():
+        store = recovery.FlowChunkRecovery(
+            path, scope={"flow": "F.1"}, legacy_identity="original",
+            allow_legacy=True, reuse=True,
+        )
+        result = asyncio.run(runtime.execute_analysis_workload_async(
+            plan=plan, chunk_csv=chunks, question="What happened?", spec=spec(),
+            workdir=tmp_path, output_dir=tmp_path, execute=execute,
+            perform_scope_synthesis=False, chunk_recovery=store,
+        ))
+        [record] = [task for task in result["tasks"] if task["stage"] == "chunk"]
+        assert record["status"] == "accepted"
+        return record
+
+    assert review()["checkpoint_skipped"]
+    assert not list(tmp_path.rglob("*.json"))
+    [task] = first_task
+    recovery.ChunkRecovery(path, "original", reuse=False).accept(
+        task, {"result": "no_reportable_findings", "limitations": [text]},
+    )
+    output = "RESULT\tno_reportable_findings\nEND"
+    assert review()["attempts"] == 1
+    assert review()["reused"]
+    assert len(first_task) == 2
+    [saved] = path.with_suffix("").rglob("*.json")
+    assert text not in saved.read_text()
 
 
 def test_failure_diagnostics_retain_defects_without_provider_or_evidence_values():

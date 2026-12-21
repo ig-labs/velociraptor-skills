@@ -56,7 +56,9 @@ class SkipAiTest(unittest.TestCase):
             "analyze", "--id", "test", "--hunt-id", "H.1", "--skip-ai"]).skip_ai)
         self.assertTrue(hunt_analysis.parse_args(["--snapshot", "/fixture/snapshot.json", "--skip-ai"]).skip_ai)
 
-    def prepare(self, directory, rows, *, fail=False, artifact="Artifact.Test", time_scope=None):
+    def prepare(self, directory, rows, *, fail=False, artifact="Artifact.Test", time_scope=None,
+                baseline_client_ids=None, targeted_client_count=None, observed_flows=None,
+                server_stats=None):
         source = runtime.aggregate_hunt_source(
             org_id="root", hunt_id="H.1", artifact=artifact, watermark="cutoff")
         def stream(*_args, **_kwargs):
@@ -64,15 +66,19 @@ class SkipAiTest(unittest.TestCase):
                 row_end=len(rows), rows=rows, flow_state="aggregate")
             if fail:
                 raise RuntimeError("source interrupted")
+        if observed_flows is None:
+            observed_flows = [flow_row("C.1", "F.1", artifact=artifact)]
         with mock.patch.object(runtime, "query_server_cutoff", return_value="cutoff"), \
-             mock.patch.object(runtime, "enumerate_hunt_flows", return_value=[flow_row("C.1", "F.1", artifact=artifact)]), \
+             mock.patch.object(runtime, "enumerate_hunt_flows", return_value=observed_flows), \
              mock.patch.object(runtime, "iter_hunt_result_segments", side_effect=stream), \
              mock.patch.object(coordinator, "create_agent_runner", side_effect=AssertionError("model")):
             return preparation.prepare_hunt(object(), org_id="root", hunt_id="H.1",
                 hunt_root=Path(directory), selected_artifacts=[artifact],
                 policy=artifact_policy.load_artifact_policy(),
                 limits=analysis_limits.resolve_analysis_limits({}),
-                time_scope=time_scope or analysis_time_scope.TimeScope("all"))
+                time_scope=time_scope or analysis_time_scope.TimeScope("all"),
+                baseline_client_ids=baseline_client_ids, targeted_client_count=targeted_client_count,
+                server_hunt_stats=server_stats)
 
     def test_live_preparation_counts_without_retaining_evidence_or_review_state(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -101,10 +107,31 @@ class SkipAiTest(unittest.TestCase):
 
     def test_empty_preparation_does_not_claim_ai_review(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = self.prepare(directory, [])
+            server_stats = {"total_clients_scheduled": 40}
+            flows = [flow_row("C.1", "F.1"), flow_row("", "F.missing")]
+            result = self.prepare(
+                directory, [], baseline_client_ids={f"C.{i}" for i in range(32)},
+                observed_flows=flows, server_stats=server_stats,
+            )
             self.assertEqual(result["row_count"], 0)
             self.assertEqual(result["ai_review_status"], "skipped")
             self.assertFalse(result["review_complete"])
+            execution = result["host_execution"]
+            self.assertEqual(execution["target_count"], 32)
+            self.assertEqual(execution["completed_count"], 1)
+            self.assertEqual(execution["unidentified_flow_count"], 1)
+            self.assertIn("32 baseline targets", result["chat_summary"])
+            self.assertIn("40 clients scheduled", result["chat_summary"])
+            saved = json.loads(Path(result["analysis_plan_file"]).read_text())
+            self.assertEqual(saved["host_execution"], execution)
+            self.assertEqual(saved["server_hunt_stats"], server_stats)
+
+    def test_preparation_preserves_historical_target_count_without_membership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.prepare(directory, [], targeted_client_count=32)
+        self.assertEqual(result["host_execution"]["recorded_target_count"], 32)
+        self.assertEqual(result["host_execution"]["denominator_basis"], "responding_hosts")
+        self.assertNotIn("no_observed_flow_count", result["host_execution"])
 
     def test_specialized_stack_skip_bypasses_both_ai_stages(self):
         from tests.test_live_hunt_analysis import FakePivotApi, request

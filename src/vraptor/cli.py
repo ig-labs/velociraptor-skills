@@ -7,12 +7,13 @@ import os
 import subprocess
 import sys
 
+from .common.invocation import current as invocation, recorded as _recorded
 from .resources import repository_root, resource_root
 
 HELP = """Usage: vraptor <command> [args]
 
-Commands: query, clients, artifacts, collect, analyze, summarize, analysis-results, hunt, export,
-          reports, ai, tools prep, setup, config, mapped, autoruns, logs
+Commands: query, clients, artifacts, collect, analyze, reassess, summarize, analysis-results, hunt, export,
+          reports, investigate, ai, tools prep, setup, config, mapped, autoruns, logs
 
 analyze selects exactly one existing source: --flow (with --client/--host),
 --request-id (with --client/--host), --hunt, or --from (hunt snapshot manifest).
@@ -23,10 +24,21 @@ dfir remains a legacy alias of the same entry point. Use setup init --id ID once
 To configure AI, run vraptor ai setup; agent is a compatible alias.
 Inspect settings with config or ai config; both accept --view effective|defaults.
 Use --grpc-max-message-bytes to override the shared API transport limit.
+Use reassess --from DIR --list to find saved flags, then --item ID for reasoning.
+Use hunt save-flags to save manually reviewed rows from an immutable hunt snapshot.
+Use hunt resume --hunt-id H.ID to preview activation of an exact paused hunt.
 Use reports render --checkpoint PATH --output-dir PATH to render saved analysis offline.
+Use reports recovery --case-root PATH --id CASE to inspect saved host review gaps offline.
+Use reports hunts --case-root PATH --id CASE to inspect saved hunt coverage offline.
+Use analysis-results --flagged --hunt H.ID --client C.ID to inspect saved client flags offline.
+For current host findings, use reports render --id CASE --host HOST --request-id REQUEST.
+Use export uploads --help for FileFinder upload inventory and verified binary retrieval.
 Report overrides use --report-FIELD (hyphenated), for example
 --report-detailed-findings 20 or --report-chat-chars 32000.
 Use ai doctor to inspect effective reporting limits and their sources.
+Use investigate --goal with --client or --hunt for Deep Agents, --run to resume, or investigate answer.
+Use investigate start|act|status|events|report|list|catalogue for the underlying run and actions.
+Use investigate grant and investigate revoke only as the first command words (operator only).
 Use each command's --help for its supported options.
 """
 
@@ -66,7 +78,10 @@ def analyze(args):
     request = _has(args, "--request-id")
     if sum((hunt, snapshot, flow, request)) != 1:
         raise ValueError("analyze requires exactly one of --flow, --request-id, --hunt or --from")
-    forbidden = ("--force-run", "--retry-missing-after-hours", "--retry-max-attempts", "--retry-batch-size", "--autoruns-golden-sync", "--group")
+    forbidden = (
+        "--force-run", "--retry-failed-flows", "--retry-missing-after-hours", "--retry-max-attempts",
+        "--retry-batch-size", "--autoruns-golden-sync", "--group", "--linux-plan",
+    )
     if any(_has(args, flag) for flag in forbidden):
         raise ValueError("analyze does not accept collection, retry, group or upload options")
     if (hunt or snapshot) and (_has(args, "--client-id") or _has(args, "--host")):
@@ -85,10 +100,106 @@ def analyze(args):
         return asyncio.run(collection_analysis_cli.async_main(args, existing_only=True))
 
 
+# Global options that take a value and may come before the command word.
+_VALUE_OPTIONS = frozenset({"--log-level", "--log-file", "--settings-file", "--server", "--server-profile",
+                            "--case-root", "--api-client", "--org-id", "--grpc-max-message-bytes"})
+_FLAG_OPTIONS = frozenset({"--no-log-file"})
+# The settings selectors are parsed with argparse, which also accepts their unambiguous abbreviations;
+# the log options are matched exactly.
+_SELECTOR_OPTIONS = _VALUE_OPTIONS - {"--log-level", "--log-file"}
+
+
+def _report_options():
+    from .analyze import reporting
+    return frozenset("--report-" + name.replace("_", "-") for name in reporting.REPORTING_FIELDS)
+
+
+def _takes_value(name, reports):
+    return name in _VALUE_OPTIONS or name in reports or (
+        len(name) > 3 and any(option.startswith(name) for option in _SELECTOR_OPTIONS))
+
+
+def _command_word(args):
+    """The first word that is neither an option nor a global option's value: the command it names."""
+    reports, skip = _report_options(), False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg.startswith("-"):
+            skip = "=" not in arg and _takes_value(arg.partition("=")[0], reports)
+        else:
+            return arg
+    return None
+
+
+def _investigate_behind_unknown_option(args):
+    """`investigate` after an option vraptor does not consume before a command word.
+
+    Such a command line fails whatever it names; when it names investigate, the failure is
+    investigate's JSON error. A word right after an unknown option may be that option's value, so
+    it is not taken as the command word.
+    """
+    reports, skip, unknown, after_unknown = _report_options(), False, False, False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg.startswith("-"):
+            name = arg.partition("=")[0]
+            known = _takes_value(name, reports) or name in _FLAG_OPTIONS
+            skip = known and "=" not in arg and name not in _FLAG_OPTIONS
+            unknown, after_unknown = unknown or not known, not known and "=" not in arg
+            continue
+        if arg == "investigate":
+            return unknown
+        if not after_unknown:
+            return False
+        after_unknown = False
+    return False
+
+
+def _investigate_invocation(args):
+    """Whether argv names investigate, as written or once vraptor removes its log options."""
+    from .logging import operations
+
+    if _command_word(args) == "investigate":
+        return True
+    try:
+        stripped, _ = operations.extract_global_options(args)
+    except ValueError:
+        stripped = args
+    return _command_word(stripped) == "investigate" or _investigate_behind_unknown_option(args)
+
+
+def _investigate_error(message, error_class="UsageError"):
+    """`vraptor investigate` reports every failure as one JSON document on stdout, exit status 1.
+
+    A failure before the command knows its engagement is logged to the user-level log, never to a
+    case folder guessed from raw arguments.
+    """
+    from .investigate.cli import bind_user_log
+
+    bind_user_log()
+    print(json.dumps({"status": "error", "error_class": error_class, "message": str(message)[:2000]},
+                     indent=2, sort_keys=True))
+    return 1
+
+
 def main(argv=None):
     from .logging import operations
     args = list(sys.argv[1:] if argv is None else argv)
-    return operations.run_operation(args, _configured_main, defer_binding=True)
+    with _recorded(args):
+        if _investigate_invocation(args):
+            try:
+                operations.extract_global_options(args)
+            except ValueError as exc:
+                return _investigate_error(exc)
+        fallback = None
+        if _investigate_invocation(args):
+            from .investigate.cli import bind_user_log
+
+            # Never a case folder guessed from raw arguments: the user-level log, or no record file.
+            fallback = lambda _args: bind_user_log()  # noqa: E731
+        return operations.run_operation(args, _configured_main, defer_binding=True, fallback_binding=fallback)
 
 
 def _ready(args, dispatch):
@@ -107,6 +218,12 @@ def _configured_main(argv=None):
         if args[:2] == ["logs", "usage"]:
             from .logging.command import main as usage
             return usage(args[1:])
+        if args[:2] in (["reports", "recovery"], ["reports", "hunts"]):
+            from .analyze.report_command import main as reports
+            return reports(_aliases(args[1:], "reports"))
+        if args[:1] == ["analysis-results"] and "--flagged" in args:
+            from .analyze import saved
+            return saved.main(_aliases(args[1:], "analysis-results"), results_only=True)
         if args[:1] == ["config"] and (len(args) == 1 or args[1].startswith("-") or args[1] == "help"):
             from .settings import config_main
             return _ready(args, lambda: config_main(["--help"] if args[1:] == ["help"] else _aliases(args[1:], "config")))
@@ -128,6 +245,11 @@ def _configured_main(argv=None):
                 return _ready(args, lambda: setup(_aliases(args[1:], "setup")))
         # Offline snapshot validation must work without local credentials or
         # a usable connection configuration, just like the former utility.
+        if args[:2] == ["hunt", "save-flags"]:
+            from .hunt.snapshot_flags import main as save_flags
+            return _ready(args, lambda: save_flags(args[2:]))
+        if args[:1] == ["reassess"] and ("--list" in args or "--escalate-plan" in args):
+            return _main(args)
         if args[:2] == ["artifacts", "validate-schema"]:
             from .artifacts.schema import main as validate_schema
             return _ready(args, lambda: validate_schema(args[2:]))
@@ -143,7 +265,13 @@ def _configured_main(argv=None):
             selectors.add_argument("--api-client")
             selectors.add_argument("--org-id")
             selectors.add_argument("--grpc-max-message-bytes", type=int)
-            selected, _ = selectors.parse_known_args(args)
+            try:
+                selected, _ = selectors.parse_known_args(args)
+            except SystemExit:
+                if not _investigate_invocation(invocation() or args):
+                    raise
+                return _investigate_error("Invalid --settings-file, --server-profile, --case-root, --api-client, "
+                                          "--org-id or --grpc-max-message-bytes value")
             # Consume shared settings/transport selectors; forward operation flags.
             forwarded, skip = [], False
             for arg in args:
@@ -154,7 +282,9 @@ def _configured_main(argv=None):
                 elif not arg.startswith(("--settings-file=", "--grpc-max-message-bytes=")):
                     forwarded.append(arg)
             try:
-                snapshot = settings.resolve(selected.server_profile, vars(selected), selected.settings_file)
+                # Reassessment reads local evidence and only uses model credentials.
+                options = {"require_credentials": False} if args[0] == "reassess" else {}
+                snapshot = settings.resolve(selected.server_profile, vars(selected), selected.settings_file, **options)
             except (RuntimeError, ValueError, OSError) as exc:
                 if forwarded[:2] != ["setup", "init"]:
                     raise
@@ -165,6 +295,8 @@ def _configured_main(argv=None):
                 return _main(forwarded)
         return _main(args)
     except (RuntimeError, ValueError, OSError) as exc:
+        if _investigate_invocation(invocation() or args):
+            return _investigate_error(exc, type(exc).__name__)
         print(json.dumps({"status": "error", "message": str(exc)}), file=sys.stderr)
         return 1
 
@@ -178,15 +310,28 @@ def _main(argv=None):
 def _dispatch_main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     from .logging import operations
-    operations.bind_cli_destination(args)
+    if _investigate_invocation(args):
+        # investigate binds its record to the engagement its parsed arguments select, and approval
+        # rules see its command words first: an option before them routes nowhere.
+        if args[:1] != ["investigate"]:
+            return _investigate_error("Put every option after the command words: "
+                                      "vraptor investigate <command> [options]")
+    else:
+        operations.bind_cli_destination(args)
     if not args or args[0] in {"--help", "-h", "help"}:
         print(HELP)
         return 0
     command, args = args[0], (args[1:] if args[0] == "mapped" else _aliases(args[1:], args[0]))
     try:
+        if command == "reassess":
+            from .analyze import reassess
+            return reassess.main(args)
         if command == "reports":
             from .analyze.report_command import main as render_reports
             return render_reports(args)
+        if command == "investigate":
+            from .investigate.cli import main as investigate
+            return investigate(args)
         if command in {"summarize", "analysis-results"}:
             from .analyze import saved
             return saved.main(args, results_only=command == "analysis-results")
@@ -262,6 +407,9 @@ The agent alias is supported; ai is the preferred command.""")
         from vraptor import legacy_cli as legacy
         if command == "collect" and (not args or args[0].startswith("--")):
             args.insert(0, "ensure")
+        if command == "export" and args[:1] == ["uploads"]:
+            from vraptor.collect import uploads
+            return uploads.main(args[1:])
         if command == "export":
             return legacy.main(["collect", "export", *args])
         return legacy.main([command, *args])

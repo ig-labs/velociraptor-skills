@@ -6,15 +6,27 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
+import pytest
+
 from vraptor import cli
 from vraptor.agent.config import ResolvedAgentExecution, ResolvedAgentRoute
 from vraptor.agent.runtime import AgentResult
-from vraptor.analyze import command
+from vraptor.analyze import command, triage_mode
 from vraptor.analyze import limits as analysis_limits
 from vraptor.autoruns import golden
 
 
-def test_collect_analyze_zero_captures_all_autoruns_residual_and_detectraptor_chunks(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(("stage", "output"), [
+    ("triage", "END\n"),
+    ("chunk", "RESULT\tno_reportable_findings\nEND\n"),
+])
+def test_collect_analyze_zero_captures_all_autoruns_residual_and_detectraptor_chunks(
+    tmp_path, monkeypatch, capsys, stage, output,
+):
+    if stage == "chunk":
+        monkeypatch.setenv(triage_mode.ENV_KEY, triage_mode.LEGACY)
+    else:
+        monkeypatch.delenv(triage_mode.ENV_KEY, raising=False)
     autoruns = "IG.Windows.Sysinternals.Autoruns"
     detectraptor = "DetectRaptor.Windows.Detection.Evtx"
     known = {"Category": "Services", "ImagePath": r"C:\Vendor\golden-fixture.exe",
@@ -52,10 +64,9 @@ def test_collect_analyze_zero_captures_all_autoruns_residual_and_detectraptor_ch
         return rows[env["ArtifactName"]]
 
     exchanges = {}
-    output = "RESULT\tno_reportable_findings\nEND\n"
 
     def execute(task, **_kwargs):
-        assert task.metadata["stage"] == "chunk"
+        assert task.metadata["stage"] == stage
         exchanges[task.task_id] = task.prompt.encode()
         return AgentResult(task_id=task.task_id, status="succeeded", output=output, output_file="",
                            events_file="", manifest_file="", elapsed_seconds=0.01)

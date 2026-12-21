@@ -40,6 +40,17 @@ TASK_MODES = frozenset(PROFILE_NAMES)
 RESPONSE_DEPTHS = frozenset(RESPONSE_DEPTH_NAMES)
 
 
+def triage_objectives(profile_id: str) -> list[str]:
+    """Evidence selection cues for the sparse host pass."""
+    cues = ["Retain question-relevant indicators of execution, persistence, authentication or network activity."]
+    if profile_id == "detectraptor-host":
+        cues.append(
+            "Read the detector name together with the matched evidence and host context. "
+            "Flag detections that still warrant review, including ambiguous matches."
+        )
+    return cues
+
+
 def response_depth_policy(
     response_depth: str | None,
     *,

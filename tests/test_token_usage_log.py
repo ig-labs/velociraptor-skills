@@ -129,6 +129,23 @@ class TokenUsageLoggingTests(unittest.TestCase):
             self.assertEqual(logger.token_usage_path, path.with_name("custom-token-usage.jsonl").resolve())
             self.assertEqual(len(_rows(logger.token_usage_path)), 2)
 
+    def test_stage_totals_persist_without_changing_command_summary_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.bind(directory) as logger:
+                _record(logger, stage="chunk", route="high-volume")
+                _record(logger, 1, stage="artifact-synthesis", route="reasoning", status="failed")
+                _record(logger, 1, stage="artifact-synthesis", route="reasoning", attempt=2)
+                _record(logger, 1, stage="artifact-synthesis", route="reasoning", attempt=2)
+                command_summary = logger.token_usage_summary()
+            self.assertNotIn("routing_groups", command_summary)
+            self.assertEqual(len(command_summary["groups"]), 1)
+            *requests, summary = _rows(logger.token_usage_path)
+            self.assertEqual([r["route"] for r in requests], ["high-volume", "reasoning", "reasoning"])
+            groups = summary["routing_groups"]
+            self.assertEqual([(g["stage"], g["route"], g["attempts"], g["total_tokens"]) for g in groups],
+                             [("chunk", "high-volume", 1, 15), ("artifact-synthesis", "reasoning", 2, 30)])
+            self.assertEqual(summary["total_tokens"], command_summary["total_tokens"])
+
     def test_no_ai_requests_create_explicit_zero_summary(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.bind(directory) as logger:

@@ -1184,6 +1184,8 @@ class CollectionAnalysisTest(unittest.TestCase):
                     "code": "unsupported_record",
                     "line": 1,
                     "record": "FINDINGS",
+                    "line_class": "list_item",
+                    "field_count": 1,
                 }
             ],
         )

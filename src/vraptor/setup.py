@@ -366,6 +366,8 @@ def start(args, snapshot, previous, state_path, *, records=None):
         else:
             if getattr(args, "bootstrap_api_user", None) and args.api_user and args.api_user.casefold() == args.bootstrap_api_user.casefold():
                 raise ValueError("The bootstrap account cannot be the operational API user.")
+            known_hosts = cache / f"{args.server_profile}_known_hosts"
+            previous_keys = known_hosts.read_bytes() if known_hosts.is_file() else b""
             provisioning = api_provisioning.prepare_account(args, snapshot)
             _acquire(args, snapshot, previous, provisioning)
         _check_binding(previous, args)
@@ -396,7 +398,11 @@ def start(args, snapshot, previous, state_path, *, records=None):
         if payload["status"] == "ready":
             readiness.publish_mapped_system_state(args, payload)
         publish_setup(state_path, payload, args.mapping_id, records)
-        return {**payload, "engagement_state_file": str(state_path)}
+        result = {**payload, "engagement_state_file": str(state_path)}
+        if (payload["status"] == "ready" and not local_workspace and known_hosts.is_file()
+                and known_hosts.read_bytes() != previous_keys):
+            result["ssh_notice"] = f"SSH host keys were automatically recorded or updated for profile {args.server_profile}."
+        return result
     except (OSError, ValueError, RuntimeError):
         preparing["status"] = "needs_attention"
         publish_setup(state_path, preparing, args.mapping_id, records)

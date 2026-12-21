@@ -194,7 +194,12 @@ class HuntAnalysisTest(unittest.TestCase):
             }
             export_manifest_path.write_text(json.dumps(export_manifest) + "\n", encoding="utf-8")
             download_manifest_path.write_text(json.dumps(download_manifest) + "\n", encoding="utf-8")
-            (hunt_dir / "baseline-targets.json").write_text(json.dumps({"target_count": 12}) + "\n", encoding="utf-8")
+            targets = [{"client_id": f"C.{index}"} for index in range(32)]
+            (hunt_dir / "baseline-targets.json").write_text(json.dumps({
+                "targets": [*targets, targets[0]],
+                "client_id_sample": [target["client_id"] for target in targets[:20]],
+                "target_count": 32,
+            }) + "\n", encoding="utf-8")
 
             state_path = hunt_dir / "state.json"
             state_path.write_text(
@@ -247,7 +252,10 @@ class HuntAnalysisTest(unittest.TestCase):
             self.assertEqual(input_contract["export_manifest_file"], str(export_manifest_path.resolve()))
             self.assertEqual(input_contract["download_manifest_file"], str(download_manifest_path.resolve()))
             self.assertEqual(input_contract["target_collection_type"], "DetectRaptor.Windows.Detection.Evtx")
-            self.assertEqual(input_contract["baseline_target_count"], 12)
+            self.assertEqual(input_contract["baseline_target_count"], 32)
+            self.assertEqual(input_contract["baseline_target_count_basis"], "baseline_roster")
+            self.assertIsNone(input_contract["completion_ratio"])
+            self.assertEqual(review_manifest["baseline_target_count"], 32)
             self.assertEqual(review_manifest["artifacts_analyzed"], 1)
             self.assertEqual(review_manifest["manifest_file"], str(review_dir / "hunt-analysis.json"))
             self.assertEqual(review_manifest["requested_artifacts"], ["Windows.EventLogs.EvtxHunter"])
@@ -341,6 +349,8 @@ class HuntAnalysisTest(unittest.TestCase):
             self.assertEqual(payload["artifacts_analyzed"], 1)
             review_manifest = module.read_json(review_dir / "hunt-analysis.json")
             self.assertEqual(review_manifest["baseline_target_count"], 3)
+            self.assertEqual(review_manifest["baseline_target_count_basis"], "recorded_snapshot_count")
+            self.assertIsNone(review_manifest["completion_ratio"])
             projection = module.read_json(
                 review_dir
                 / "projections"

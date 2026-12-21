@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -17,12 +18,13 @@ from types import SimpleNamespace
 from unittest import mock
 
 import grpc
+import pytest
 
 from vraptor.analyze import limits as analysis_limits
-from vraptor.analyze import prompt_debug
+from vraptor.analyze import prompt_debug, saved
 from vraptor.agent import runtime as agent_runtime
 from vraptor.agent.config import ResolvedAgentExecution
-from vraptor.agent.config import ResolvedAgentRoute
+from vraptor.agent.config import ResolvedAgentRoute, RouteSet
 from vraptor.agent.runtime import AgentRequest
 from vraptor.agent.runtime import AgentResult
 from vraptor.agent.runtime import AgentRuntimeLimits
@@ -86,6 +88,9 @@ class FakeFlowApi:
         self.flow_queries: list[dict] = []
         self.result_queries: list[dict] = []
 
+    def projected_hunt_row(self, vql, row):
+        return dict(row)
+
     def query(self, vql, env=None, **_kwargs):
         env = dict(env or {})
         if "ServerCutoff" in vql:
@@ -112,7 +117,7 @@ class FakeFlowApi:
                     continue
                 for raw in self.rows.get((client_id, flow_id), []):
                     values.append(
-                        {"ClientId": client_id, "FlowId": flow_id, **dict(raw)}
+                        {**dict(raw), "ClientId": client_id, "FlowId": flow_id}
                     )
             def evidence_text(row):
                 event_data = row.get("EventData")
@@ -272,8 +277,7 @@ class FakeFlowApi:
                         {
                             "_SourceClientId": client_id,
                             "_SourceFlowId": flow_id,
-                            "_SourceArtifact": artifact,
-                            **dict(raw),
+                            "_AnalysisPayload": dict(raw),
                         }
                     )
             query_type = "batched_source"
@@ -286,6 +290,17 @@ class FakeFlowApi:
             query_type = "source"
         else:
             raise AssertionError(vql)
+        if "_AnalysisReviewRow" in vql and query_type in {"hunt_results", "batched_source"}:
+            packets = []
+            for value in values:
+                envelope = {}
+                native = value
+                if query_type == "batched_source":
+                    envelope = {key: value[key] for key in ("_SourceClientId", "_SourceFlowId")}
+                    native = value["_AnalysisPayload"]
+                packets.append({**envelope, "_AnalysisNativeRow": native,
+                                "_AnalysisReviewRow": self.projected_hunt_row(vql, native)})
+            values = packets
         self.result_queries.append(
             {
                 "type": query_type,
@@ -580,6 +595,102 @@ class FlowAnalysisTest(unittest.TestCase):
         )
         return ResolvedAgentExecution(route=route)
 
+    def routed_spec(self, *, chunks="triage", reasoning="assess", synthesis="summarize"):
+        default = self.spec()
+        routes = {
+            name: replace(default, route=replace(
+                default.route, model=model, execution_profile=model,
+                analysis_profile={"max_analysis_item_tokens": 1000},
+            ))
+            for name, model in {
+                "high-volume": chunks, "reasoning": reasoning, "synthesis": synthesis, "planner": synthesis,
+            }.items()
+        }
+        return replace(default, route_set=RouteSet(default, routes, configured=True))
+
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_hunt_analysis_identity_legacy_and_routed_chunks(self):
+        def identity(spec):
+            return flow_analysis_coordinator.analysis_id_for(
+                scope_type="hunt", question="What is suspicious?", profile_hash="profile",
+                policy_limits={"maximum_input_tokens": 10_000}, spec=spec,
+            )
+
+        # Recorded on bb281f8 using the same synthetic execution and policy.
+        self.assertEqual(identity(self.spec()), "analysis-v1-1320358e7b4eabf1b9b768e589fb168c")
+        original = identity(self.routed_spec())
+        self.assertEqual(original, identity(self.routed_spec(reasoning="assess-2", synthesis="summarize-2")))
+        self.assertNotEqual(original, identity(self.routed_spec(chunks="triage-2")))
+
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_hunt_update_reuses_candidates_when_only_synthesis_changes(self):
+        rows = [{"Value": (f"value-{i} " * 95)} for i in range(20)]
+        inventory = flow_row("C.1", "F.1")
+        inventory["Flow"]["total_collected_rows"] = len(rows)
+        api = FakeFlowApi([inventory], {("C.1", "F.1"): rows})
+        real_synthesis = flow_analysis_coordinator._synthesize_transient_results
+        calls = []
+
+        def backend(task, **_options):
+            calls.append((task.metadata["analysis_routing"]["route"], task.prompt))
+            return AgentResult(task.task_id, "succeeded",
+                               "ANSWER\nRevised review.\nFINDINGS\nNone.\nRELEVANT_CONTEXT\nNone.\n"
+                               "LIMITATIONS\nNone.\nFOLLOW_UP\nNone.\nEND",
+                               "", "", "", 0)
+
+        async def synthesize(**kwargs):
+            return await real_synthesis(**{**kwargs, "shared_execute": backend})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            full = self.run_analysis(api, root, spec=self.routed_spec(), synthesis=synthesize)
+            state_path = Path(full["analysis_state_file"])
+            original = json.loads(state_path.read_text())
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(original["synthesis"]["model_required"])
+            api.cutoff = "2026-08-13T11:00:00Z"
+            update_spec = self.routed_spec(synthesis="summarize-2")
+            update = self.run_analysis(api, root, spec=update_spec, update=True, synthesis=synthesize)
+            rerun = json.loads(state_path.read_text())
+            self.assertEqual(update["reviewed_row_count"], 0)
+            self.assertEqual(original["analysis_id"], rerun["analysis_id"])
+            self.assertEqual(original["checkpoint"]["accepted_fingerprint"], rerun["checkpoint"]["accepted_fingerprint"])
+            self.assertNotEqual(original["synthesis"]["stage_key"], rerun["synthesis"]["stage_key"])
+            self.assertEqual([route for route, _ in calls], ["synthesis", "synthesis"])
+            self.assertIn("Suspicious event.", calls[-1][1])
+            self.assertEqual(rerun["checkpoint"]["result"]["answer"], "Revised review.")
+            self.run_analysis(api, root, spec=update_spec, update=True, synthesis=synthesize)
+            self.assertEqual(len(calls), 2)
+
+            def summarize(spec, **options):
+                return asyncio.run(saved.summarize(
+                    state_path, execution=spec, limits=TEST_LIMITS, execute=backend, **options
+                ))
+
+            self.assertEqual(summarize(update_spec)["model_calls"], 0)
+            other = self.routed_spec(synthesis="summarize-3")
+            self.assertEqual(summarize(other)["model_calls"], 1)
+            self.assertEqual(summarize(other)["model_calls"], 0)
+            self.assertEqual(summarize(other, force=True)["model_calls"], 1)
+            with self.assertRaisesRegex(RuntimeError, "successful full"):
+                self.run_analysis(api, root, spec=self.routed_spec(chunks="triage-2"), update=True)
+
+    def test_specialized_manager_reuses_only_its_bound_profile(self):
+        state = {"findings": [{"artifact": "Artifact.Test", "summary": "Example"}]}
+        execute = mock.Mock(return_value=SimpleNamespace(
+            status="succeeded", output="GROUP\tG1\tExample\nSOURCE\tG1\tS1\nEND", error="",
+        ))
+
+        def consolidate(spec):
+            return flow_analysis_coordinator.consolidate_specialized_findings(
+                state, question="What changed?", execute=execute, spec=spec,
+            )["manager"]
+
+        self.assertEqual(consolidate(self.routed_spec())["model"], "assess")
+        self.assertTrue(consolidate(self.routed_spec(synthesis="summarize-2"))["cache_hit"])
+        self.assertFalse(consolidate(self.routed_spec(reasoning="assess-2"))["cache_hit"])
+        self.assertEqual(execute.call_count, 2)
+
     def test_hunt_analysis_identity_changes_with_resolved_route(self):
         policy = {"maximum_input_tokens": 10_000}
         first = flow_analysis_coordinator.analysis_id_for(
@@ -790,12 +901,15 @@ class FlowAnalysisTest(unittest.TestCase):
         root: Path,
         *,
         update=False,
-        targeted=0,
+        targeted=None,
+        baseline_ids=None,
+        server_stats=None,
         target_coverage="partial",
         synthesis=None,
         streaming=None,
         debug_validation=False,
         artifact="Artifact.Test",
+        spec=None,
         time_scope=None,
         detection_regex="",
     ):
@@ -820,6 +934,8 @@ class FlowAnalysisTest(unittest.TestCase):
                 reported_result_rows=sum(len(value) for value in api.rows.values()),
                 target_execution_coverage=target_coverage,
                 targeted_client_count=targeted,
+                baseline_client_ids=baseline_ids,
+                server_hunt_stats=server_stats,
                 question="What is suspicious?",
                 hunt_root=root,
                 update=update,
@@ -831,7 +947,7 @@ class FlowAnalysisTest(unittest.TestCase):
                     maximum_evidence_tokens_per_item=1_000,
                 ),
                 debug_validation=debug_validation,
-                spec=self.spec(),
+                spec=spec or self.spec(),
                 time_scope=time_scope,
                 detection_regex=detection_regex,
             )
@@ -1352,6 +1468,7 @@ class FlowAnalysisTest(unittest.TestCase):
             [item["type"] for item in api.result_queries],
         )
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_detectraptor_prompt_limit_spans_direct_and_exact_stack_partitions(self):
         from vraptor.analyze.cli_arguments import prompt_capture_limit
         from vraptor.hunt import command as hunt
@@ -1406,6 +1523,7 @@ class FlowAnalysisTest(unittest.TestCase):
                     self.assertEqual(reply["validation_status"], "accepted")
                     self.assertEqual((dump.directory / reply["response_file"]).read_bytes(), output.encode())
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_exact_stack_uses_normal_csv_and_hydrates_reportable_groups(self):
         artifact = flow_analysis_runtime.DETECTRAPTOR_EVTX_ARTIFACT
         expected_script = "signed vendor health check,\tsecond\nline" + ("A" * 6_000)
@@ -2029,6 +2147,30 @@ class FlowAnalysisTest(unittest.TestCase):
         self.assertEqual(second_api.attempts["direct:Rule"], 0)
         self.assertEqual(second["synthesis_status"], "complete")
         self.assertNotIn("detectraptor_recovery", completed_state)
+
+    def test_detectraptor_replays_only_partitions_with_outdated_inner_synthesis(self):
+        artifact = flow_analysis_runtime.DETECTRAPTOR_EVTX_ARTIFACT
+        inventory = [flow_row("C.1", "F.1", artifact=artifact)]
+        rows = {("C.1", "F.1"): [
+            {"Detection": {"Name": "Small"}, "Message": "one"},
+            *({"Detection": {"Name": "Large"}, "Message": f"{i}-" + "x" * 2500} for i in range(20)),
+        ]}
+
+        def degrade_cumulative(*, scope_id, results, **kwargs):
+            synthesis = self.fallback_synthesis if scope_id == "H.1" else self.accepted_synthesis
+            return synthesis(results=results, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = self.run_analysis(FlakyDetectionApi(inventory, rows), root, artifact=artifact,
+                                      synthesis=degrade_cumulative, spec=self.routed_spec())
+            self.assertEqual(first["synthesis_status"], "complete_with_failures")
+            retry = FlakyDetectionApi(inventory, rows)
+            second = self.run_analysis(retry, root, artifact=artifact,
+                                       spec=self.routed_spec(synthesis="summarize-2"))
+            self.assertEqual(second["synthesis_status"], "complete")
+            self.assertEqual(retry.attempts["direct:Small"], 0)
+            self.assertEqual(retry.attempts["direct:Large"], 1)
 
     def test_detectraptor_report_consolidates_equivalent_exact_payload_notes(self):
         groups = [
@@ -2888,7 +3030,7 @@ class FlowAnalysisTest(unittest.TestCase):
         )
         query = api.result_queries[0]
         self.assertIn(
-            "artifact=ArtifactName)\n    WHERE (EventTime > AnalysisTimeAfter)",
+            "artifact=ArtifactName)\n      WHERE (EventTime > AnalysisTimeAfter)",
             query["VQL"],
         )
         self.assertLess(query["VQL"].index("WHERE"), query["VQL"].index("  })"))
@@ -2935,6 +3077,7 @@ class FlowAnalysisTest(unittest.TestCase):
             {("C.1", "F.1"): [{"Value": "one"}]},
         )
         observed: list[dict] = []
+        progress_events: list[dict] = []
 
         def execute(*, work_items, progress_callback, **kwargs):
             work = list(work_items)
@@ -2972,6 +3115,7 @@ class FlowAnalysisTest(unittest.TestCase):
                 question="What is suspicious?",
                 hunt_root=Path(directory),
                 selected_artifacts=["Artifact.Test"],
+                progress_callback=progress_events.append,
                 limits=replace(
                     TEST_LIMITS,
                     maximum_evidence_tokens_per_item=1_000,
@@ -2988,6 +3132,10 @@ class FlowAnalysisTest(unittest.TestCase):
         self.assertEqual(observed[0]["status"], "running")
         self.assertEqual(observed[0]["phase"], "chunk_analysis")
         self.assertEqual(observed[0]["planned_chunk_count"], 1)
+        for phase in ("chunk_analysis", "cumulative_synthesis"):
+            events = [event for event in progress_events if event["phase"] == phase]
+            self.assertTrue(events)
+            self.assertTrue(all(event["work_unit"] == "chunks" for event in events))
         self.assertNotIn("active_analysis", final_state)
         self.assertNotIn("last_validation_debug", final_state)
         self.assertFalse(debug_exists)
@@ -3071,6 +3219,7 @@ class FlowAnalysisTest(unittest.TestCase):
         self.assertEqual([chunk["input_tokens"] for chunk in chunks], [90, 60])
         self.assertEqual(acquired, [1, 2])
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_streaming_chunk_retries_then_accepts_and_releases_payload(self):
         chunk = flow_analysis_coordinator._streaming_chunk(
             [
@@ -3551,6 +3700,39 @@ class FlowAnalysisTest(unittest.TestCase):
         self.assertEqual(operations["peak_active_partition_count"], 2)
         self.assertEqual(operations["reanalyzed_partition_count"], 3)
 
+    def test_hunt_plans_chunks_and_cumulative_synthesis_with_their_profile_budgets(self):
+        def member(name, budget):
+            route = replace(
+                self.spec(name).route,
+                execution_profile=name,
+                analysis_profile={"max_analysis_item_tokens": budget},
+            )
+            return ResolvedAgentExecution(route=route)
+
+        chunk = member("triage", 1000)
+        synthesis = member("summary", 2000)
+        spec = replace(chunk, route_set=RouteSet(
+            default=chunk, configured=True,
+            routes={"high-volume": chunk, "reasoning": synthesis,
+                    "synthesis": synthesis, "planner": synthesis},
+        ))
+        observed = {}
+
+        def chunks(*, limits, **kwargs):
+            observed["chunk"] = limits["maximum_evidence_tokens_per_item"]
+            return self.accepted_streaming_chunks(**kwargs)
+
+        def summarize(*, limits, **kwargs):
+            observed["synthesis"] = limits["maximum_evidence_tokens_per_item"]
+            return self.accepted_synthesis(**kwargs)
+
+        api = FakeFlowApi([flow_row("C.1", "F.1")], {("C.1", "F.1"): [{"Value": "row"}]})
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(self, "spec", return_value=spec):
+            self.run_analysis(api, Path(directory), streaming=chunks, synthesis=summarize)
+
+        self.assertEqual(observed, {"chunk": 1000, "synthesis": 2000})
+
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_hunt_scope_reuses_one_runner_for_chunks_and_synthesis(self):
         api = FakeFlowApi(
             [flow_row("C.1", "F.1")],
@@ -3697,6 +3879,88 @@ class FlowAnalysisTest(unittest.TestCase):
         self.assertEqual(state["checkpoint"]["row_count"], 2)
         self.assertEqual(state["inventory"]["last_successful_check_at"], api.cutoff)
         self.assertTrue(any(item["type"] == "batched_source" for item in api.result_queries))
+
+    def test_incremental_update_checks_prefix_and_keeps_row_references(self):
+        api = FakeFlowApi(
+            [flow_row("C.1", "F.1", state="RUNNING"), flow_row("C.2", "F.2", state="RUNNING")],
+            {("C.1", "F.1"): [{"Value": "old1"}], ("C.2", "F.2"): [{"Value": "old2"}]},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            full = self.run_analysis(api, root)
+            for index, source in enumerate(api.inventory, start=1):
+                source["Flow"].update(state="FINISHED", total_collected_rows=2)
+                api.rows[(f"C.{index}", f"F.{index}")].append({"Value": f"late{index}"})
+            state_path = Path(full["analysis_state_file"])
+            before = json.loads(state_path.read_text())
+            api.rows[("C.1", "F.1")][0]["Value"] = "replaced"
+            with self.assertRaisesRegex(RuntimeError, "changed within its accepted prefix"):
+                self.run_analysis(api, root, update=True)
+            failed = json.loads(state_path.read_text())
+            self.assertEqual(before["inventory"]["source_positions"], failed["inventory"]["source_positions"])
+            self.assertEqual(before["checkpoint"], failed["checkpoint"])
+            api.rows[("C.1", "F.1")][0]["Value"] = "old1"
+            work_rows = []
+            def track(*, work_items, **kwargs):
+                for work in work_items:
+                    work_rows.extend(work["provenance"])
+                    yield from self.accepted_streaming_chunks(work_items=[work], **kwargs)
+
+            update = self.run_analysis(api, root, update=True, streaming=track)
+            self.assertEqual([ref.split("-R")[-1] for ref in work_rows], ["2", "4"])
+            self.assertEqual(update["reviewed_row_count"], 2)
+            after = json.loads(state_path.read_text())
+            self.assertEqual(after["checkpoint"]["row_count"], 4)
+            self.assertEqual([x["row_count"] for x in after["inventory"]["source_positions"]["sources"].values()], [2, 2])
+            prior_queries = len(api.result_queries)
+            repeated = self.run_analysis(api, root, update=True,
+                                         synthesis=mock.Mock(side_effect=AssertionError("duplicate synthesis")))
+            self.assertEqual(repeated["reviewed_row_count"], 0)
+            self.assertEqual(len(api.result_queries), prior_queries)
+
+    def test_legacy_manual_update_retains_overlap_and_explains_limit(self):
+        api = FakeFlowApi([flow_row("C.1", "F.1")], {("C.1", "F.1"): [{"Value": "one"}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = self.run_analysis(api, root)
+            path = Path(first["analysis_state_file"])
+            state = json.loads(path.read_text())
+            del state["inventory"]["source_positions"]
+            path.write_text(json.dumps(state))
+            api.inventory.append(flow_row("C.2", "F.2", active_time=api.cutoff))
+            api.rows[("C.2", "F.2")] = [{"Value": "new"}]
+            updated = self.run_analysis(api, root, update=True)
+            self.assertIn("Legacy timestamp-based update", updated["chat_summary"])
+            self.assertEqual(updated["reviewed_row_count"], 1)
+            self.assertNotIn("source_positions", json.loads(path.read_text())["inventory"])
+
+    def test_source_gaps_do_not_advance_update_offsets(self):
+        api = FakeFlowApi([flow_row("C.1", "F.1")], {("C.1", "F.1"): [{"Value": "one"}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = self.run_analysis(api, root)
+            path = Path(result["analysis_state_file"])
+            prior = json.loads(path.read_text())
+            api.inventory.append(flow_row("C.2", "F.2"))
+            with self.assertRaisesRegex(RuntimeError, "reports 1 rows"):
+                self.run_analysis(api, root, update=True)
+            after = json.loads(path.read_text())
+            self.assertEqual(prior["inventory"]["source_positions"], after["inventory"]["source_positions"])
+            self.assertEqual(prior["checkpoint"], after["checkpoint"])
+            api.rows["C.2", "F.2"] = [{"Value": "late"}]
+            self.assertEqual(self.run_analysis(api, root, update=True)["reviewed_row_count"], 1)
+
+    def test_native_batched_query_keeps_case_source_fields_inside_payload(self):
+        binary = Path(os.environ.get("VELO_BIN", "/nonexistent"))
+        if not binary.is_file():
+            self.skipTest("native Velociraptor binary unavailable")
+        query = flow_analysis_runtime._batched_projected_query(None)
+        query = query.replace("source(client_id=ClientId, flow_id=FlowId, artifact=ArtifactName)",
+                              "chain(a={SELECT 'other' AS ClientId, 'other' AS FlowId, 'other' AS _SourceClientId FROM scope()})")
+        env = "SourcesJson=" + json.dumps([{"ClientId": "C.real", "FlowId": "F.real", "ArtifactName": "A"}])
+        value = json.loads(subprocess.check_output([str(binary), "query", "--format=json", "--env", env, query]))[0]
+        self.assertEqual((value["_SourceClientId"], value["_SourceFlowId"]), ("C.real", "F.real"))
+        self.assertEqual(value["_AnalysisPayload"]["_SourceClientId"], "other")
 
     def test_full_rebuild_prunes_superseded_update_aliases(self):
         api = FakeFlowApi([flow_row("C.1", "F.1")], {("C.1", "F.1"): [{"Value": "one"}]})
@@ -3876,6 +4140,7 @@ class FlowAnalysisTest(unittest.TestCase):
         self.assertEqual(accepted_state["checkpoint"]["generation"], 2)
         self.assertEqual(accepted_state["inventory"]["last_successful_check_at"], api.cutoff)
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_hunt_local_input_limit_debug_records_rendered_prompt_budget(self):
         from tests.test_agent_diagnostics import FakeAdapter
 
@@ -4184,13 +4449,77 @@ class FlowAnalysisTest(unittest.TestCase):
             flow_analysis_coordinator.MAX_FAILED_CHUNK_ERROR_CHARS,
         )
 
+    def test_report_counts_hunt_roster_separately_from_retries_flows_and_rows(self):
+        baseline = {f"C.{i}" for i in range(32)}
+        flows = [flow_row(f"C.{i}", f"F.{i}") for i in range(27)]
+        flows.extend([
+            flow_row("", "F.no_client_id", state="FINISHED"),
+            flow_row("C.0", "F.retry", state="ERROR"),
+            flow_row("C.27", "F.failed", state="ERROR"),
+            flow_row("C.28", "F.open", state="RUNNING"),
+            flow_row("C.29", "F.unknown", state="NEW_SERVER_STATE"),
+            flow_row("C.other", "F.other"),
+        ])
+        for item in flows:
+            item["Flow"]["total_collected_rows"] = 0
+        flows[0]["Flow"]["total_collected_rows"] = 1
+        api = FakeFlowApi(flows, {("C.0", "F.0"): [{"V": 1}]})
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_analysis(api, Path(directory), baseline_ids=baseline, server_stats={"total_clients_scheduled": 35})
+            state = json.loads(Path(result["analysis_state_file"]).read_text())
+            report = Path(result["analysis_memory_file"]).read_text()
+        stats = result["host_execution"]
+        self.assertEqual(stats, state["inventory"]["host_execution"])
+        self.assertEqual(stats["target_count"], 32)
+        self.assertEqual(stats["responded_count"], 30)
+        self.assertEqual(stats["completed_count"], 27)
+        self.assertEqual(stats["terminal_count"], 28)
+        self.assertEqual(result["target_execution_coverage"], "provisional")
+        self.assertEqual(stats["unknown_count"], 1)
+        self.assertEqual(stats["no_observed_flow_client_id_sample"], ["C.30", "C.31"])
+        self.assertEqual(state["inventory"]["completion_ratio"], 27 / 32)
+        for text in (result["chat_summary"], report):
+            for phrase in ("32 baseline targets", "27 successfully completed", "1 failed",
+                           "1 open", "1 unknown state", "2 without an identified flow",
+                           "1 additional host outside the baseline", "1 flow without a client ID", "35 clients scheduled"):
+                self.assertIn(phrase, text)
+        self.assertIn("Successful terminal flows: 29", report)
+        self.assertIn("Cumulative reviewed rows: 1", report)
+        self.assertIn("`C.30`, `C.31`", report)
+
+    def test_last_target_finishing_after_preflight_updates_hunt_coverage(self):
+        api = FakeFlowApi([flow_row("C.1", "F.1")], {("C.1", "F.1"): [{"V": 1}]})
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_analysis(api, Path(directory), baseline_ids={"C.1"}, target_coverage="provisional")
+            state = json.loads(Path(result["analysis_state_file"]).read_text())
+        self.assertEqual(result["target_execution_coverage"], "complete")
+        self.assertEqual(state["coverage"]["target_execution"], "complete")
+        self.assertEqual(result["host_execution"]["completed_count"], 1)
+
+    def test_count_only_hunt_cannot_certify_completion_of_baseline_members(self):
+        api = FakeFlowApi([flow_row("C.1", "F.1")], {("C.1", "F.1"): [{"V": 1}]})
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_analysis(api, Path(directory), targeted=25)
+            state = json.loads(Path(result["analysis_state_file"]).read_text())
+        self.assertIsNone(state["inventory"]["completion_ratio"])
+        self.assertEqual(result["completion_warning"], "")
+        self.assertIn("recorded target count 25, membership unavailable", result["chat_summary"])
+
+    def test_legacy_report_does_not_treat_flows_as_hosts_or_zero_as_known_scope(self):
+        inventory = {"targeted_client_count": 0, "completed_client_count": 22,
+                     "flow_counts": {flow_analysis.FLOW_SUCCESSFUL_TERMINAL: 31}}
+        report = flow_analysis_coordinator.render_hunt_report({"inventory": inventory}, question="Review")
+        self.assertIn("Total targeted hosts: unknown", report)
+        self.assertIn("Distinct hosts with a successful flow: 22", report)
+        self.assertIn("Successful terminal flows: 31", report)
+
     def test_less_than_seventy_percent_completion_is_warned(self):
         api = FakeFlowApi(
             [flow_row("C.1", "F.1"), flow_row("C.2", "F.2")],
             {("C.1", "F.1"): [{"V": 1}], ("C.2", "F.2"): [{"V": 2}]},
         )
         with tempfile.TemporaryDirectory() as directory:
-            result = self.run_analysis(api, Path(directory), targeted=10)
+            result = self.run_analysis(api, Path(directory), baseline_ids={f"C.{i}" for i in range(10)})
             state = json.loads(Path(result["analysis_state_file"]).read_text())
         self.assertIn("20.0%", result["completion_warning"])
         self.assertEqual(state["inventory"]["completion_ratio"], 0.2)
@@ -4433,6 +4762,7 @@ class FlowAnalysisTest(unittest.TestCase):
         )
 
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_public_hunt_selectors_share_one_prompt_limit_across_artifacts_and_hunts(self):
         from vraptor import cli
         from vraptor.hunt import command as hunt
@@ -4442,7 +4772,7 @@ class FlowAnalysisTest(unittest.TestCase):
             {"hunt_id": "H.2", "artifacts": ["Artifact.B", "Artifact.C"]},
         ]
         for row in hunts:
-            row.update(state="STOPPED", hunt_description="dfir-group=example")
+            row.update(state="STOPPED", hunt_description="IR1 dfir-group=example")
         artifacts = [artifact for row in hunts for artifact in row["artifacts"]]
         api = FakeFlowApi(
             [flow_row("C.1", f"F.{i}", artifact=name) for i, name in enumerate(artifacts)],

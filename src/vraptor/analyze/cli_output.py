@@ -37,6 +37,7 @@ _PROGRESS_KEYS = (
     "flow_id",
     "task_id",
     "mode",
+    "work_unit",
     "acquired",
     "emitted",
     "accepted",
@@ -63,6 +64,8 @@ _PROGRESS_KEYS = (
     "provider_error_param",
     "retryable",
     "retry_after_seconds",
+    "provider_effective_concurrency",
+    "provider_cooldown_seconds",
     "retry_delay_seconds",
     "elapsed_seconds",
     "heartbeat",
@@ -81,6 +84,8 @@ _AGENT_METADATA_KEYS = {
     "provider_error_param",
     "retryable",
     "retry_after_seconds",
+    "provider_effective_concurrency",
+    "provider_cooldown_seconds",
 }
 _IMMEDIATE_STATUSES = {
     "complete",
@@ -142,6 +147,17 @@ def add_analysis_output_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     add_progress_args(parser)
+
+
+UNFINISHED_STATUSES = frozenset({"failed", "partial", "complete_with_failures", "provisional", "incomplete"})
+
+
+def has_unfinished_status(payload: Mapping[str, Any]) -> bool:
+    """True when the result, or any analysis listed in it, failed or covers only part of the evidence."""
+    statuses = [payload.get("status")] + [
+        item.get("status") for item in payload.get("analyses") or [] if isinstance(item, Mapping)
+    ]
+    return any(str(status or "") in UNFINISHED_STATUSES for status in statuses)
 
 
 def emit_final_result(
@@ -209,6 +225,8 @@ def _path_lines(payload: Mapping[str, Any]) -> list[str]:
         ),
         ("State", ("host_state_file", "state_file", "analysis_state_file")),
         ("Checkpoint", ("request_checkpoint_file",)),
+        ("Partial checkpoint", ("partial_checkpoint_file",)),
+        ("Group report", ("group_report_file",)),
         ("Plan", ("analysis_plan_file",)),
         ("Output", ("output",)),
         ("Debug", ("validation_debug_file",)),
@@ -297,6 +315,14 @@ def render_final_text(payload: Mapping[str, Any]) -> str:
             display_coverage.pop("target_execution_status", None)
         lines.extend(_coverage_lines(display_coverage))
     lines.extend(_count_lines(root))
+    projection = root.get("group_progress") or {}
+    if projection.get("status") == "unavailable":
+        lines.append(str(projection.get("reason") or "Group coverage unavailable."))
+    for group in projection.get("groups") or []:
+        counts = group["counts"]
+        outcomes = (f"{number} {outcome.replace('_', ' ')}" for outcome, number in counts.items()
+                    if number and outcome not in {"members", "selected"})
+        lines.append(f"{group['group']} ({counts['selected']} selected) · " + ", ".join(outcomes))
     if has_nested_representative:
         lines.extend(_count_lines(representative))
     if len(analyses) > 1:
@@ -433,7 +459,7 @@ class ProgressReporter:
         )
         for key in _PROGRESS_KEYS:
             value = state.get(key)
-            if value in (None, "", False):
+            if value is None or value == "" or value is False:
                 continue
             parts.append(f"{key}={_safe_token(value)}")
         return " ".join(parts)
@@ -565,9 +591,10 @@ class ProgressReporter:
             return
         with self._lock:
             state = {**self._state, "heartbeat": 1}
-            if self._task_states:
+            if state["phase"] == "provider" and self._task_states:
                 state.update(
                     {
+                        "work_unit": "provider_tasks",
                         "active": sum(
                             1
                             for task_status in self._task_states.values()

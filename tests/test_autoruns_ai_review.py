@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from vraptor.agent.config import ResolvedAgentExecution, ResolvedAgentRoute
 from vraptor.autoruns import ai_review as autoruns_ai_review
 from vraptor.autoruns import reporting as autoruns_reporting
@@ -60,6 +62,7 @@ def focused_response(recommendations):
 
 
 class AutorunsAiReviewTest(unittest.TestCase):
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_specialized_prompts_use_four_priorities_separate_from_confidence(self):
         args = {"csv_text": "ReviewId\n", "part_number": 1, "part_count": 1, "row_count": 0}
         prompts = [
@@ -111,6 +114,7 @@ class AutorunsAiReviewTest(unittest.TestCase):
         self.assertEqual(rows[1]["Severity"], "info")
         self.assertNotIn("report_priority", rows[2])
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_line_v2_prompt_contract_is_stable(self):
         csv_text = "RowId,ExampleCategory,ImagePath,LaunchString,Signer,Total\n"
         general = autoruns_ai_review._prompt(
@@ -131,6 +135,7 @@ class AutorunsAiReviewTest(unittest.TestCase):
         self.assertIn("finish with END", focused)
         self.assertNotIn("required JSON", general)
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_review_protocols_preserve_tabs_in_final_reason(self):
         suspicious, potential_golden = autoruns_ai_review._validate_result(
             "SUSPICIOUS\t1\thigh\tSuspicious\tlaunch.\n"
@@ -340,7 +345,7 @@ class AutorunsAiReviewTest(unittest.TestCase):
             nonlocal attempts
             attempts += 1
             if attempts == 1:
-                return "BROKEN\nEND", {}
+                return "BROKEN\t1\tUnknown flag.\nEND", {}
             raise RuntimeError(
                 "provider API request failed: openai provider_error"
             )
@@ -493,6 +498,7 @@ class AutorunsAiReviewTest(unittest.TestCase):
             workdir = Path(temp_dir)
             active_runner = autoruns_ai_review._review_runner(execution=execution)
             payload, usage = asyncio.run(autoruns_ai_review.run_agent_text_async(
+                stage="autoruns-classification",
                 prompt="review these rows",
                 workdir=workdir,
                 runner=active_runner,
@@ -577,6 +583,96 @@ class AutorunsAiReviewTest(unittest.TestCase):
         self.assertEqual(result["potential_golden_rows"], [])
         self.assertEqual(result["manifest"]["reviewed_group_count"], 0)
         self.assertEqual(result["manifest"]["part_count"], 0)
+
+    def test_exhausted_provider_rate_limit_skips_native_validation_retry(self):
+        for mode, assessment in (("legacy", False), ("triage-assessment", False), ("triage-assessment", True)):
+            with self.subTest(mode=mode, assessment=assessment), mock.patch.dict(
+                "os.environ", AI_SKILLS_ANALYSIS_CONTRACT=mode,
+            ):
+                self._check_exhausted_rate_limit(assessment)
+
+    def _check_exhausted_rate_limit(self, assessment):
+        runner = mock.Mock()
+        exhausted = autoruns_ai_review.agent_runtime.AgentResult(
+            task_id="task", status="failed", elapsed_seconds=1, error_classification="rate_limit",
+            error="quota", output="", output_file="", manifest_file="", events_file="",
+        )
+        if assessment:
+            runner.run.side_effect = [
+                mock.Mock(status="succeeded", output="SUSPICIOUS\t1\tUnexpected path\nEND", usage={}),
+                exhausted,
+            ]
+        else:
+            runner.run.return_value = exhausted
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            autoruns_ai_review, "_review_runner", return_value=runner
+        ):
+            root = Path(directory)
+            store = autoruns_ai_review.recovery.ChunkStore(root / "generation")
+            with self.assertRaisesRegex(autoruns_ai_review.AutorunsAiReviewError, "provider_rate_limit_exhausted"):
+                autoruns_ai_review.classify_streaming_rows(
+                    [{"ImagePath": "image", "Total": 1}], workdir=root,
+                    execution=_test_execution(), part_checkpoint=store,
+                )
+            self.assertTrue(store.failed)
+            self.assertEqual(runner.run.call_count, 2 if assessment else 1)
+            if not assessment:
+                self.assertFalse(store.directory.exists())
+
+    def test_focused_rmm_retry_reuses_accepted_recommendation_by_exact_input(self):
+        rows = [{"ReviewId": f"private-ref-{i}", "ImagePath": f"private-image-{i}"} for i in range(3)]
+        dispatched = []
+        failing = True
+        def execute(prompt, **_kwargs):
+            row = next(csv.DictReader(io.StringIO(prompt.rsplit("CSV:\n", 1)[1])))
+            dispatched.append(row["ReviewId"])
+            if failing and row["ReviewId"] == "private-ref-1":
+                raise RuntimeError("temporary provider failure")
+            return f"RECOMMENDATION\t{row['ReviewId']}\tnotable\tlow\thigh\ttrue\tConfirm ownership.\nEND", {"input_tokens": 5}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            store = autoruns_ai_review.recovery.ChunkStore(root / "generation")
+            kwargs = dict(workdir=root, use_case="autoruns-rmm", execution=_test_execution(),
+                          maximum_rows_per_part=1, executor=execute, part_checkpoint=store)
+            with self.assertRaises(autoruns_ai_review.AutorunsAiReviewError):
+                autoruns_ai_review.review_focused_rows_streaming(rows, **kwargs)
+            self.assertTrue(store.failed)
+            self.assertNotIn("private-", "".join(p.read_text() for p in store.directory.glob("*.json")))
+            failing = False
+            dispatched.clear()
+            # Use a freshly opened store, as a separate process would.
+            kwargs["part_checkpoint"] = autoruns_ai_review.recovery.ChunkStore(store.directory)
+            result = autoruns_ai_review.review_focused_rows_streaming(rows, **kwargs)
+            self.assertNotIn("private-ref-0", dispatched)
+            self.assertIn("private-ref-1", dispatched)
+            self.assertEqual(result["manifest"]["reused_part_count"] + len(dispatched), 3)
+            self.assertEqual(result["manifest"]["usage"], {"input_tokens": 5 * len(dispatched)})
+            self.assertCountEqual([r["review_id"] for r in result["recommendations"]], [r["ReviewId"] for r in rows])
+            dispatched.clear()
+            rows[0]["ImagePath"] = "changed-image"
+            result = autoruns_ai_review.review_focused_rows_streaming(rows, **kwargs)
+            self.assertEqual(dispatched, ["private-ref-0"])
+            self.assertEqual(result["manifest"]["reused_part_count"], 2)
+
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_general_and_dedup_restore_their_own_validated_decisions(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            store = autoruns_ai_review.recovery.ChunkStore(root / "generation")
+            for dedup in (True, False):
+                with self.subTest(dedup=dedup):
+                    rows = [{"TotalRows" if dedup else "Total": 2, "ImagePath": "private-image.exe"}]
+                    execute = mock.Mock(return_value=("SUSPICIOUS\t1\thigh\tReview lineage.\nEND", {}))
+                    kwargs = dict(workdir=root, execution=_test_execution(), executor=execute,
+                                  dedup_contract=dedup, part_checkpoint=store)
+                    first = autoruns_ai_review.classify_streaming_rows(rows, **kwargs)
+                    second = autoruns_ai_review.classify_streaming_rows(rows, **kwargs)
+                    self.assertEqual(execute.call_count, 1)
+                    self.assertEqual(second["manifest"]["reused_part_count"], 1)
+                    self.assertEqual(first["suspicious_rows"], second["suspicious_rows"])
+                    self.assertEqual(second["suspicious_rows"][0]["ImagePath"], "private-image.exe")
+            self.assertNotIn("private-image", "".join(p.read_text() for p in store.directory.glob("*.json")))
 
     def test_focused_review_caps_rows_per_part(self):
         rows = [

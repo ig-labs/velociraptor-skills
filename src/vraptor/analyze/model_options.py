@@ -4,6 +4,7 @@ import argparse
 from dataclasses import replace
 from types import MappingProxyType
 
+from vraptor.agent.cli import add_route_profile_argument
 from vraptor.agent.config import SourceProvenance, resolve_agent_execution
 from vraptor.agent.model_budgets import (
     MIN_INPUT_TOKENS,
@@ -14,7 +15,7 @@ from vraptor.agent.model_budgets import (
 from vraptor.analyze import limits as analysis_limits
 
 
-ROUTE_FIELDS = ("execution_profile", "model", "reasoning_effort", "ai_config_file")
+ROUTE_FIELDS = ("execution_profile", "model", "reasoning_effort", "ai_config_file", "route_profile")
 BUDGET_FIELDS = (
     "max_input_tokens",
     "max_output_tokens",
@@ -43,6 +44,7 @@ def add_arguments(parser):
     group.add_argument(
         "--execution-profile", help="Select a saved AI execution profile."
     )
+    add_route_profile_argument(group)
     group.add_argument(
         "--ai-config-file", metavar="PATH", help="Select an analyst-agents.toml file."
     )
@@ -94,6 +96,29 @@ def resolve(args, *, resolver=None, allow_missing_credentials=False):
     execution = resolver(
         cli_values=cli, allow_missing_credentials=allow_missing_credentials
     )
+    route_set = execution.route_set
+    if route_set is None or not route_set.configured:
+        return _apply_budget_options(args, execution)
+    if not any(getattr(args, name, None) is not None for name in ("model", *BUDGET_FIELDS)):
+        # Selecting profiles alone preserves their saved budgets and provenance.
+        limits = analysis_limits.resolve_analysis_limits(
+            execution=route_set.default, environment_layers=route_set.budget_environment,
+        )
+        return execution, limits.for_execution(route_set.default)
+
+    default, limits = _apply_budget_options(args, route_set.default, route_set.budget_environment)
+    profiles = {default.route.execution_profile: default}
+    routes = {}
+    for route, member in route_set.routes.items():
+        name = member.route.execution_profile
+        if name not in profiles:
+            profiles[name], _ = _apply_budget_options(args, member, route_set.budget_environment)
+        routes[route] = profiles[name]
+    bounded = replace(route_set, default=default, routes=MappingProxyType(routes))
+    return replace(default, route_set=bounded), limits
+
+
+def _apply_budget_options(args, execution, environment_layers=None):
     route = execution.route
     reference = model_budget(
         route.provider,
@@ -120,7 +145,7 @@ def resolve(args, *, resolver=None, allow_missing_credentials=False):
                 field_sources=MappingProxyType(preliminary_sources),
             ),
         ),
-        validate=False,
+        environment_layers=environment_layers, validate=False,
     )
 
     def ceiling(field, published, fallback):
@@ -238,7 +263,7 @@ def resolve(args, *, resolver=None, allow_missing_credentials=False):
             field_sources=MappingProxyType(provenance),
         ),
     )
-    limits = analysis_limits.resolve_analysis_limits(execution=execution).for_execution(
-        execution
-    )
+    limits = analysis_limits.resolve_analysis_limits(
+        execution=execution, environment_layers=environment_layers,
+    ).for_execution(execution)
     return execution, limits

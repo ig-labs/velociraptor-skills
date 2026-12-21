@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -13,15 +14,16 @@ from vraptor.logging.command import LINE_FIELDS_RE, _line_fields
 from vraptor.logging.token_usage import LOG_FILENAME, RETRY_FIELDS, TOKEN_FIELDS
 
 
-def _counts(record: dict) -> dict:
+def token_counts(record: dict, *, partial: bool = False) -> dict:
     counts = {key: record.get(key) for key in TOKEN_FIELDS}
     for value in counts.values():
         if value is not None and (type(value) is not int or value < 0):
             raise ValueError("invalid_token_counter")
-    if (all(counts[key] is not None for key in TOKEN_FIELDS[:3])
-            and counts["input_tokens"] + counts["output_tokens"] != counts["total_tokens"]):
-        raise ValueError("inconsistent_token_total")
-    if (counts["cached_input_tokens"] is not None and counts["input_tokens"] is not None
+    if all(counts[key] is not None for key in TOKEN_FIELDS[:3]):
+        split = counts["input_tokens"] + counts["output_tokens"]
+        if split > counts["total_tokens"] or (not partial and split != counts["total_tokens"]):
+            raise ValueError("inconsistent_token_total")
+    if (not partial and counts["cached_input_tokens"] is not None and counts["input_tokens"] is not None
             and counts["cached_input_tokens"] > counts["input_tokens"]):
         raise ValueError("invalid_cached_input")
     return counts
@@ -29,6 +31,98 @@ def _counts(record: dict) -> dict:
 
 def _total(records: list[dict]) -> dict:
     return {key: sum(record.get(key) or 0 for record in records) for key in TOKEN_FIELDS}
+
+
+def _group_key(row: dict, group_by: tuple[str, ...]) -> tuple[str, ...]:
+    values = []
+    for field in group_by:
+        value = row.get(field)
+        if value is not None and (not isinstance(value, str)
+                                  or value and not operations.SAFE_IDENTIFIER_RE.fullmatch(value)):
+            raise ValueError("invalid_usage_group_label")
+        values.append(value or "unknown")
+    return tuple(values)
+
+
+def _add_group(groups: dict, key: tuple[str, ...], counts: dict, requests: int) -> None:
+    group = groups.setdefault(key, Counter())
+    group["requests"] += requests
+    group.update({field: counts[field] or 0 for field in TOKEN_FIELDS})
+
+
+def summary_routing_groups(row: dict, group_by: tuple[str, ...]) -> dict | None:
+    """Read the optional on-disk breakdown only when it reconciles to the operation."""
+    if "routing_groups" not in row:
+        return None
+    rows = row["routing_groups"]
+    if not isinstance(rows, list):
+        raise ValueError("invalid_routing_groups")
+    groups: dict = {}
+    partial = row.get("usage_complete") is False
+    for group in rows:
+        if not isinstance(group, dict) or not {"route", "stage"} <= group.keys():
+            raise ValueError("invalid_routing_groups")
+        attempts = group.get("attempts")
+        counts = token_counts(group, partial=partial)
+        if type(attempts) is not int or attempts < 1 or any(v is None for v in counts.values()):
+            raise ValueError("invalid_routing_groups")
+        _add_group(groups, _group_key(group, group_by), counts, attempts)
+    if (sum(group["requests"] for group in groups.values()) != row["attempts"]
+            or _total(list(groups.values())) != token_counts(row, partial=partial)):
+        raise ValueError("routing_group_total_mismatch")
+    return groups
+
+
+def _operation_groups(bucket: dict, group_by: tuple[str, ...], observed: dict) -> dict:
+    groups: dict = {}
+    for request, counts in bucket["requests"].items():
+        _add_group(groups, bucket["group_keys"][request], counts, 1)
+    summary = bucket["summary"]
+    if not summary:
+        return groups
+    detailed = summary["routing_groups"]
+    if detailed is not None:
+        check_routing_attribution(groups, detailed, group_by)
+        return detailed
+    # A legacy summary can outlive some request rows. Only its residual
+    # counters lack attribution. Retain the stage from every surviving row.
+    missing = summary["attempts"] - len(bucket["requests"])
+    if missing:
+        remainder = token_counts({field: summary[field] - observed[field] for field in TOKEN_FIELDS},
+                                 partial=not summary["usage_complete"])
+        _add_group(groups, ("unknown",) * len(group_by), remainder, missing)
+    return groups
+
+
+def _one_dimension(groups: dict, column: int) -> dict:
+    projected: dict = {}
+    for key, counts in groups.items():
+        projected.setdefault((key[column],), Counter()).update(counts)
+    return projected
+
+
+def check_routing_attribution(observed: dict, detailed: dict, group_by: tuple[str, ...]) -> None:
+    """Reconcile known counters and each available dimension against the retained summary."""
+    _check_attribution(observed, detailed)
+    if len(group_by) == 2:
+        # A legacy progress or request row can have just one usable label.
+        for column in range(2):
+            _check_attribution(_one_dimension(observed, column), _one_dimension(detailed, column))
+
+
+def _check_attribution(observed: dict, detailed: dict) -> None:
+    for key, counts in observed.items():
+        if "unknown" in key:
+            continue
+        expected = detailed.get(key, {})
+        same_requests = counts["requests"] == expected.get("requests")
+        if any(value > expected.get(field, 0) or same_requests and value != expected[field]
+               for field, value in counts.items()):
+            raise ValueError("routing_group_request_mismatch")
+
+
+def _group_rows(groups: dict, group_by: tuple[str, ...]) -> list[dict]:
+    return [{**dict(zip(group_by, key)), **counts} for key, counts in sorted(groups.items())]
 
 
 def _read(path: Path) -> list[str]:
@@ -52,8 +146,10 @@ def _read(path: Path) -> list[str]:
     return data.decode("utf-8").splitlines()
 
 
-def summarize(directory: Path, *, ledger_only: bool = False) -> dict:
+def summarize(directory: Path, *, ledger_only: bool = False, group_by: tuple[str, ...] = ()) -> dict:
     """Use each operation summary once; recover unsummarized progress requests."""
+    if set(group_by) - {"stage", "route"} or len(set(group_by)) != len(group_by):
+        raise ValueError("Use each --group-by field (stage, route) at most once.")
     buckets: dict[str, dict] = {}
     issues: list[dict] = []
     files: list[str] = []
@@ -104,8 +200,15 @@ def summarize(directory: Path, *, ledger_only: bool = False) -> dict:
                         if not fields.get("request_id"):
                             raise ValueError("progress_request_without_identity")
                         row = {key: int(fields[key]) if key in fields else None for key in TOKEN_FIELDS}
+                        row.update({field: fields.get(field) for field in group_by})
+                        # Older progress events omit the availability flag. Some
+                        # providers return a total without its input/output split.
+                        split = (row["input_tokens"] or 0) + (row["output_tokens"] or 0)
+                        partial = ((row["total_tokens"] or 0) > split
+                                   or (row["cached_input_tokens"] or 0) > (row["input_tokens"] or 0))
                         row.update(operation_id=match["operation"], timestamp=match["timestamp"],
-                                   request_id=fields["request_id"], usage_status="reported")
+                                   request_id=fields["request_id"],
+                                   usage_status=fields.get("usage_status") or ("partial" if partial else "reported"))
                         event = "request_usage"
                     op = row.get("operation_id", "")
                     if not isinstance(op, str) or not operations.OPERATION_ID_RE.fullmatch(op):
@@ -116,13 +219,15 @@ def summarize(directory: Path, *, ledger_only: bool = False) -> dict:
                     timestamp = datetime.fromisoformat(row["timestamp"])
                     if timestamp.tzinfo is None:
                         raise ValueError("timestamp_without_timezone")
-                    bucket = buckets.setdefault(op, {"requests": {}, "summary": None, "timestamp": timestamp,
+                    bucket = buckets.setdefault(op, {"requests": {}, "group_keys": {}, "summary": None, "timestamp": timestamp,
                                                       "conflict": False, "progress_added": 0, "started": False})
                     bucket["timestamp"] = max(bucket["timestamp"], timestamp)
                     if event == "operation_started":
                         bucket["started"] = True
                         continue
-                    counts = _counts(row)
+                    partial = (row.get("usage_complete") is False if event == "operation_summary"
+                               else row.get("usage_status") == "partial")
+                    counts = token_counts(row, partial=partial)
                     if event == "operation_summary":
                         attempts = row.get("attempts")
                         if (type(attempts) is not int or attempts < 0 or any(v is None for v in counts.values())
@@ -138,6 +243,8 @@ def summarize(directory: Path, *, ledger_only: bool = False) -> dict:
                                        "complete", "failed", "interrupted", "cancelled"} else "unknown",
                                    "usage_complete": row.get("usage_complete") is True,
                                    "log_complete": row.get("log_complete") is True}
+                        if group_by:
+                            summary["routing_groups"] = summary_routing_groups(row, group_by)
                         if bucket["summary"] is not None and bucket["summary"] != summary:
                             bucket["conflict"] = True
                             issue("conflicting_operation_summaries", path.name, number, op)
@@ -157,6 +264,15 @@ def summarize(directory: Path, *, ledger_only: bool = False) -> dict:
                             bucket["conflict"] = buckets[owner]["conflict"] = True
                             issue("request_identity_in_multiple_operations", path.name, number, op)
                     existing = bucket["requests"].get(request)
+                    if group_by:
+                        key = _group_key(row, group_by)
+                        previous = bucket["group_keys"].setdefault(request, key)
+                        if any(a != b and "unknown" not in (a, b) for a, b in zip(previous, key)):
+                            raise ValueError("conflicting_request_attribution")
+                        if previous != key:
+                            bucket["group_keys"][request] = tuple(
+                                b if a == "unknown" else a for a, b in zip(previous, key)
+                            )
                     if existing is not None:
                         if existing != counts:
                             bucket["conflict"] = True
@@ -179,6 +295,7 @@ def summarize(directory: Path, *, ledger_only: bool = False) -> dict:
     for op in sorted({task[0] for task in started - completed}):
         issue("progress_requests_without_terminal_usage", operation=op)
     result = []
+    retained_groups: dict = {}
     for op, bucket in sorted(buckets.items(), key=lambda pair: pair[1]["timestamp"]):
         observed = _total(list(bucket["requests"].values()))
         summary = bucket["summary"]
@@ -193,6 +310,12 @@ def summarize(directory: Path, *, ledger_only: bool = False) -> dict:
         else:
             issue("operation_without_terminal_summary" if bucket["started"] else "operation_summary_unavailable",
                   operation=op)
+        if group_by and not bucket["conflict"]:
+            try:
+                groups = _operation_groups(bucket, group_by, observed)
+            except ValueError as exc:
+                issue(str(exc), operation=op)
+                bucket["conflict"] = True
         if bucket["conflict"]:
             issue("operation_excluded_due_to_conflict", operation=op)
             continue
@@ -207,11 +330,16 @@ def summarize(directory: Path, *, ledger_only: bool = False) -> dict:
                        "progress_requests_added": bucket["progress_added"],
                        "requests_covered_only_by_summary": max(0, summary["attempts"] - n) if summary else 0,
                        **({k: summary[k] for k in TOKEN_FIELDS} if summary else observed)})
+        if group_by:
+            result[-1]["groups"] = _group_rows(groups, group_by)
+            for key, counts in groups.items():
+                _add_group(retained_groups, key, counts, counts["requests"])
     if not result:
         issue("no_usage_records")
     return {"schema_version": 1, "scope": "retained_vraptor_usage", "lifetime_complete": False,
             "codex_session_usage_included": False, "totals": _total(result),
             "requests": sum(r["requests"] for r in result), "operation_count": len(result),
+            **({"group_by": list(group_by), "groups": _group_rows(retained_groups, group_by)} if group_by else {}),
             "retry_totals": {key: sum(r[key] for r in result) if result and all(r[key] is not None for r in result)
                              else None for key in RETRY_FIELDS},
             "latest_operation": result[-1] if result else None, "operations": result,
@@ -229,6 +357,11 @@ def render(report: dict) -> str:
              f"Input: {totals['input_tokens']:,}; cached input (included): {totals['cached_input_tokens']:,}; output: {totals['output_tokens']:,}"]
     if latest:
         lines.append(f"Latest operation: {latest['total_tokens']:,} known tokens ({latest['operation_id']}; {latest['status']})")
+    for group in report.get("groups", []):
+        label = " ".join(f"{field}={group[field]}" for field in report["group_by"])
+        lines.append(f"{label}  requests={group['requests']:,}  input={group['input_tokens']:,}  "
+                     f"cached_input={group['cached_input_tokens']:,}  output={group['output_tokens']:,}  "
+                     f"total={group['total_tokens']:,}")
     retries = report["retry_totals"]
     if all(value is not None for value in retries.values()):
         lines.append(f"Retry requests: {retries['retry_attempts']}; transport retries: {retries['transport_retry_attempts']}; correction attempts: {retries['correction_attempts']}")

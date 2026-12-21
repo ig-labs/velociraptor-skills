@@ -9,14 +9,16 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import threading
 import time
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from vraptor.common import atomic_io
 from vraptor.common.clock import now_utc
@@ -32,10 +34,18 @@ from vraptor.collect.catalog import IR_COLLECTION_BUNDLES
 from vraptor.collect.catalog import IR_COLLECTION_GROUPS
 from vraptor.collect.catalog import IR_TARGET_MODES
 from vraptor.collect.catalog import collection_policy_followups
+from vraptor.collect.catalog import named_profile_urgent_artifacts
 from vraptor.collect.catalog import resolve_collection_policy
+from vraptor.collect.monitor_handoff import OPEN_STATES, attach_handoff, flow_set_fingerprint
+from vraptor.autoruns import (
+    BASE_AUTORUNS_ARTIFACT, FILTERED_AUTORUNS_ARTIFACT, LEGACY_FILTERED_AUTORUNS_ARTIFACT,
+)
+from vraptor.autoruns import linux as linux_autoruns
 from vraptor.analyze import cli_output as analysis_cli_output
+from vraptor.analyze import flow as flow_analysis
 from vraptor import context as engagement_context
-from vraptor.collect import layout
+from vraptor import linux_target
+from vraptor.collect import layout, linux_request
 from vraptor.logging import operations as operation_log
 from vraptor.artifacts import persistence as persistence_policy
 from vraptor.analyze import identity as run_identity
@@ -48,10 +58,13 @@ from vraptor.paths import default_case_root
 
 REFERENCE_DIR = resource_root() / "vql"
 CASE_ROOT = default_case_root(REPO_ROOT)
-OPEN_STATES = {"RUNNING", "IN_PROGRESS", "WAITING", "QUEUED"}
+HOST_MONITOR_INTERVAL_SECONDS = 30
+HOST_MONITOR_TIMEOUT_SECONDS = 600
+HOST_WATCHER_IDLE_SECONDS = 300
 DEFAULT_QUEUE_API_TIMEOUT_SECONDS = 60
 DEFAULT_QUEUE_DISCOVERY_TIMEOUT_SECONDS = 60
 DEFAULT_FLOW_QUERY_TIMEOUT_SECONDS = 30
+FLOW_STATUS_BATCH_SIZE = 64
 DEFAULT_ARTIFACT_PREFLIGHT_TIMEOUT_SECONDS = 30
 COLLECTION_COVERAGE_TERMINAL_STATUSES = {"collected", "empty", "not_applicable"}
 TIMELINE_ARTIFACT_LABELS = frozenset(
@@ -79,7 +92,7 @@ ZERO_ROW_FALLBACK_RULES: dict[str, dict[str, Any]] = {
             "Windows.EventLogs.EvtxHunter",
         ],
     },
-    "Windows.Sysinternals.Autoruns": {
+    BASE_AUTORUNS_ARTIFACT: {
         "rule_id": "autoruns",
         "reason": (
             "Autoruns can be incomplete or empty in dead-disk collection paths. Review adjacent ASEP, service, "
@@ -90,6 +103,14 @@ ZERO_ROW_FALLBACK_RULES: dict[str, dict[str, Any]] = {
             "Windows.System.TaskScheduler",
             "Windows.Sys.StartupItems",
         ],
+    },
+    FILTERED_AUTORUNS_ARTIFACT: {
+        "rule_id": "autoruns-filtered",
+        "reason": (
+            "Check flow logs for GoldenDB errors and inspect the effective CollectAll parameter. "
+            "A successful default run reports only entries that survived source filtering."
+        ),
+        "recommended_artifacts": [BASE_AUTORUNS_ARTIFACT],
     },
     "Windows.Registry.TaskCache.HiddenTasks": {
         "rule_id": "hidden-task-cache",
@@ -320,6 +341,11 @@ class ArtifactSpec:
     artifact: str
     env: dict[str, str]
     timeout_seconds: int | None = None
+    urgent: bool = False
+    # Comparison metadata only. Never serialize this into a request, a
+    # submission receipt or a run identity.
+    server_encodings: dict[str, tuple[str, str]] = field(default_factory=dict, compare=False, repr=False)
+    duplicate_parameters: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass
@@ -352,6 +378,7 @@ class FlowRecord:
     artifacts_with_results: list[str]
     requested_specs: list[ArtifactSpec]
     compiled_collector_args: list[dict[str, Any]] = field(default_factory=list)
+    urgent: bool | None = None
 
 
 @dataclass
@@ -369,6 +396,22 @@ class CollectionRequest:
     collection_policy: dict[str, Any] = field(default_factory=dict)
     collection_resolution: dict[str, Any] = field(default_factory=dict)
     flow_timeout_seconds: int | None = None
+    urgent_artifacts: list[str] = field(default_factory=list)
+
+
+# A tracked host action binds these inside its authority context. Direct CLI
+# callers have no extra policy. Both guards execute before a submission intent.
+submission_guard: ContextVar[Callable[[VeloApiClient, ClientRecord, CollectionRequest], None] | None] = ContextVar(
+    "submission_guard", default=None,
+)
+submission_meter: ContextVar[Callable[[ClientRecord, ArtifactSpec], None] | None] = ContextVar(
+    "submission_meter", default=None,
+)
+# Review the whole selection under the collection lock, then check each
+# pending source against the fresh inventory already read before its write.
+submission_recovery: ContextVar[Callable[[dict[str, dict], bool], bool] | None] = ContextVar(
+    "submission_recovery", default=None,
+)
 
 
 def slugify(value: str) -> str:
@@ -446,11 +489,15 @@ def parse_specs_json(specs_json: str) -> list[ArtifactSpec]:
         artifact = item.get("artifact")
         if not artifact:
             continue
+        params = item.get("parameters")
+        env = spec_env_from_parameters(params)
+        entries = params.get("env") if isinstance(params, dict) else None
         specs.append(
             ArtifactSpec(
                 label=str(item.get("artifact")),
                 artifact=str(artifact),
-                env=spec_env_from_parameters(item.get("parameters")),
+                env=env,
+                duplicate_parameters=isinstance(entries, list) and len(env) != len(entries),
                 timeout_seconds=int(item.get("timeout") or 0) or None,
             )
         )
@@ -496,6 +543,32 @@ def bounded_argument_keys(env: dict[str, str]) -> list[str]:
     return sorted(bounded)
 
 
+def _compiled_scope_mismatch(expected: ArtifactSpec, flow: FlowRecord) -> str:
+    if expected.server_encodings:
+        matching = [s for s in flow.requested_specs if s.artifact == expected.artifact]
+        if len(flow.requested_specs) != 1 or any(s.duplicate_parameters for s in matching):
+            return "Ambiguous artifact or parameter in the server request."
+        for compiled in flow.compiled_collector_args:
+            seen = set()
+            entries = compiled.get("env", [])
+            if not isinstance(entries, list):
+                return "Malformed compiled parameters."
+            for entry in entries:
+                key = entry.get("key") if isinstance(entry, dict) else None
+                if not isinstance(key, str):
+                    return "Malformed compiled parameter name."
+                if key in expected.server_encodings:
+                    if key in seen or entry.get("value", "") not in expected.server_encodings[key]:
+                        return f"Conflicting compiled parameter {key}."
+                    seen.add(key)
+    if linux_target.has_alternate_root(expected.artifact, flow.compiled_collector_args):
+        return "Autoruns compiled Root is incompatible with live collection."
+    if (expected.timeout_seconds and flow.request_timeout_seconds
+            and flow.request_timeout_seconds != expected.timeout_seconds):
+        return f"timeout: expected {expected.timeout_seconds}, effective {flow.request_timeout_seconds}"
+    return ""
+
+
 def effective_argument_validation(expected: ArtifactSpec, flow: FlowRecord | None) -> dict[str, Any]:
     if flow is None:
         return {
@@ -518,22 +591,28 @@ def effective_argument_validation(expected: ArtifactSpec, flow: FlowRecord | Non
     ]
     effective_spec = matching_specs[0] if matching_specs else None
     effective_env = dict(sorted((effective_spec.env if effective_spec else {}).items()))
+    comparison_env = _flow_comparison_spec(flow, effective_spec, expected).env if effective_spec else {}
     mismatches: list[str] = []
     all_env_keys = sorted(set(expected.env) | set(effective_env))
     for key in all_env_keys:
         expected_value = expected.env.get(key)
         effective_value = effective_env.get(key)
-        if expected_value != effective_value:
+        if expected_value != comparison_env.get(key):
             mismatches.append(
                 f"{key}: expected {expected_value!r}, effective {effective_value!r}"
             )
     if not matching_specs:
         mismatches.append(f"artifact {expected.artifact!r} is absent from flow.request.specs")
-    if expected.timeout_seconds is not None and flow.request_timeout_seconds != expected.timeout_seconds:
+    if issue := _compiled_scope_mismatch(expected, flow):
+        mismatches.append(issue)
+    if expected.timeout_seconds is not None and flow.request_timeout_seconds is None:
         mismatches.append(
             "timeout: expected "
             f"{expected.timeout_seconds!r}, effective {flow.request_timeout_seconds!r}"
         )
+    if (effective_spec and expected.timeout_seconds and effective_spec.timeout_seconds
+            and effective_spec.timeout_seconds != expected.timeout_seconds):
+        mismatches.append(f"artifact timeout: expected {expected.timeout_seconds}, effective {effective_spec.timeout_seconds}")
     return {
         "status": "validated" if not mismatches else "mismatch",
         "validated": not mismatches,
@@ -779,7 +858,9 @@ def build_policy_specs(
     return specs
 
 
-def get_client_by_id(api: VeloApiClient, client_id: str, fallback_hostname: str = "") -> ClientRecord | None:
+def get_client_by_id(
+    api: VeloApiClient, client_id: str, fallback_hostname: str = "", *, timeout: float = 0,
+) -> ClientRecord | None:
     rows = api.query(
         """
         SELECT
@@ -790,6 +871,7 @@ def get_client_by_id(api: VeloApiClient, client_id: str, fallback_hostname: str 
         WHERE client_id = ClientId
         """,
         {"ClientId": client_id},
+        timeout=timeout,
     )
     if not rows:
         return None
@@ -803,8 +885,8 @@ def get_client_by_id(api: VeloApiClient, client_id: str, fallback_hostname: str 
     )
 
 
-def get_client(api: VeloApiClient, hostname: str) -> ClientRecord:
-    rows = api.query_file("get_client.vql", {"hostname_regex": f"^{hostname}$"})
+def get_client(api: VeloApiClient, hostname: str, *, timeout: float = 0) -> ClientRecord:
+    rows = api.query_file("get_client.vql", {"hostname_regex": f"^{hostname}$"}, timeout=timeout)
     if rows:
         unique_client_ids = {
             str(row.get("client_id") or "").strip()
@@ -878,6 +960,9 @@ def flow_from_row(row: dict[str, Any]) -> FlowRecord:
         artifacts_with_results=normalize_artifacts(row.get("artifacts_with_results")),
         requested_specs=requested_specs,
         compiled_collector_args=parse_json_object_list(row.get("CompiledCollectorArgsJson")),
+        urgent={"true": True, "false": False}.get(
+            str(row.get("RequestUrgent")).lower()
+        ),
     )
 
 
@@ -894,32 +979,82 @@ def get_all_flows(
     return [flow_from_row(row) for row in rows]
 
 
+def _status_query_timeout(deadline: float | None, limit: float) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Collection status deadline expired.")
+    return min(limit, remaining) if limit > 0 else remaining
+
+
+def poll_deadline(timeout_seconds: int) -> float:
+    """Absolute read deadline, including the one-shot status check at zero."""
+    return time.monotonic() + (timeout_seconds or DEFAULT_FLOW_QUERY_TIMEOUT_SECONDS)
+
+
+@contextmanager
+def initial_poll_observation():
+    """Fail explicitly when a native deadline expires before a usable observation."""
+    try:
+        yield
+    except (TimeoutError, grpc.RpcError) as exc:
+        if isinstance(exc, grpc.RpcError) and exc.code() != grpc.StatusCode.DEADLINE_EXCEEDED:
+            raise
+        raise TimeoutError("Collection status timed out before the first live observation.") from exc
+
+
+def get_flows_by_id(
+    api: VeloApiClient,
+    client_id: str,
+    flow_ids: list[str],
+    timeout_seconds: int = DEFAULT_FLOW_QUERY_TIMEOUT_SECONDS,
+    *,
+    deadline: float | None = None,
+) -> dict[str, FlowRecord]:
+    requested = sorted(set(flow_ids))
+    found = {}
+    for start in range(0, len(requested), FLOW_STATUS_BATCH_SIZE):
+        batch = requested[start:start + FLOW_STATUS_BATCH_SIZE]
+        if "" in batch:
+            raise ValueError("A flow ID is required for a scoped flow lookup.")
+        rows = api.query_file(
+            "get_flow.vql",
+            {"client_id": client_id, "flow_ids": json.dumps(batch)},
+            timeout=_status_query_timeout(deadline, timeout_seconds),
+        )
+        for row in rows:
+            flow_id = str(row.get("session_id") or "")
+            if flow_id not in batch or flow_id in found:
+                raise RuntimeError(f"Unexpected flow {flow_id!r} returned for client {client_id}")
+            found[flow_id] = flow_from_row(row)
+        for flow_id in batch:
+            if flow_id not in found:
+                raise RuntimeError(f"Flow {flow_id} not found for client {client_id}")
+    return found
+
+
 def get_flow(
     api: VeloApiClient,
     client_id: str,
     flow_id: str,
     timeout_seconds: int = DEFAULT_FLOW_QUERY_TIMEOUT_SECONDS,
 ) -> FlowRecord:
-    rows = api.query_file(
-        "get_flow.vql",
-        {"client_id": client_id, "flow_id": flow_id},
-        timeout=timeout_seconds,
-    )
-    if not rows:
-        raise RuntimeError(f"Flow {flow_id} not found for client {client_id}")
-    return flow_from_row(rows[0])
+    return get_flows_by_id(api, client_id, [flow_id], timeout_seconds)[flow_id]
 
 
 def query_available_artifacts(
     api: VeloApiClient,
     artifact_names: list[str],
 ) -> list[str]:
-    requested = sorted({str(name).strip() for name in artifact_names if str(name).strip()})
+    requested = {str(name).strip() for name in artifact_names if str(name).strip()}
     if not requested:
         return []
+    if FILTERED_AUTORUNS_ARTIFACT in requested:
+        requested.add(BASE_AUTORUNS_ARTIFACT)
     rows = api.query_file(
         "list_artifact_availability.vql",
-        {"Artifacts": json.dumps(requested)},
+        {"Artifacts": json.dumps(sorted(requested))},
         timeout=DEFAULT_ARTIFACT_PREFLIGHT_TIMEOUT_SECONDS,
         max_row=max(100, len(requested) + 1),
     )
@@ -947,17 +1082,34 @@ def resolve_policy_request_for_api(
         groups=() if request.collection_bundle else request.requested_groups,
         target_mode=request.target_mode,
         available_artifacts=available,
+        filtered_autoruns=request.collection_resolution.get("requested_variant") == FILTERED_AUTORUNS_ARTIFACT,
+    )
+    planned_defaults = set(request.collection_resolution.get("urgent_artifacts") or [])
+    explicit_urgent = [name for name in request.urgent_artifacts if name not in planned_defaults]
+    specs, urgent_artifacts = mark_urgent_artifacts(
+        build_policy_specs(resolution, request.flow_timeout_seconds),
+        [*resolution.get("urgent_artifacts", []), *explicit_urgent],
     )
     request.collection_resolution = resolution
     request.collection_policy = dict(resolution["policy"])
     request.requested_groups = list(resolution["requested_groups"])
     request.candidate_artifacts = list(resolution["candidate_artifacts"])
     request.requested_artifacts = list(resolution["selected_artifacts"])
-    request.expected_specs = build_policy_specs(
-        resolution,
-        request.flow_timeout_seconds,
-    )
+    request.expected_specs = specs
+    request.urgent_artifacts = urgent_artifacts
     return request
+
+
+def connection_identity(api: VeloApiClient) -> dict[str, str]:
+    config = getattr(api, "api_config", None)
+    path = Path(config).expanduser().resolve() if isinstance(config, (str, Path)) and config else None
+    server = getattr(api, "server_identity", None)
+    return {
+        "api_client_path": str(path) if path else "",
+        "api_client_sha256": sha256_file(path) if path and path.is_file() else "",
+        "org_id": str(getattr(api, "org_id", "") or ""),
+        "server_identity": server if isinstance(server, str) else "",
+    }
 
 
 def preflight_artifact_availability(
@@ -965,8 +1117,14 @@ def preflight_artifact_availability(
     request: CollectionRequest,
 ) -> dict[str, Any]:
     requested = sorted({spec.artifact for spec in request.expected_specs})
-    available = query_available_artifacts(api, requested)
+    definitions = set(query_available_artifacts(api, requested))
+    available = sorted(definitions.intersection(requested))
     missing = sorted(set(requested) - set(available))
+    missing_dependencies = (
+        [BASE_AUTORUNS_ARTIFACT]
+        if FILTERED_AUTORUNS_ARTIFACT in available and BASE_AUTORUNS_ARTIFACT not in definitions
+        else []
+    )
     missing_core_sources = list(
         request.collection_resolution.get("missing_core") or []
     )
@@ -981,7 +1139,7 @@ def preflight_artifact_availability(
     unavailable_optional = list(
         request.collection_resolution.get("unavailable_optional") or []
     )
-    if missing or blocking_core_sources:
+    if missing or missing_dependencies or blocking_core_sources:
         status = "failed"
     elif (
         missing_core_sources
@@ -991,19 +1149,13 @@ def preflight_artifact_availability(
         status = "degraded"
     else:
         status = "ready"
-    api_config_value = getattr(api, "api_config", None)
-    api_client_path = ""
-    api_client_sha256 = ""
-    if isinstance(api_config_value, (str, Path)):
-        config_path = Path(api_config_value).expanduser().resolve()
-        api_client_path = str(config_path)
-        if config_path.is_file():
-            api_client_sha256 = sha256_file(config_path)
     return {
         "status": status,
         "requested_artifacts": requested,
         "available_artifacts": available,
         "missing_artifacts": missing,
+        "missing_dependencies": missing_dependencies,
+        "dependency_blocked_artifacts": [FILTERED_AUTORUNS_ARTIFACT] if missing_dependencies else [],
         "missing_core_sources": missing_core_sources,
         "blocking_core_sources": blocking_core_sources,
         "unavailable_recommended": unavailable_recommended,
@@ -1012,21 +1164,22 @@ def preflight_artifact_availability(
             request.collection_resolution.get("not_applicable") or []
         ),
         "collection_policy": dict(request.collection_policy),
-        "api_client_path": api_client_path,
-        "api_client_sha256": api_client_sha256,
-        "org_id": str(getattr(api, "org_id", "") or ""),
+        **connection_identity(api),
         "checked_at": now_utc(),
     }
 
 
 def raise_for_missing_server_artifacts(preflight: dict[str, Any]) -> None:
     missing = list(preflight.get("missing_artifacts") or [])
+    missing_dependencies = list(preflight.get("missing_dependencies") or [])
     blocking_core_sources = list(preflight.get("blocking_core_sources") or [])
-    if not missing and not blocking_core_sources:
+    if not missing and not missing_dependencies and not blocking_core_sources:
         return
     details: list[str] = []
     if missing:
         details.append("Missing requested artifact definition(s): " + ", ".join(missing))
+    if missing_dependencies:
+        details.append("missing artifact dependencies: " + ", ".join(missing_dependencies))
     if blocking_core_sources:
         details.append("unresolved core source(s): " + ", ".join(blocking_core_sources))
     raise RuntimeError(
@@ -1058,7 +1211,7 @@ def get_current_state_path(investigation_id: str, hostname: str) -> Path:
 
 
 @contextmanager
-def collection_state_lock(investigation_id: str, hostname: str):
+def collection_state_lock(investigation_id: str, hostname: str, *, deadline: float | None = None):
     lock_path = (
         get_output_dir(investigation_id, hostname) / ".state.lock"
     ).resolve()
@@ -1066,7 +1219,13 @@ def collection_state_lock(investigation_id: str, hostname: str):
     lock_key = str(lock_path)
     with STATE_THREAD_LOCKS_GUARD:
         thread_lock = STATE_THREAD_LOCKS.setdefault(lock_key, threading.RLock())
-    with thread_lock:
+    with ExitStack() as lock_stack:
+        if deadline is None:
+            lock_stack.enter_context(thread_lock)
+        else:
+            if not thread_lock.acquire(timeout=_status_query_timeout(deadline, 0)):
+                raise TimeoutError("Collection status timed out waiting for the host state lock.")
+            lock_stack.callback(thread_lock.release)
         held_locks = getattr(STATE_LOCK_CONTEXT, "held_locks", None)
         if held_locks is None:
             held_locks = {}
@@ -1082,7 +1241,15 @@ def collection_state_lock(investigation_id: str, hostname: str):
 
         handle = lock_path.open("a+", encoding="utf-8")
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            if deadline is None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            else:
+                while True:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(_status_query_timeout(deadline, 0.05))
             held_locks[lock_key] = {"depth": 1, "handle": handle}
             try:
                 yield
@@ -1101,6 +1268,7 @@ def request_id_for_request(request: CollectionRequest) -> str:
         or request.unavailable_artifacts
         or request.collection_policy
         or request.collection_resolution
+        or request.urgent_artifacts
     ):
         resolution_identity = dict(request.collection_resolution)
         resolution_identity.pop("available_artifacts", None)
@@ -1112,6 +1280,8 @@ def request_id_for_request(request: CollectionRequest) -> str:
             "collection_policy": request.collection_policy,
             "collection_resolution": resolution_identity,
         }
+        if request.urgent_artifacts:
+            identity["urgent_artifacts"] = sorted(request.urgent_artifacts)
     return f"{slugify(request.target_collection_type)}-{short_signature(identity)}"
 
 
@@ -1124,6 +1294,7 @@ def request_provenance_payload(request: CollectionRequest) -> dict[str, Any]:
         "candidate_artifacts": list(request.candidate_artifacts),
         "collection_policy": dict(request.collection_policy),
         "collection_resolution": dict(request.collection_resolution),
+        "urgent_artifacts": list(request.urgent_artifacts),
     }
 
 
@@ -1180,6 +1351,8 @@ def write_system_identity(
     write_json(
         identity_path,
         {
+            # A subsequent collection cannot reclassify a mapped client as live.
+            **{key: existing[key] for key in ("source_mode", "mapped_client", "evidence_path") if key in existing},
             "layout_version": layout.LAYOUT_VERSION,
             "hostname": hostname,
             "velociraptor_client_ids": sorted(client_ids),
@@ -1288,6 +1461,8 @@ def fallback_artifact_status(label: str) -> dict[str, Any]:
 
 
 def zero_row_fallback_for_artifact(label: str) -> dict[str, Any] | None:
+    if label == LEGACY_FILTERED_AUTORUNS_ARTIFACT:
+        label = FILTERED_AUTORUNS_ARTIFACT
     rule = ZERO_ROW_FALLBACK_RULES.get(label)
     if not rule:
         return None
@@ -1535,6 +1710,13 @@ def build_coverage_manifest(payload: dict[str, Any]) -> dict[str, Any] | None:
         "timeline": timeline_summary,
         "items": coverage_items,
     }
+    if payload.get("check_command"):
+        manifest["monitor_handoff"] = {
+            key: payload[key] for key in (
+                "check_command", "pending_flows", "next_check_at", "pending_flow_ids",
+                "next_check_in_seconds", "poll_monitor_mode", "poll_status_error",
+            ) if key in payload
+        }
     return manifest
 
 
@@ -1687,9 +1869,13 @@ def resolve_requested_groups(collection_type: str | None, extra_artifacts: list[
 
 
 def build_artifacts(groups: list[str], extra_artifacts: list[str]) -> list[str]:
+    variants = {BASE_AUTORUNS_ARTIFACT, FILTERED_AUTORUNS_ARTIFACT}
+    selected_variants = variants.intersection(extra_artifacts) or {BASE_AUTORUNS_ARTIFACT}
     artifacts: list[str] = []
     for group in groups:
-        artifacts.extend(ARTIFACT_GROUPS[group])
+        artifacts.extend(
+            item for item in ARTIFACT_GROUPS[group] if item not in variants or item in selected_variants
+        )
     artifacts.extend(extra_artifacts)
     return dedupe(artifacts)
 
@@ -1715,9 +1901,10 @@ def build_request(
     if target_mode and not (collection_bundle or policy_groups):
         raise RuntimeError("--target-mode requires --bundle or --collection-group.")
     if collection_bundle or policy_groups:
+        filtered_autoruns = extra_artifacts == [FILTERED_AUTORUNS_ARTIFACT]
         incompatible = bool(
             collection_type
-            or extra_artifacts
+            or (extra_artifacts and not filtered_autoruns)
             or env_values
             or analysis_input_values
             or timeline_options_present(timeline_options)
@@ -1725,17 +1912,21 @@ def build_request(
         if incompatible:
             raise RuntimeError(
                 "--bundle/--collection-group cannot be combined with legacy "
-                "--collection-type, explicit --artifact, --env, --analysis-input, "
-                "or timeline arguments."
+                "--collection-type, --env, --analysis-input, or timeline arguments. "
+                f"The only supported --artifact selector is {FILTERED_AUTORUNS_ARTIFACT}."
             )
         resolution = resolve_collection_policy(
             bundle=collection_bundle,
             groups=policy_groups,
             target_mode=target_mode,
             available_artifacts=None,
+            filtered_autoruns=filtered_autoruns,
         )
         requested_artifacts = list(resolution["selected_artifacts"])
-        expected_specs = build_policy_specs(resolution, flow_timeout_seconds)
+        expected_specs, urgent_artifacts = mark_urgent_artifacts(
+            build_policy_specs(resolution, flow_timeout_seconds),
+            resolution.get("urgent_artifacts", []),
+        )
         if collection_bundle:
             target_collection_type = str(collection_bundle)
         elif len(policy_groups) == 1:
@@ -1753,6 +1944,7 @@ def build_request(
             collection_policy=dict(resolution["policy"]),
             collection_resolution=resolution,
             flow_timeout_seconds=flow_timeout_seconds,
+            urgent_artifacts=urgent_artifacts,
         )
 
     if timeline_options_present(timeline_options) and collection_type not in {
@@ -1864,15 +2056,20 @@ def build_request(
                 )
                 for spec in expected_specs
             ]
+        expected_specs, urgent_artifacts = mark_urgent_artifacts(
+            expected_specs, named_profile_urgent_artifacts(requested_artifacts)
+        )
         return CollectionRequest(
             target_collection_type="exfiltration",
             requested_groups=["exfiltration"],
             requested_artifacts=requested_artifacts,
             expected_specs=expected_specs,
             analysis_inputs={},
+            urgent_artifacts=urgent_artifacts,
         )
 
     requested_groups = resolve_requested_groups(collection_type, extra_artifacts)
+    profile_artifacts = build_artifacts(requested_groups, [])
     requested_artifacts = normalize_collection_artifacts(build_artifacts(requested_groups, extra_artifacts))
     if not requested_artifacts:
         raise RuntimeError("No artifacts resolved for the requested collection target.")
@@ -1901,11 +2098,19 @@ def build_request(
         target_collection_type = "artifacts"
     else:
         target_collection_type = "+".join(requested_groups)
+    expected_specs, urgent_artifacts = mark_urgent_artifacts(
+        expected_specs,
+        [
+            label for label in named_profile_urgent_artifacts(profile_artifacts)
+            if label not in custom_specs
+        ],
+    )
     return CollectionRequest(
         target_collection_type=target_collection_type,
         requested_groups=requested_groups,
         requested_artifacts=requested_artifacts,
         expected_specs=expected_specs,
+        urgent_artifacts=urgent_artifacts,
         analysis_inputs=(
             {
                 normalize_collection_label(extra_artifacts[0]): dict(
@@ -1938,7 +2143,67 @@ def timeline_options_from_args(args: argparse.Namespace) -> TimelineOptions:
     )
 
 
+def mark_urgent_artifacts(
+    specs: list[ArtifactSpec],
+    selectors: list[str],
+    *,
+    candidates: Iterable[str] = (),
+) -> tuple[list[ArtifactSpec], list[str]]:
+    if not selectors:
+        return specs, []
+    selected = set(selectors)
+    available = {
+        value for spec in specs for value in (spec.label, spec.artifact)
+    }
+    unresolved = selected - available - set(candidates)
+    if unresolved:
+        raise RuntimeError(
+            "--urgent-artifact must match an artifact selected for this request: "
+            + ", ".join(sorted(unresolved))
+        )
+    marked = [
+        replace(spec, urgent=True)
+        if selected.intersection((spec.label, spec.artifact))
+        else spec
+        for spec in specs
+    ]
+    return marked, sorted(
+        {spec.label for spec in marked if spec.urgent}
+        | (selected - available)
+    )
+
+
+def _linux_request_from_args(args: argparse.Namespace) -> CollectionRequest:
+    if any(getattr(args, key, None) for key in (
+        "collection_type", "artifact", "env", "analysis_input", "bundle", "collection_group",
+        "target_mode", "supersedes_request_id", "unavailable_artifact", "request_id",
+    )) or timeline_options_present(timeline_options_from_args(args)):
+        raise RuntimeError("--linux-plan cannot be combined with another selection, parameters or --request-id.")
+    timeout = getattr(args, "flow_timeout_seconds", None)
+    if timeout is not None and timeout <= 0:
+        raise RuntimeError("--flow-timeout-seconds must be greater than zero.")
+    resolution = linux_request.resolve_plan(
+        args.linux_plan, investigation_id=getattr(args, "investigation_id", None),
+        client_id=getattr(args, "client_id", None),
+    )
+    sources = resolution["physical_sources"]
+    specs, urgent = mark_urgent_artifacts(
+        [ArtifactSpec(s["artifact"], s["artifact_name"], s["default_parameters"], timeout) for s in sources],
+        [*resolution["urgent_artifacts"], *normalize_artifacts(getattr(args, "urgent_artifact", None))],
+    )
+    return CollectionRequest(
+        target_collection_type="linux-" + resolution["linux_plan"]["mode"],
+        requested_groups=resolution["requested_groups"], requested_artifacts=resolution["selected_artifacts"],
+        expected_specs=specs, analysis_inputs={s["artifact"]: s["analysis_inputs"] for s in sources if s["analysis_inputs"]},
+        target_mode=resolution["target_mode"], candidate_artifacts=resolution["candidate_artifacts"],
+        collection_policy=resolution["policy"], collection_resolution=resolution,
+        flow_timeout_seconds=timeout, urgent_artifacts=urgent,
+    )
+
+
 def build_request_from_args(args: argparse.Namespace) -> CollectionRequest:
+    if getattr(args, "linux_plan", None):
+        return _linux_request_from_args(args)
     request = build_request(
         getattr(args, "collection_type", None),
         getattr(args, "artifact", None) or [],
@@ -1961,7 +2226,7 @@ def build_request_from_args(args: argparse.Namespace) -> CollectionRequest:
             "--unavailable-artifact requires --supersedes-request-id."
         )
     if supersedes_request_id:
-        if getattr(args, "collection_type", None) or not list(
+        if request.collection_policy or getattr(args, "collection_type", None) or not list(
             getattr(args, "artifact", None) or []
         ):
             raise RuntimeError(
@@ -1977,13 +2242,41 @@ def build_request_from_args(args: argparse.Namespace) -> CollectionRequest:
             )
     request.supersedes_request_id = supersedes_request_id
     request.unavailable_artifacts = sorted(unavailable_artifacts)
+    request.expected_specs, request.urgent_artifacts = mark_urgent_artifacts(
+        request.expected_specs,
+        [
+            *request.urgent_artifacts,
+            *normalize_artifacts(getattr(args, "urgent_artifact", None)),
+        ],
+        candidates=request.candidate_artifacts,
+    )
     return request
 
 
+def _flow_comparison_spec(flow: FlowRecord, spec: ArtifactSpec, expected: ArtifactSpec) -> ArtifactSpec:
+    # Normalize a comparison copy only. A missing key inherits a default and
+    # cannot stand for the present empty protobuf value of an explicit N.
+    if len(flow.requested_specs) == 1 and spec.artifact == expected.artifact:
+        equivalent = {
+            key: requested for key, (requested, wire) in expected.server_encodings.items()
+            if expected.env.get(key) == requested and spec.env.get(key) == wire
+        }
+        if equivalent:
+            spec = replace(spec, env={**spec.env, **equivalent})
+    # A one-artifact collection can carry its explicit timeout only on the
+    # request. Preserve the original server fields and unbounded identities.
+    if (len(flow.requested_specs) == 1 and expected.timeout_seconds
+            and spec.timeout_seconds is None and flow.request_timeout_seconds == expected.timeout_seconds):
+        return replace(spec, timeout_seconds=flow.request_timeout_seconds)
+    return spec
+
+
 def flow_matches_spec(flow: FlowRecord, expected: ArtifactSpec) -> bool:
+    if _compiled_scope_mismatch(expected, flow):
+        return False
     expected_identity = collection_run_identity("", [expected])["identity"]
     return any(
-        collection_run_identity("", [spec])["identity"] == expected_identity
+        collection_run_identity("", [_flow_comparison_spec(flow, spec, expected)])["identity"] == expected_identity
         for spec in flow.requested_specs
         if spec.artifact == expected.artifact
     )
@@ -2003,7 +2296,7 @@ def collection_run_identity(
 def flow_reuse_classification(flow: FlowRecord) -> str:
     return run_identity.classify_state(
         flow.state,
-        terminal_success_states={"FINISHED", "COMPLETED"},
+        terminal_success_states=flow_analysis.SUCCESS_STATE_TOKENS,
         in_flight_states=OPEN_STATES,
     )
 
@@ -2026,6 +2319,7 @@ def select_matching_flow_for_spec(
     expected: ArtifactSpec,
     *,
     flows: list[FlowRecord] | None = None,
+    source_verified_at_us: int = 0,
 ) -> dict[str, Any]:
     expected_identity = collection_run_identity(client_id, [expected])
     candidates: list[dict[str, Any]] = []
@@ -2040,13 +2334,17 @@ def select_matching_flow_for_spec(
             continue
         selected_spec: ArtifactSpec | None = None
         selected_identity: dict[str, Any] | None = None
-        mismatches: list[dict[str, Any]] = []
+        mismatches: list[str] = []
         for spec in matching_specs:
-            actual_identity = collection_run_identity(client_id, [spec])
+            actual_identity = collection_run_identity(client_id, [_flow_comparison_spec(flow, spec, expected)])
             candidate_mismatches = run_identity.identity_mismatches(
                 expected_identity["identity"],
                 actual_identity["identity"],
             )
+            if issue := _compiled_scope_mismatch(expected, flow):
+                candidate_mismatches.append(issue)
+            if source_verified_at_us and not flow_created_sort_value(flow) >= source_verified_at_us / 1_000_000:
+                candidate_mismatches.append("Flow is undated or predates the verified disk image.")
             if not candidate_mismatches:
                 selected_spec = spec
                 selected_identity = actual_identity
@@ -2093,14 +2391,16 @@ def select_matching_flow_for_spec(
         (item for item in candidates if bool(item["reuse_allowed"])),
         None,
     )
-    blocked = next(
-        (
-            item
-            for item in candidates
-            if item["classification"] == run_identity.FAILED_OR_CANCELLED
-        ),
+    nonreusable = [item for item in candidates if not item["reuse_allowed"]]
+    # A still-unclassified exact flow might be running. It must not be replaced
+    # merely because another candidate has a known terminal failure.
+    uncertain = next(
+        (item for item in nonreusable
+         if flow_analysis.classify_flow(item["state"]) != flow_analysis.FLOW_FAILED_TERMINAL
+         and str(item["state"] or "").upper() != "STOPPED"),
         None,
     )
+    blocked = uncertain or next(iter(nonreusable), None)
     public_candidates = [
         {key: value for key, value in item.items() if key != "_flow"}
         for item in candidates[:10]
@@ -2113,6 +2413,7 @@ def select_matching_flow_for_spec(
         "near_match_mismatches": near_match_mismatches,
         "selected_flow": selected["_flow"] if selected else None,
         "blocked_flow": blocked["_flow"] if blocked else None,
+        "retryable_failure": bool(blocked and not selected and not uncertain),
         "selected_candidate": (
             {key: value for key, value in selected.items() if key != "_flow"}
             if selected
@@ -2147,9 +2448,9 @@ def query_artifact_source(
     projection: list[str] | None = None,
     time_predicate: str = "",
     time_environment: dict[str, str] | None = None,
+    capture_native: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Read one component in bounded packets with an optional server predicate."""
-    from vraptor.analyze import flow as flow_analysis
     from vraptor.analyze import flow_runtime as flow_analysis_runtime
 
     if not hasattr(api, "query") and hasattr(api, "query_file"):
@@ -2166,13 +2467,17 @@ def query_artifact_source(
         last_error: grpc.RpcError | None = None
         for max_row in (5_000, 2_500, 1_000, 500, 100, 10, 1):
             try:
-                return api.query_file(
+                rows = api.query_file(
                     "export_source.vql",
                     env,
                     timeout=0,
                     max_wait=30,
                     max_row=max_row,
                 )
+                if capture_native is not None:
+                    for ordinal, row in enumerate(rows, 1):
+                        capture_native(ordinal, row)
+                return rows
             except grpc.RpcError as exc:
                 if exc.code() != grpc.StatusCode.RESOURCE_EXHAUSTED:
                     raise
@@ -2188,6 +2493,9 @@ def query_artifact_source(
         artifact=artifact,
     )
     rows: list[dict[str, Any]] = []
+    # SELECT * already contains the full source record. A custom projection or
+    # time predicate needs the original row and its pre-filter ordinal as well.
+    native_envelope = capture_native is not None and bool(projection or time_predicate)
     for segment in flow_analysis_runtime.iter_flow_segments(
         api,
         [source],
@@ -2198,6 +2506,7 @@ def query_artifact_source(
             else ()
         ),
         projections={artifact: projection} if projection else None,
+        native_envelope=native_envelope,
         time_predicates=(
             {artifact: str(time_predicate)}
             if str(time_predicate or "").strip()
@@ -2209,7 +2518,23 @@ def query_artifact_source(
             else None
         ),
     ):
-        rows.extend(segment.rows)
+        if capture_native is None:
+            rows.extend(segment.rows)
+            continue
+        for row in segment.rows:
+            if native_envelope:
+                original = row.get("_AnalysisNativeRow")
+                reviewed = row.get("_AnalysisReviewRow")
+                ordinal = row.get("_AnalysisSourceRowNumber")
+                if (not isinstance(original, dict) or not isinstance(reviewed, dict)
+                        or type(ordinal) is not int or ordinal <= 0
+                        or (not time_predicate and ordinal != len(rows) + 1)):
+                    raise RuntimeError("Exact flow result is missing its projected or native source row")
+                capture_native(ordinal, original)
+                rows.append({**reviewed, "_AnalysisSourceRowNumber": ordinal} if time_predicate else reviewed)
+            else:
+                capture_native(len(rows) + 1, row)
+                rows.append(row)
     return rows
 
 
@@ -2617,11 +2942,13 @@ def output_classification_counts(classifications: list[dict[str, Any]]) -> dict[
 
 def resolve_export_request(args: argparse.Namespace, investigation_id: str, hostname: str) -> CollectionRequest:
     has_explicit_target = bool(
-        getattr(args, "collection_type", None)
+        getattr(args, "linux_plan", None)
+        or getattr(args, "collection_type", None)
         or getattr(args, "bundle", None)
         or getattr(args, "collection_group", None)
         or getattr(args, "target_mode", None)
         or getattr(args, "artifact", None)
+        or getattr(args, "urgent_artifact", None)
         or getattr(args, "env", None)
         or timeline_options_present(timeline_options_from_args(args))
     )
@@ -2911,6 +3238,8 @@ def artifact_status_from_flow(expected: ArtifactSpec, flow: FlowRecord | None, q
             "artifact_name": expected.artifact,
             "expected_env": dict(sorted(expected.env.items())),
             "expected_timeout_seconds": expected.timeout_seconds,
+            "requested_urgent": expected.urgent,
+            "flow_urgent": None,
             "matching_flow_found": False,
             "matching_flow_matches_expected_arguments": False,
             "flow_id": "",
@@ -2935,6 +3264,8 @@ def artifact_status_from_flow(expected: ArtifactSpec, flow: FlowRecord | None, q
         "artifact_name": expected.artifact,
         "expected_env": dict(sorted(expected.env.items())),
         "expected_timeout_seconds": expected.timeout_seconds,
+        "requested_urgent": expected.urgent,
+        "flow_urgent": flow.urgent,
         "matching_flow_found": True,
         "matching_flow_matches_expected_arguments": flow_matches_spec(flow, expected),
         "flow_id": flow.session_id,
@@ -3028,6 +3359,8 @@ def build_state_payload(
             "artifact_name": item["artifact_name"],
             "expected_env": item["expected_env"],
             "expected_timeout_seconds": item["expected_timeout_seconds"],
+            "requested_urgent": bool(item.get("requested_urgent")),
+            "flow_urgent": item.get("flow_urgent"),
             "matched_flow_request_timeout_seconds": item["matched_flow_request_timeout_seconds"],
             "run_identity": item.get("run_identity", {}),
             "run_identity_sha256": item.get("run_identity_sha256", ""),
@@ -3122,6 +3455,65 @@ def write_state(
         )
 
 
+def pending_submission_paths(
+    investigation_id: str, hostname: str, client: ClientRecord, request: CollectionRequest,
+) -> dict[str, Path]:
+    pending_dir = get_output_dir(investigation_id, hostname) / "pending-submissions"
+    return {
+        spec.label: pending_dir / (collection_run_identity(client.client_id, [spec])["sha256"] + ".json")
+        for spec in request.expected_specs
+    }
+
+
+def new_submission_candidates(
+    flows: Iterable[FlowRecord], expected: ArtifactSpec, before_ids: set[str],
+) -> list[FlowRecord]:
+    return [
+        flow for flow in flows
+        if flow.session_id not in before_ids
+        and (flow.urgent is expected.urgent or (flow.urgent is None and not expected.urgent))
+        and flow_matches_spec(flow, expected)
+    ]
+
+
+def submission_authority(api: VeloApiClient) -> dict[str, str]:
+    server = getattr(api, "server_identity", None)
+    org = getattr(api, "org_id", None)
+    if not isinstance(server, str) or not server or not isinstance(org, str) or not org:
+        raise RuntimeError("Submission needs a connected server identity and organization.")
+    return {"server_identity": server, "org_id": resolve_org_id(org)}
+
+
+def reconcile_pending_submission(
+    path: Path, api: VeloApiClient, client: ClientRecord, expected: ArtifactSpec, flows: list[FlowRecord],
+) -> tuple[FlowRecord, str]:
+    intent = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        intent.get("authority") != submission_authority(api)
+        or intent["client_id"] != client.client_id
+        or intent["spec_hash"] != collection_run_identity(client.client_id, [expected])["sha256"]
+        or intent["urgent"] != expected.urgent
+    ):
+        raise RuntimeError(f"Pending submission authority or target differs from the current connection: {path}")
+    flow_id = intent.get("acknowledged_flow_id")
+    if flow_id:
+        flow = get_flow(api, client.client_id, flow_id)
+        if (
+            flow.session_id != flow_id
+            or not flow_matches_spec(flow, expected)
+            or (flow.urgent is not None and flow.urgent != expected.urgent)
+        ):
+            raise RuntimeError(f"Flow readback differs from acknowledged flow {flow_id}: {path}")
+        return flow, "recovered the server-acknowledged submission"
+    matches = new_submission_candidates(flows, expected, set(intent["before_ids"]))
+    if len(matches) == 1:
+        return matches[0], "reused the single new exact flow; original submission ownership unconfirmed"
+    raise RuntimeError(
+        f"Uncertain submission for {expected.label} on {client.client_id}: "
+        f"{len(matches)} new exact matches. Reconcile server flow history against {path} before retrying."
+    )
+
+
 def queue_single_artifact(
     api: VeloApiClient,
     client: ClientRecord,
@@ -3130,6 +3522,9 @@ def queue_single_artifact(
     expected: ArtifactSpec,
     timeout_seconds: int,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    submission_path: Path | None = None,
+    observe_inventory: Callable[[list[FlowRecord]], None] | None = None,
+    linux_scope: CollectionRequest | None = None,
 ) -> dict[str, Any]:
     from vraptor.results import require_remote_mutation
     require_remote_mutation("queue_single_artifact")
@@ -3140,25 +3535,56 @@ def queue_single_artifact(
         "phase": "queue",
         "artifact": expected.label,
         "status": "submitting",
+        "requested_urgent": expected.urgent,
     }
     if progress_callback is not None:
         progress_callback(event)
-    before_ids = {flow.session_id for flow in get_all_flows(api, client.client_id)}
+    inventory = get_all_flows(api, client.client_id)
+    if observe_inventory is not None:
+        observe_inventory(inventory)
+    if review := submission_recovery.get():
+        fresh = select_matching_flow_for_spec(api, client.client_id, expected, flows=inventory)
+        review({expected.label: fresh}, True)
+    before_ids = {flow.session_id for flow in inventory}
     query_timeout = min(
         max(1, int(timeout_seconds)),
         DEFAULT_QUEUE_API_TIMEOUT_SECONDS,
     )
+    # The client may have been remapped since preflight, even within a live engagement.
+    if linux_scope is not None:
+        if expected not in linux_scope.expected_specs:
+            raise RuntimeError("This flow was not part of the verified Linux request.")
+        _validate_linux_scope(api, investigation_id, client, linux_scope, dispatch=expected)
+    else:
+        linux_target.validate_host(
+            api, case_root=CASE_ROOT, investigation_id=investigation_id,
+            client_id=client.client_id, specs=[expected],
+        )
+    if meter := submission_meter.get():
+        meter(client, expected)
+    if submission_path is not None:
+        intent = {
+            "authority": submission_authority(api),
+            "client_id": client.client_id, "artifact": expected.label, "urgent": expected.urgent,
+            "spec_hash": collection_run_identity(client.client_id, [expected])["sha256"],
+            "before_ids": sorted(before_ids), "created_at": now_utc(),
+        }
+        write_json(submission_path, intent)
     try:
         rows = api.query_file(
             "queue_collect_client.vql",
             {
                 "ClientId": client.client_id,
-                "Artifacts": json.dumps([expected.artifact]),
+                "Artifacts": json.dumps(
+                    [expected.artifact],
+                    separators=(",", ":"),
+                ),
                 "Spec": json.dumps(
-                    spec_to_request_dict(expected),
+                    {expected.artifact: dict(expected.env)},
                     separators=(",", ":"),
                 ),
                 "FlowTimeoutSeconds": str(expected.timeout_seconds or 0),
+                "Urgent": "1" if expected.urgent else "0",
             },
             timeout=query_timeout,
         )
@@ -3177,6 +3603,8 @@ def queue_single_artifact(
     flow_id = ""
     if rows:
         flow_id = str(rows[0].get("flow_id", ""))
+        if flow_id and submission_path is not None:
+            write_json(submission_path, {**intent, "acknowledged_flow_id": flow_id})
 
     discovery_timeout = min(
         max(1, int(timeout_seconds)),
@@ -3191,12 +3619,11 @@ def queue_single_artifact(
             except RuntimeError:
                 flow = None
         else:
-            for candidate in get_all_flows(api, client.client_id):
-                if candidate.session_id in before_ids:
-                    continue
-                if flow_matches_spec(candidate, expected):
-                    flow = candidate
-                    break
+            matches = new_submission_candidates(get_all_flows(api, client.client_id), expected, before_ids)
+            if len(matches) > 1:
+                raise RuntimeError(f"Uncertain submission for {expected.label}: multiple new exact flows.")
+            if matches:
+                flow = matches[0]
         if flow is not None:
             break
         time.sleep(2)
@@ -3236,12 +3663,43 @@ def legacy_artifact_flow_map(state: dict[str, Any], request: CollectionRequest) 
     }
 
 
+def saved_flow_set_digest(payload: dict[str, Any]) -> str:
+    """Pin the saved native flow IDs, including terminal or missing members."""
+    bindings = payload.get("artifact_flows")
+    if not isinstance(bindings, (list, dict)):
+        request = request_from_state(payload, normalize_artifacts(payload.get("requested_artifacts")))
+        bindings = legacy_artifact_flow_map(payload, request)
+    return flow_set_fingerprint(bindings)
+
+
+def validate_flow_set(payload: dict[str, Any], expected_flow_set: str | None) -> None:
+    if expected_flow_set is not None and saved_flow_set_digest(payload) != expected_flow_set:
+        raise RuntimeError(
+            "The saved request's native flow set has changed. Inspect the original client and flow IDs "
+            "before selecting a collection to resume."
+        )
+
+
+def _bind_disk_encodings(request: CollectionRequest) -> None:
+    """Recover comparison types only from the exact reviewed definition pins."""
+    from vraptor.artifacts.linux_disk import server_encodings
+
+    mapped = (request.target_mode == "mapped-disk" and request.collection_policy.get("policy_id") == "linux-host"
+              and request.collection_resolution.get("target_mode") == "mapped-disk")
+    pins = request.collection_resolution.get("mapped_definitions") if mapped else None
+    for spec in request.expected_specs:
+        spec.server_encodings = server_encodings(spec, pins)
+
+
 def request_from_state(state: dict[str, Any], fallback_artifacts: list[str]) -> CollectionRequest:
     requested_groups = normalize_artifacts(state.get("requested_groups"))
     requested_artifacts = normalize_artifacts(state.get("requested_artifacts")) or fallback_artifacts
     expected_specs = normalize_specs_value(state.get("expected_spec_arguments")) or build_expected_specs(requested_artifacts)
+    expected_specs, urgent_artifacts = mark_urgent_artifacts(
+        expected_specs, normalize_artifacts(state.get("urgent_artifacts"))
+    )
     target_collection_type = str(state.get("target_collection_type", "")) or "+".join(requested_groups)
-    return CollectionRequest(
+    request = CollectionRequest(
         target_collection_type=target_collection_type,
         requested_groups=requested_groups,
         requested_artifacts=requested_artifacts,
@@ -3265,7 +3723,10 @@ def request_from_state(state: dict[str, Any], fallback_artifacts: list[str]) -> 
         ),
         collection_policy=dict(state.get("collection_policy") or {}),
         collection_resolution=dict(state.get("collection_resolution") or {}),
+        urgent_artifacts=urgent_artifacts,
     )
+    _bind_disk_encodings(request)
+    return request
 
 
 def validate_request_supersession(
@@ -3354,14 +3815,17 @@ def validate_request_supersession(
         for value in preflight.get("missing_artifacts") or []
         if str(value).strip()
     }
+    dependency_blocked = set(preflight.get("dependency_blocked_artifacts") or [])
+    if not dependency_blocked <= previous_available:
+        raise RuntimeError("Invalid preflight: dependency-blocked artifacts must have available definitions.")
     requested = {spec.artifact for spec in request.expected_specs}
     unavailable = set(request.unavailable_artifacts)
-    if unavailable != previous_missing:
+    if unavailable != previous_missing | dependency_blocked:
         raise RuntimeError(
             "--unavailable-artifact values must exactly match the superseded "
             "request's failed preflight."
         )
-    if requested != previous_available:
+    if requested != previous_available - dependency_blocked:
         raise RuntimeError(
             "Replacement request must contain the complete supported intersection "
             "from the superseded preflight."
@@ -3388,17 +3852,47 @@ def validate_request_supersession(
         )
 
 
-def get_saved_client(api: VeloApiClient, state: dict[str, Any], hostname: str) -> ClientRecord:
+def get_saved_client(
+    api: VeloApiClient, state: dict[str, Any], hostname: str, *, timeout: float = 0,
+) -> ClientRecord:
     saved_client_id = str(state.get("client_id") or "").strip()
     if saved_client_id:
-        saved_client = get_client_by_id(api, saved_client_id, fallback_hostname=hostname)
+        saved_client = get_client_by_id(api, saved_client_id, fallback_hostname=hostname, timeout=timeout)
         if saved_client is not None:
             return apply_saved_client_selection(saved_client, state, hostname)
         raise RuntimeError(
             f"Saved client {saved_client_id} for host {hostname} is no longer present. "
             "The mapped client may have been remapped; rerun ensure to queue fresh flows."
         )
-    return apply_saved_client_selection(get_client(api, hostname), state, hostname)
+    return apply_saved_client_selection(get_client(api, hostname, timeout=timeout), state, hostname)
+
+
+def _validate_linux_scope(api, investigation_id, client, request, *, dispatch=None):
+    """Check scope before both reusing flows and queueing new ones."""
+    planned = request.collection_policy.get("policy_id") == "linux-host"
+    mapped_evidence = linux_target.validate_host(
+        api, case_root=CASE_ROOT, investigation_id=investigation_id, client_id=client.client_id,
+        specs=[dispatch] if dispatch else request.expected_specs, target_mode=request.target_mode if planned else "",
+    )
+    if planned:
+        linux_request.validate_selection(
+            api, request, investigation_id=investigation_id, client_id=client.client_id,
+            connection=connection_identity(api), mapped_evidence=mapped_evidence, dispatch=dispatch,
+        )
+        if dispatch is None:
+            _bind_disk_encodings(request)
+
+
+def _linux_dispatch_options(request):
+    if request.collection_policy.get("policy_id") == "linux-host":
+        return {"linux_scope": request}
+    return {}
+
+
+def _disk_reuse_options(request):
+    binding = request.collection_resolution.get("mapped_evidence") or {}
+    epoch = binding.get("source_verified_at_us")
+    return {"source_verified_at_us": epoch} if epoch else {}
 
 
 def check_collection(
@@ -3411,22 +3905,32 @@ def check_collection(
 ) -> dict[str, Any]:
     resolve_policy_request_for_api(api, request)
     client = client or get_client(api, hostname)
+    _validate_linux_scope(api, investigation_id, client, request)
     all_flows = get_all_flows(api, client.client_id)
     artifact_statuses: list[dict[str, Any]] = []
+    recovery_plan = {"reusable": [], "failed": [], "missing": [], "unresolved": []}
+    submission_paths = pending_submission_paths(investigation_id, hostname, client, request)
     for expected in request.expected_specs:
         selection = select_matching_flow_for_spec(
             api,
             client.client_id,
             expected,
             flows=all_flows,
+            **_disk_reuse_options(request),
         )
         selected_flow = selection["selected_flow"]
         blocked_flow = selection["blocked_flow"]
-        if selected_flow is not None:
+        if submission_paths[expected.label].exists():
+            recovery_plan["unresolved"].append(expected.label)
+            decision = "reconcile_pending_submission"
+            reason = "repeat the same ensure selection to reconcile the interrupted submission"
+            status_flow = None
+        elif selected_flow is not None:
             classification = str(
                 (selection.get("selected_candidate") or {}).get("classification")
                 or ""
             )
+            recovery_plan["reusable"].append(expected.label)
             decision = "reuse_exact_match"
             reason = (
                 "terminal successful exact match is reusable"
@@ -3435,13 +3939,17 @@ def check_collection(
             )
             status_flow = selected_flow
         elif blocked_flow is not None:
-            decision = "force_run_required"
-            reason = (
-                "only failed or cancelled exact matches exist; "
-                "pass --force-run to queue a fresh flow"
-            )
+            if selection["retryable_failure"]:
+                decision = "selective_retry_available"
+                recovery_plan["failed"].append(expected.label)
+                reason = "authorized --retry-failed-flows can replace the failed exact flow"
+            else:
+                decision = "reconcile_exact_flow"
+                recovery_plan["unresolved"].append(expected.label)
+                reason = "exact flow state needs reconciliation before selective retry"
             status_flow = blocked_flow
         else:
+            recovery_plan["missing"].append(expected.label)
             decision = "queue_new_flow"
             reason = "no exact prior flow matches the requested run identity"
             status_flow = None
@@ -3472,6 +3980,8 @@ def check_collection(
         **request_provenance_payload(request),
         "run_identity": request_identity["identity"],
         "run_identity_sha256": request_identity["sha256"],
+        "recovery_plan": recovery_plan,
+        "recovery_counts": {key: len(items) for key, items in recovery_plan.items()},
         "artifact_flows": artifact_statuses,
         **effective_arguments_payload(artifact_statuses),
         **summarize_artifact_statuses(artifact_statuses),
@@ -3489,6 +3999,7 @@ def plan_collection(
     """Resolve server capabilities without finding, queueing, or persisting flows."""
     resolve_policy_request_for_api(api, request)
     client = client or get_client(api, hostname)
+    _validate_linux_scope(api, investigation_id, client, request)
     preflight = preflight_artifact_availability(api, request)
     request_identity = collection_run_identity(client.client_id, request.expected_specs)
     return {
@@ -3503,7 +4014,7 @@ def plan_collection(
         "analysis_inputs": request.analysis_inputs,
         **request_provenance_payload(request),
         "artifact_preflight": preflight,
-        "followups": collection_policy_followups(),
+        "followups": {} if request.collection_policy.get("policy_id") == "linux-host" else collection_policy_followups(),
         "run_identity": request_identity["identity"],
         "run_identity_sha256": request_identity["sha256"],
         "flows_queried": False,
@@ -3526,6 +4037,25 @@ def queue_collection(
     require_remote_mutation("queue_collection")
     resolve_policy_request_for_api(api, request)
     client = client or get_client(api, hostname)
+    with collection_state_lock(investigation_id, hostname):
+        return _queue_collection_unlocked(
+            api, investigation_id, hostname, request, timeout_seconds, client, progress_callback,
+        )
+
+
+def _queue_collection_unlocked(
+    api: VeloApiClient,
+    investigation_id: str,
+    hostname: str,
+    request: CollectionRequest,
+    timeout_seconds: int,
+    client: ClientRecord,
+    progress_callback: Callable[[dict[str, Any]], None] | None,
+) -> dict[str, Any]:
+    _validate_linux_scope(api, investigation_id, client, request)
+    submission_paths = pending_submission_paths(investigation_id, hostname, client, request)
+    if any(path.exists() for path in submission_paths.values()):
+        raise RuntimeError("Pending submission requires reconciliation. Resume ensure without --force-run.")
     total_artifacts = len(request.expected_specs)
     if progress_callback is not None:
         progress_callback(
@@ -3549,12 +4079,14 @@ def queue_collection(
         )
     all_flows = get_all_flows(api, client.client_id)
     artifact_statuses: list[dict[str, Any]] = []
-    for index, expected in enumerate(request.expected_specs, start=1):
+    queue_order = sorted(request.expected_specs, key=lambda spec: spec.urgent, reverse=True)
+    for index, expected in enumerate(queue_order, start=1):
         selection = select_matching_flow_for_spec(
             api,
             client.client_id,
             expected,
             flows=all_flows,
+            **_disk_reuse_options(request),
         )
         status = queue_single_artifact(
             api,
@@ -3563,6 +4095,8 @@ def queue_collection(
             hostname,
             expected,
             timeout_seconds,
+            submission_path=submission_paths[expected.label],
+            **_linux_dispatch_options(request),
             progress_callback=(
                 lambda event, completed=index - 1: progress_callback(
                     {
@@ -3610,6 +4144,8 @@ def queue_collection(
     state = build_state_payload(client, investigation_id, request, artifact_statuses)
     state["artifact_preflight"] = dict(preflight)
     write_state(investigation_id, hostname, state)
+    for path in submission_paths.values():
+        path.unlink(missing_ok=True)
     raise_for_effective_argument_validation(
         artifact_statuses,
         context="queued collection handoff",
@@ -3637,6 +4173,23 @@ def queue_collection(
     }
 
 
+def validate_saved_authority(api, state):
+    preflight = state.get("artifact_preflight") or {}
+    saved_org_id = preflight.get("org_id")
+    if saved_org_id and resolve_org_id(saved_org_id) != resolve_org_id(getattr(api, "org_id", None)):
+        raise RuntimeError("Saved collection request belongs to a different organization.")
+    if preflight.get("server_identity"):
+        if preflight["server_identity"] != getattr(api, "server_identity", None):
+            raise RuntimeError("Saved collection request belongs to a different Velociraptor server.")
+    elif preflight.get("api_client_sha256"):
+        api_config = getattr(api, "api_config", None)
+        if (
+            not isinstance(api_config, (str, Path)) or not Path(api_config).is_file()
+            or sha256_file(Path(api_config)) != preflight["api_client_sha256"]
+        ):
+            raise RuntimeError("Saved collection API configuration differs from its recorded identity.")
+
+
 def _status_payload_unlocked(
     api: VeloApiClient,
     investigation_id: str,
@@ -3644,34 +4197,48 @@ def _status_payload_unlocked(
     request_id: str | None = None,
     *,
     client: ClientRecord | None = None,
+    terminal_flow_cache: dict[tuple[str, str], FlowRecord] | None = None,
+    deadline: float | None = None,
+    expected_flow_set: str | None = None,
+    expected_client_id: str | None = None,
 ) -> dict[str, Any]:
     state_path = get_state_path(investigation_id, hostname, request_id)
     if not state_path.exists():
         raise RuntimeError(f"No saved state file found at {state_path}")
 
     state = read_state(state_path)
+    validate_flow_set(state, expected_flow_set)
+    expected_client_id = client.client_id if client is not None else expected_client_id
+    if expected_client_id and state.get("client_id") and state["client_id"] != expected_client_id:
+        raise RuntimeError("Saved collection request belongs to a different client.")
+    validate_saved_authority(api, state)
     request = request_from_state(state, normalize_artifacts(state.get("requested_artifacts")))
-    saved_client = get_saved_client(api, state, hostname)
-    if client is not None and client.client_id != saved_client.client_id:
+    saved_client = get_saved_client(api, state, hostname, timeout=_status_query_timeout(deadline, 0))
+    if expected_client_id and expected_client_id != saved_client.client_id:
         raise RuntimeError(
             f"Saved state for {hostname} belongs to {saved_client.client_id}, "
-            f"not requested client {client.client_id}."
+            f"not requested client {expected_client_id}."
         )
     client = apply_saved_client_selection(client or saved_client, state, hostname)
     artifact_flow_map = legacy_artifact_flow_map(state, request)
-    live_flows = get_all_flows(api, client.client_id)
-    live_flows_by_id = {
-        str(flow.session_id): flow
-        for flow in live_flows
-        if str(flow.session_id).strip()
-    }
-
-    artifact_statuses: list[dict[str, Any]] = []
+    saved_specs = []
     for expected in request.expected_specs:
         stored = artifact_flow_map.get(expected.label, {})
         if not stored and expected.label != expected.artifact:
             stored = artifact_flow_map.get(expected.artifact, {})
-        flow_id = str(stored.get("flow_id", ""))
+        saved_specs.append((expected, stored, str(stored.get("flow_id") or "")))
+    cache = terminal_flow_cache if terminal_flow_cache is not None else {}
+    owned_ids = {flow_id for _, _, flow_id in saved_specs if flow_id}
+    live_flows_by_id = {
+        flow_id: cache[(client.client_id, flow_id)]
+        for flow_id in owned_ids if (client.client_id, flow_id) in cache
+    }
+    live_flows_by_id.update(
+        get_flows_by_id(api, client.client_id, sorted(owned_ids - live_flows_by_id.keys()), deadline=deadline)
+    )
+
+    artifact_statuses: list[dict[str, Any]] = []
+    for expected, stored, flow_id in saved_specs:
         if not flow_id:
             selection = select_matching_flow_for_spec(
                 api,
@@ -3698,11 +4265,7 @@ def _status_payload_unlocked(
                 )
             )
             continue
-        flow = live_flows_by_id.get(flow_id)
-        if flow is None:
-            raise RuntimeError(
-                f"Flow {flow_id} not found for client {client.client_id}"
-            )
+        flow = live_flows_by_id[flow_id]
         selection = select_matching_flow_for_spec(
             api,
             client.client_id,
@@ -3728,12 +4291,21 @@ def _status_payload_unlocked(
             )
         )
 
+        # A poll observes the selected flow. Keep the decision-time candidate
+        # inventory (including replaced errors) separate from its current state.
+        if stored.get("reuse_decision"):
+            for key in ("exact_match_count", "exact_match_candidates", "near_match_mismatches", "reuse_classification"):
+                if key in stored:
+                    artifact_statuses[-1][key] = stored[key]
+
     refreshed_state = build_state_payload(
         client,
         investigation_id,
         request,
         artifact_statuses,
     )
+    if "queued_at" in state:
+        refreshed_state["queued_at"] = state["queued_at"]
     queue_progress = state.get("queue_progress")
     if isinstance(queue_progress, dict):
         refreshed_state["queue_progress"] = dict(queue_progress)
@@ -3746,11 +4318,25 @@ def _status_payload_unlocked(
         refreshed_state,
         update_current_pointer=request_id is None,
     )
+    # Retain the native readback but never hand off a mismatched disk flow as live.
+    raise_for_effective_argument_validation(
+        [item for item in artifact_statuses if linux_autoruns.matches(item["artifact_name"])],
+        context="saved Linux Autoruns review",
+    )
+    if terminal_flow_cache is not None:
+        mismatches = {
+            item["flow_id"] for item in artifact_statuses
+            if not item["effective_argument_validation"]["validated"]
+        }
+        for flow_id, flow in live_flows_by_id.items():
+            if flow.state in {"FINISHED", "ERROR"} and flow_id not in mismatches:
+                terminal_flow_cache[(client.client_id, flow_id)] = flow
 
     return {
         "investigation_id": investigation_id,
         **client_identity_payload(client),
         "request_id": refreshed_state["request_id"],
+        **(request_provenance_payload(request) if request.collection_resolution else {}),
         "state_file": refreshed_state["state_file"],
         "current_state_file": refreshed_state["current_state_file"],
         "target_collection_type": request.target_collection_type,
@@ -3782,14 +4368,22 @@ def status_payload(
     request_id: str | None = None,
     *,
     client: ClientRecord | None = None,
+    terminal_flow_cache: dict[tuple[str, str], FlowRecord] | None = None,
+    deadline: float | None = None,
+    expected_flow_set: str | None = None,
+    expected_client_id: str | None = None,
 ) -> dict[str, Any]:
-    with collection_state_lock(investigation_id, hostname):
+    with collection_state_lock(investigation_id, hostname, deadline=deadline):
         return _status_payload_unlocked(
             api,
             investigation_id,
             hostname,
             request_id=request_id,
             client=client,
+            terminal_flow_cache=terminal_flow_cache,
+            deadline=deadline,
+            expected_flow_set=expected_flow_set,
+            expected_client_id=expected_client_id,
         )
 
 
@@ -3868,20 +4462,47 @@ def pending_poll_flow_ids(payload: dict[str, Any]) -> list[str]:
     )
 
 
+def _has_new_terminal_flow(snapshot: dict[str, Any], pending_ids: set[str]) -> bool:
+    return any(
+        row["flow_id"] in pending_ids and row["is_finished"]
+        and row["flow_state"] not in {"UNKNOWN", "MISSING"}
+        for row in snapshot["poll_progress"]
+    )
+
+
+def host_monitor_check_command(args: argparse.Namespace, payload: dict[str, Any]) -> str:
+    """Return a bounded, read-only status check for the same saved client and request."""
+    argv = [
+        "vraptor", "collect", "poll", "--id", str(args.investigation_id),
+        "--case-root", str(CASE_ROOT), "--client-id", str(payload["client_id"]),
+        "--request-id", str(payload["request_id"]), "--timeout-seconds", "0",
+        "--expected-flow-set", saved_flow_set_digest(payload),
+    ]
+    for option in ("server_profile", "api_client", "org_id"):
+        value = getattr(args, option, None)
+        if option == "org_id" and not value:
+            value = (payload.get("artifact_preflight") or {}).get("org_id")
+        if value:
+            argv.extend(["--" + option.replace("_", "-"), str(value)])
+    return shlex.join(argv)
+
+
 def wait_for_flow_completion_event(
     api: VeloApiClient,
     flow_ids: list[str],
-    timeout_seconds: int,
+    timeout_seconds: float,
+    *,
+    client_id: str,
 ) -> dict[str, Any] | None:
     """Wait for one owned flow-completion event before status reconciliation."""
     normalized = sorted({str(value).strip() for value in flow_ids if str(value).strip()})
-    if not normalized or timeout_seconds <= 0:
+    if not normalized or not client_id or timeout_seconds <= 0:
         return None
     flow_id_regex = "^(?:" + "|".join(re.escape(value) for value in normalized) + ")$"
     try:
         rows = api.query_file(
             "watch_flow_completions.vql",
-            {"flow_id_regex": flow_id_regex},
+            {"flow_id_regex": flow_id_regex, "client_id": client_id},
             timeout=timeout_seconds,
             max_wait=1,
             max_row=1,
@@ -3894,7 +4515,7 @@ def wait_for_flow_completion_event(
         return None
     row = dict(rows[0])
     flow_id = str(row.get("FlowId") or row.get("flow_id") or "").strip()
-    if flow_id not in normalized:
+    if flow_id not in normalized or (row.get("ClientId") or row.get("client_id")) != client_id:
         return None
     return row
 
@@ -3908,6 +4529,9 @@ def poll_collection(
     request_id: str | None = None,
     *,
     client: ClientRecord | None = None,
+    initial_payload: dict[str, Any] | None = None,
+    deadline: float | None = None,
+    expected_flow_set: str | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     emit_progress: bool = True,
 ) -> dict[str, Any]:
@@ -3916,64 +4540,122 @@ def poll_collection(
     if timeout_seconds < 0:
         raise RuntimeError("--timeout-seconds must be zero or greater.")
 
-    deadline = time.time() + timeout_seconds
-    latest = attach_poll_progress(
-        status_payload(
-            api,
-            investigation_id,
-            hostname,
-            request_id=request_id,
-            client=client,
-        )
-    )
+    if deadline is None:
+        deadline = poll_deadline(timeout_seconds)
+    expected_client_id = client.client_id if client else None
+    terminal_flow_cache: dict[tuple[str, str], FlowRecord] = {}
+    latest = None
+    if initial_payload is not None:
+        if not request_id or initial_payload.get("request_id") != request_id or (
+            client and initial_payload.get("client_id") != client.client_id
+        ):
+            raise ValueError("Initial polling observation belongs to a different request or client.")
+        validate_flow_set(initial_payload, expected_flow_set)
+        expected_flow_set = saved_flow_set_digest(initial_payload)
+        expected_client_id = expected_client_id or initial_payload.get("client_id")
+        latest = attach_poll_progress(dict(initial_payload))
+    status_error = ""
+
+    def refresh(status_deadline: float) -> bool:
+        nonlocal latest, status_error, expected_flow_set, expected_client_id
+        attempted = False
+        try:
+            _status_query_timeout(status_deadline, 0)
+            attempted = True
+            snapshot = status_payload(
+                api, investigation_id, hostname, request_id=request_id, client=client,
+                terminal_flow_cache=terminal_flow_cache, deadline=status_deadline,
+                expected_flow_set=expected_flow_set,
+                expected_client_id=expected_client_id,
+            )
+        except (TimeoutError, grpc.RpcError) as exc:
+            if isinstance(exc, grpc.RpcError) and exc.code() != grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise
+            if latest is None:
+                raise TimeoutError("Collection status timed out before the first live observation.") from exc
+            if attempted:
+                status_error = "status_read_timed_out"
+            return False
+        latest = attach_poll_progress(snapshot)
+        if expected_flow_set is None:
+            expected_flow_set = saved_flow_set_digest(latest)
+        expected_client_id = expected_client_id or latest.get("client_id")
+        return True
+
+    # A cold zero-budget poll is a single bounded status lookup. A caller that
+    # already observed this exact request can return that observation immediately.
+    pending_at_entry = set(pending_poll_flow_ids(latest)) if latest is not None else None
+    if timeout_seconds or latest is None:
+        refresh(deadline)
+    assert latest is not None
+    request_id = request_id or latest.get("request_id")
     if progress_callback is not None:
         progress_callback(latest)
     if emit_progress:
         emit_poll_progress(latest)
     watcher_event_count = 0
     watcher_error = ""
-    while not latest["all_artifacts_expected_complete"]:
-        if time.time() >= deadline:
-            latest["poll_timed_out"] = True
-            latest["poll_interval_seconds"] = interval_seconds
-            latest["poll_timeout_seconds"] = timeout_seconds
-            latest["poll_watcher_event_count"] = watcher_event_count
-            latest["poll_watcher_error"] = watcher_error
-            return latest
-        remaining_seconds = max(0, int(deadline - time.time()))
-        wait_seconds = min(interval_seconds, remaining_seconds)
-        if wait_seconds <= 0:
-            continue
-        try:
-            event = wait_for_flow_completion_event(
-                api,
-                pending_poll_flow_ids(latest),
-                wait_seconds,
-            )
-            if event is not None:
-                watcher_event_count += 1
-        except Exception as exc:
-            watcher_error = str(exc)
-            time.sleep(wait_seconds)
-        latest = attach_poll_progress(
-            status_payload(
-                api,
-                investigation_id,
-                hostname,
-                request_id=request_id,
-                client=client,
-            )
-        )
+    watch_until = None
+    if pending_at_entry is not None and not _has_new_terminal_flow(latest, pending_at_entry):
+        watch_until = deadline - timeout_seconds + HOST_WATCHER_IDLE_SECONDS
+    stale_event_until = 0.0
+    monitor_mode = "status"
+    while timeout_seconds and not status_error and not latest["all_artifacts_expected_complete"]:
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        if watch_until is None:
+            watch_until = now + HOST_WATCHER_IDLE_SECONDS
+        monitor_mode = "watching" if now < watch_until else "polling"
+        wake_at = min(deadline, now + interval_seconds)
+        pending_ids = pending_poll_flow_ids(latest)
+        event = None
+        if monitor_mode == "watching":
+            wake_at = min(wake_at, watch_until)
+            if now < stale_event_until:
+                # A notification can precede the terminal status or be replayed.
+                # Pace the next reconciliation instead of spinning on the same event.
+                wake_at = min(wake_at, stale_event_until)
+            else:
+                try:
+                    event = wait_for_flow_completion_event(
+                        api, pending_ids, wake_at - now,
+                        client_id=str(latest.get("client_id") or ""),
+                    )
+                except Exception as exc:
+                    watcher_error = str(exc)
+        if event is not None:
+            watcher_event_count += 1
+        else:
+            # A failed or closed subscription can return before its deadline.
+            remaining = wake_at - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+        if not refresh(deadline):
+            break
+        if monitor_mode == "watching":
+            # Only the server's terminal state for a previously pending native ID
+            # is evidence of a completion. One flow can cover several artifacts.
+            if _has_new_terminal_flow(latest, set(pending_ids)):
+                watch_until = time.monotonic() + HOST_WATCHER_IDLE_SECONDS
+            elif event is not None:
+                stale_event_until = wake_at
+        latest["poll_monitor_mode"] = monitor_mode
         if progress_callback is not None:
             progress_callback(latest)
         if emit_progress:
             emit_poll_progress(latest)
 
-    latest["poll_timed_out"] = False
+    latest["poll_timed_out"] = not latest["all_artifacts_expected_complete"]
     latest["poll_interval_seconds"] = interval_seconds
     latest["poll_timeout_seconds"] = timeout_seconds
     latest["poll_watcher_event_count"] = watcher_event_count
     latest["poll_watcher_error"] = watcher_error
+    latest["poll_monitor_mode"] = monitor_mode
+    if status_error:
+        latest["poll_status_error"] = status_error
+    if latest["poll_timed_out"]:
+        latest = attach_handoff(latest)
     return latest
 
 
@@ -3999,6 +4681,7 @@ def maybe_poll_after_collection(
         poll_interval_seconds,
         poll_timeout_seconds,
         request_id=payload.get("request_id"),
+        initial_payload=payload,
         progress_callback=progress_callback,
         emit_progress=progress_callback is None,
     )
@@ -4052,19 +4735,28 @@ def _ensure_collection_unlocked(
     timeout_seconds: int,
     force_run: bool,
     *,
+    retry_failed_flows: bool = False,
     client: ClientRecord | None = None,
     update_current_pointer: bool = True,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    submission_observer: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     client = client or get_client(api, hostname)
+    _validate_linux_scope(api, investigation_id, client, request)
+    request_id = request_id_for_request(request)
     existing_artifact_flow_map: dict[str, Any] = {}
-    state_path = get_state_path(investigation_id, hostname)
+    current_connection = connection_identity(api)
+    state_path = get_state_path(investigation_id, hostname, request_id)
     if state_path.exists():
         existing_state = read_state(state_path)
+        validate_saved_authority(api, existing_state)
+        if existing_state.get("client_id") != client.client_id:
+            raise RuntimeError(f"Saved request {request_id} belongs to a different client: {state_path}")
         existing_request = request_from_state(existing_state, request.requested_artifacts)
         existing_artifact_flow_map = legacy_artifact_flow_map(existing_state, existing_request)
     artifact_statuses: list[dict[str, Any]] = []
     artifact_preflight: dict[str, Any] = {
+        **current_connection,
         "status": "pending",
         "requested_artifacts": sorted(
             {spec.artifact for spec in request.expected_specs}
@@ -4073,9 +4765,17 @@ def _ensure_collection_unlocked(
         "missing_artifacts": [],
         "checked_at": "",
     }
-    queued_any = False
-    reused_any = False
-    request_id = request_id_for_request(request)
+    submission_paths = pending_submission_paths(investigation_id, hostname, client, request)
+    pending_specs = [spec for spec in request.expected_specs if submission_paths[spec.label].exists()]
+    recovered: dict[str, tuple[FlowRecord, str]] = {}
+    if pending_specs:
+        if force_run:
+            raise RuntimeError("Pending submission requires reconciliation. Resume ensure without --force-run.")
+        inventory = get_all_flows(api, client.client_id)
+        for spec in pending_specs:
+            recovered[spec.label] = reconcile_pending_submission(
+                submission_paths[spec.label], api, client, spec, inventory,
+            )
 
     def persist_progress(
         *,
@@ -4089,6 +4789,8 @@ def _ensure_collection_unlocked(
             request,
             artifact_statuses,
         )
+        # Preserve owned flow IDs if a preflight or a later submission fails.
+        state["artifact_flows"] = {**existing_artifact_flow_map, **state["artifact_flows"]}
         state["queue_progress"] = {
             "status": status,
             "artifact": artifact,
@@ -4131,9 +4833,18 @@ def _ensure_collection_unlocked(
                 client.client_id,
                 expected,
                 flows=all_flows,
+                **_disk_reuse_options(request),
             )
             for expected in request.expected_specs
         }
+        for spec in pending_specs:
+            flow, _ = recovered[spec.label]
+            selection = select_matching_flow_for_spec(api, client.client_id, spec, flows=[flow])
+            # Preserve the acknowledged flow, including errors and effective-argument mismatches.
+            selection["selected_flow"] = flow
+            selections[spec.label] = selection
+        if review := submission_recovery.get():
+            retry_failed_flows = review(selections, False)
     except Exception as exc:
         persist_progress(status="failed", error=str(exc))
         raise
@@ -4145,7 +4856,7 @@ def _ensure_collection_unlocked(
             if selection["selected_flow"] is not None:
                 continue
             blocked_candidate = selection.get("blocked_candidate")
-            if blocked_candidate:
+            if blocked_candidate and not (retry_failed_flows and selection["retryable_failure"]):
                 blocked.append(
                     {
                         "artifact": expected.label,
@@ -4157,20 +4868,66 @@ def _ensure_collection_unlocked(
             f"{item['artifact']} flow {item['flow_id']} is {item['state']}"
             for item in blocked
         )
-        persist_progress(
-            status="failed",
-            artifact=str(blocked[0]["artifact"]),
-            error=(
-                "Exact prior collection flow(s) failed or were cancelled. "
-                f"{details}. Pass --force-run to queue a fresh flow."
-            ),
+        message = (
+            f"Exact prior collection flow(s) cannot be reused: {details}. "
+            "Preview with collect check. Use --retry-failed-flows for authorized "
+            "terminal failures, or --force-run for an authorized full recollection."
         )
-        raise RuntimeError(
-            "Exact prior collection flow(s) failed or were cancelled. "
-            f"{details}. Pass --force-run to queue a fresh flow."
-        )
+        persist_progress(status="failed", artifact=str(blocked[0]["artifact"]), error=message)
+        raise RuntimeError(message)
 
-    for expected in request.expected_specs:
+    queue_order = sorted(request.expected_specs, key=lambda spec: spec.urgent, reverse=True)
+    reuse = {name for name, selected in selections.items() if not force_run and selected["selected_flow"] is not None}
+    if force_run:
+        action = "forced_new_flows"
+    elif not reuse:
+        action = "queued_new_flows"
+    elif len(reuse) == len(queue_order):
+        action = "reused_existing_flows"
+    else:
+        action = "reused_and_queued_flows"
+
+    # Confirm all reusable sources before the first partial handoff. This
+    # retains existing analysis checkpoints during incremental reconciliation.
+    if submission_observer is not None:
+        queue_order.sort(key=lambda spec: spec.label not in reuse)
+    specs = {spec.label: spec for spec in queue_order}
+    # Hand off the first confirmed set even when it is still running. This
+    # makes subsequent submissions interruptible by the host coordinator.
+    published = -1
+
+    def publish_ready(inventory: list[FlowRecord] | None = None) -> None:
+        # The pre-submission inventory already contains the same native fields
+        # as get_flow. Refresh only IDs confirmed and persisted by this writer.
+        nonlocal published
+        if not artifact_statuses or submission_observer is None:
+            return
+        by_id = {flow.session_id: flow for flow in inventory or ()}
+        for index, item in enumerate(artifact_statuses):
+            flow = by_id.get(item["flow_id"])
+            if flow and not item["is_finished"] and flow_is_finished(flow):
+                artifact_statuses[index] = {
+                    **item, **artifact_status_from_flow(specs[item["artifact"]], flow, item["queue_response_file"]),
+                }
+        count = sum(item["is_finished"] for item in artifact_statuses)
+        if count <= published:
+            return
+        published = count
+        raise_for_effective_argument_validation(artifact_statuses, context="incremental collection handoff")
+        if any(not item["flow_id"] or not item["matching_flow_matches_expected_arguments"] for item in artifact_statuses):
+            raise RuntimeError("Cannot analyse an unconfirmed collection flow.")
+        snapshot = build_state_payload(client, investigation_id, request, artifact_statuses)
+        submission_observer({
+            **snapshot,
+            "action": action,
+            "state_file": str(state_path),
+            "artifact_preflight": artifact_preflight,
+            "artifact_flows": list(artifact_statuses),
+            "submission_in_progress": True,
+            "all_artifacts_expected_complete": False,
+        })
+
+    for expected in queue_order:
         selection = selections[expected.label]
         matching_flow = None if force_run else selection["selected_flow"]
         if matching_flow is None:
@@ -4183,6 +4940,7 @@ def _ensure_collection_unlocked(
                 }
             )
             try:
+                publish_ready()
                 status = queue_single_artifact(
                     api,
                     client,
@@ -4191,6 +4949,9 @@ def _ensure_collection_unlocked(
                     expected,
                     timeout_seconds,
                     progress_callback=emit_progress,
+                    submission_path=submission_paths[expected.label],
+                    **_linux_dispatch_options(request),
+                    **({"observe_inventory": publish_ready} if submission_observer is not None else {}),
                 )
             except Exception as exc:
                 persist_progress(
@@ -4199,32 +4960,39 @@ def _ensure_collection_unlocked(
                     error=str(exc),
                 )
                 raise
+            if force_run:
+                decision = "forced_new_flow"
+                reason = "force-run requested; exact prior matches were deliberately bypassed"
+            elif selection["retryable_failure"]:
+                decision = "replaced_failed_exact_flow"
+                prior = selection["blocked_candidate"]
+                reason = f"selective retry replaced {prior['flow_id']} ({prior['state']})"
+            else:
+                decision = "queued_missing_exact_flow"
+                reason = "no exact prior flow matches the requested run identity"
             artifact_statuses.append(
-                apply_reuse_audit(
-                    status,
-                    selection,
-                    decision=(
-                        "forced_new_flow"
-                        if force_run
-                        else "queued_missing_exact_flow"
-                    ),
-                    reason=(
-                        "force-run requested; exact prior matches were deliberately bypassed"
-                        if force_run
-                        else "no exact prior flow matches the requested run identity"
-                    ),
-                    force_run=force_run,
-                )
+                apply_reuse_audit(status, selection, decision=decision, reason=reason, force_run=force_run)
             )
-            queued_any = True
         else:
             stored = existing_artifact_flow_map.get(expected.label, {})
             if not stored and expected.label != expected.artifact:
                 stored = existing_artifact_flow_map.get(expected.artifact, {})
+            if stored.get("flow_id") != matching_flow.session_id:
+                stored = {}
             classification = str(
                 (selection.get("selected_candidate") or {}).get("classification")
                 or ""
             )
+            reason = (
+                "reused terminal successful exact match"
+                if classification == run_identity.TERMINAL_SUCCESS
+                else "reused in-flight exact match"
+            )
+            if expected.urgent and matching_flow.urgent is not True:
+                priority = "normal" if matching_flow.urgent is False else "unverified"
+                reason += f" with {priority} priority; no new urgent flow was submitted"
+            if expected.label in recovered:
+                reason = recovered[expected.label][1]
             artifact_statuses.append(
                 apply_reuse_audit(
                     artifact_status_from_flow(
@@ -4233,24 +5001,22 @@ def _ensure_collection_unlocked(
                         str(stored.get("queue_response_file", "")),
                     ),
                     selection,
-                    decision="reused_exact_flow",
-                    reason=(
-                        "reused terminal successful exact match"
-                        if classification == run_identity.TERMINAL_SUCCESS
-                        else "reused in-flight exact match"
-                    ),
+                    decision="reconciled_pending_submission" if expected.label in recovered else "reused_exact_flow",
+                    reason=reason,
                 )
             )
-            reused_any = True
             emit_progress(
                 {
                     "phase": "checking-existing",
                     "artifact": expected.label,
                     "status": "reused",
                     "flow_id": matching_flow.session_id,
+                    "requested_urgent": expected.urgent,
+                    "flow_urgent": matching_flow.urgent,
                 }
             )
         persist_progress(status="running", artifact=expected.label)
+        submission_paths[expected.label].unlink(missing_ok=True)
 
     state = build_state_payload(client, investigation_id, request, artifact_statuses)
     state["queue_progress"] = {
@@ -4275,15 +5041,6 @@ def _ensure_collection_unlocked(
         artifact_statuses,
         context="collection handoff",
     )
-
-    if force_run:
-        action = "forced_new_flows"
-    elif queued_any and reused_any:
-        action = "reused_and_queued_flows"
-    elif queued_any:
-        action = "queued_new_flows"
-    else:
-        action = "reused_existing_flows"
 
     return {
         "action": action,
@@ -4317,13 +5074,20 @@ def ensure_collection(
     timeout_seconds: int,
     force_run: bool,
     *,
+    retry_failed_flows: bool = False,
     client: ClientRecord | None = None,
     update_current_pointer: bool = True,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    submission_observer: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     from vraptor.results import require_remote_mutation
     require_remote_mutation("ensure_collection")
+    if force_run and retry_failed_flows:
+        raise ValueError("--force-run cannot be combined with --retry-failed-flows")
     resolve_policy_request_for_api(api, request)
+    if guard := submission_guard.get():
+        client = client or get_client(api, hostname)
+        guard(api, client, request)
     with collection_state_lock(investigation_id, hostname):
         return _ensure_collection_unlocked(
             api,
@@ -4332,18 +5096,38 @@ def ensure_collection(
             request,
             timeout_seconds,
             force_run,
+            retry_failed_flows=retry_failed_flows,
             client=client,
             update_current_pointer=update_current_pointer,
             progress_callback=progress_callback,
+            submission_observer=submission_observer,
         )
+
+
+def add_flow_recovery_args(parser: argparse.ArgumentParser) -> None:
+    choices = parser.add_mutually_exclusive_group()
+    choices.add_argument(
+        "--force-run",
+        action="store_true",
+        help="Queue a fresh flow per artifact even when matching prior collections already exist.",
+    )
+    choices.add_argument(
+        "--retry-failed-flows", action="store_true",
+        help="Also replace terminal failed exact flows. Reuse eligible matches and queue missing flows.",
+    )
 
 
 def add_target_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--linux-plan", type=Path, metavar="PATH",
+        help="Use a saved artifacts linux-plan for this exact client and investigation, with one flow per selection.",
+    )
+    parser.add_argument(
         "--bundle",
         choices=IR_COLLECTION_BUNDLES,
         help=(
-            "Capability-aware IR bundle. ir-standard-live includes volatile state; "
+            "Capability-aware IR bundle. ir-fast-live prioritizes volatile state and execution; "
+            "ir-standard-live includes volatile state; "
             "ir-standard-disk records volatile-only sources as not applicable."
         ),
     )
@@ -4385,8 +5169,18 @@ def add_target_args(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         help=(
-            "Exact artifact for an explicit artifact-only request. Repeat as needed; "
-            "do not combine with --collection-type."
+            "Exact artifact to request. Repeat for an explicit collection. With a live persistence "
+            f"group or bundle, pass {FILTERED_AUTORUNS_ARTIFACT} to select its filtered Autoruns variant."
+        ),
+    )
+    parser.add_argument(
+        "--urgent-artifact",
+        action="append",
+        default=[],
+        metavar="ARTIFACT",
+        help=(
+            "Request urgent scheduling for a selected artifact's new flow. "
+            "Repeat to select multiple artifacts. Existing exact flows retain their priority."
         ),
     )
     parser.add_argument(
@@ -4404,7 +5198,7 @@ def add_target_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         help=(
             "Artifact omitted because the superseded request proved it unavailable. "
-            "Repeat for the exact failed preflight missing set. Together with repeated "
+            "Repeat for every missing or dependency-blocked requested artifact. Together with repeated "
             "--artifact values, this must be a complete disjoint partition of the "
             "superseded requested artifacts."
         ),
@@ -4551,8 +5345,8 @@ def add_poll_args(
     parser: argparse.ArgumentParser,
     *,
     include_disable_flag: bool = False,
-    default_interval_seconds: int = 15,
-    default_timeout_seconds: int = 3600,
+    default_interval_seconds: int = HOST_MONITOR_INTERVAL_SECONDS,
+    default_timeout_seconds: int = HOST_MONITOR_TIMEOUT_SECONDS,
 ) -> None:
     if include_disable_flag:
         parser.add_argument(
@@ -4564,13 +5358,13 @@ def add_poll_args(
         "--poll-interval-seconds",
         type=int,
         default=default_interval_seconds,
-        help="How long to wait between status refreshes when polling the saved collection state.",
+        help="Maximum status interval while watching, then polling cadence after five quiet minutes (default 30s).",
     )
     parser.add_argument(
         "--poll-timeout-seconds",
         type=int,
         default=default_timeout_seconds,
-        help="Maximum total wait time when polling for collection completion.",
+        help="Total foreground monitoring budget in seconds (default 600). Zero makes one status observation.",
     )
 
 
@@ -4641,6 +5435,7 @@ def add_client_target_args(parser: argparse.ArgumentParser, *, action: str) -> N
 def resolve_cli_collection_target(
     api: VeloApiClient,
     args: argparse.Namespace,
+    deadline: float | None = None,
 ) -> tuple[str, ClientRecord | None]:
     client_id = str(getattr(args, "client_id", "") or "").strip()
     hostname = str(getattr(args, "host", "") or "").strip()
@@ -4649,7 +5444,7 @@ def resolve_cli_collection_target(
             raise RuntimeError(
                 f"Invalid Velociraptor client id {client_id!r}. Expected C.<hex>."
             )
-        client = get_client_by_id(api, client_id)
+        client = get_client_by_id(api, client_id, timeout=_status_query_timeout(deadline, 0))
         if client is None:
             raise RuntimeError(f"No Velociraptor client found for client id {client_id}")
         if not client.hostname:
@@ -4681,6 +5476,7 @@ def collection_progress_callback(
             reporter.emit(
                 phase="monitoring",
                 status="running",
+                work_unit="artifacts",
                 command=command,
                 hostname=event.get("hostname", ""),
                 client_id=event.get("client_id", ""),
@@ -4776,11 +5572,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     add_target_args(ensure_cmd)
     add_timeline_args(ensure_cmd)
     ensure_cmd.add_argument("--timeout-seconds", type=int, default=60, help="How long to wait for each new flow id")
-    ensure_cmd.add_argument(
-        "--force-run",
-        action="store_true",
-        help="Queue a fresh flow per artifact even when matching prior collections already exist.",
-    )
+    add_flow_recovery_args(ensure_cmd)
     add_poll_args(ensure_cmd, include_disable_flag=True)
     add_export_args(ensure_cmd, include_disable_flag=True)
     analysis_cli_output.add_progress_args(ensure_cmd)
@@ -4822,6 +5614,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     add_client_target_args(status_cmd, action="inspect")
     add_connection_args(status_cmd)
     add_request_id_arg(status_cmd)
+    status_cmd.add_argument("--expected-flow-set", help="Verify the SHA-256 of the saved request's artifact-to-flow mapping.")
     analysis_cli_output.add_progress_args(status_cmd)
 
     poll_cmd = subparsers.add_parser(
@@ -4833,22 +5626,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     add_client_target_args(poll_cmd, action="inspect")
     add_connection_args(poll_cmd)
     add_request_id_arg(poll_cmd)
+    poll_cmd.add_argument("--expected-flow-set", help="Verify the SHA-256 of the saved request's artifact-to-flow mapping.")
     poll_cmd.add_argument(
         "--interval-seconds",
         type=int,
-        default=15,
-        help="How long to wait between status refreshes.",
+        default=HOST_MONITOR_INTERVAL_SECONDS,
+        help="Maximum status interval while watching, then polling cadence after five quiet minutes (default 30s).",
     )
     poll_cmd.add_argument(
         "--timeout-seconds",
         type=int,
-        default=3600,
-        help="Maximum total wait time before returning the latest incomplete status.",
+        default=HOST_MONITOR_TIMEOUT_SECONDS,
+        help="Total foreground monitoring budget in seconds (default 600). Zero makes one status observation.",
     )
     add_export_args(poll_cmd, include_disable_flag=True)
     analysis_cli_output.add_progress_args(poll_cmd)
 
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if getattr(args, "expected_flow_set", None) is not None:
+        if not args.request_id or not re.fullmatch(r"[0-9a-f]{64}", args.expected_flow_set):
+            parser.error("--expected-flow-set requires --request-id and a lowercase SHA-256 digest.")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -4904,7 +5702,12 @@ def main(argv: list[str] | None = None) -> int:
         reporter.emit(phase="resolving-target", command=command)
 
         with VeloApiClient(api_client, org_id=org_id) as api:
-            hostname, selected_client = resolve_cli_collection_target(api, args)
+            deadline = poll_deadline(args.timeout_seconds) if args.command == "poll" else None
+            if deadline is None:
+                hostname, selected_client = resolve_cli_collection_target(api, args)
+            else:
+                with initial_poll_observation():
+                    hostname, selected_client = resolve_cli_collection_target(api, args, deadline)
             identity = {
                 "hostname": hostname,
                 "client_id": (
@@ -4913,7 +5716,7 @@ def main(argv: list[str] | None = None) -> int:
             }
 
             def operation_progress(
-                request_id: str = "",
+                request_id: str | CollectionRequest = "",
             ) -> Callable[[dict[str, Any]], None]:
                 update = collection_progress_callback(reporter, command)
 
@@ -4921,7 +5724,8 @@ def main(argv: list[str] | None = None) -> int:
                     update(
                         {
                             **identity,
-                            "request_id": request_id,
+                            "request_id": (request_id_for_request(request_id)
+                                           if isinstance(request_id, CollectionRequest) else request_id),
                             **event,
                         }
                     )
@@ -4940,21 +5744,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif args.command == "status":
                 reporter.emit(phase="refreshing", command=command, **identity)
-                if selected_client is None:
-                    payload = status_payload(
-                        api,
-                        args.investigation_id,
-                        hostname,
-                        request_id=args.request_id,
-                    )
-                else:
-                    payload = status_payload(
-                        api,
-                        args.investigation_id,
-                        hostname,
-                        request_id=args.request_id,
-                        client=selected_client,
-                    )
+                status_kwargs = {"request_id": args.request_id}
+                if selected_client is not None:
+                    status_kwargs["client"] = selected_client
+                if getattr(args, "expected_flow_set", None):
+                    status_kwargs["expected_flow_set"] = args.expected_flow_set
+                payload = status_payload(api, args.investigation_id, hostname, **status_kwargs)
             elif args.command == "poll":
                 reporter.emit(
                     phase="monitoring",
@@ -4964,11 +5759,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 poll_kwargs = {
                     "request_id": args.request_id,
+                    "deadline": deadline,
                     "progress_callback": operation_progress(args.request_id or ""),
                     "emit_progress": False,
                 }
                 if selected_client is not None:
                     poll_kwargs["client"] = selected_client
+                if getattr(args, "expected_flow_set", None):
+                    poll_kwargs["expected_flow_set"] = args.expected_flow_set
                 payload = poll_collection(
                     api,
                     args.investigation_id,
@@ -5051,7 +5849,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 request = build_request_from_args(args)
                 resolve_policy_request_for_api(api, request)
-                request_id = request_id_for_request(request)
+                # A verified disk binding becomes part of the ID during preflight.
+                request_id = request if request.target_mode == "mapped-disk" else request_id_for_request(request)
                 if args.command == "queue":
                     payload = queue_collection(
                         api,
@@ -5107,6 +5906,7 @@ def main(argv: list[str] | None = None) -> int:
                         request,
                         args.timeout_seconds,
                         args.force_run,
+                        retry_failed_flows=args.retry_failed_flows,
                         client=selected_client,
                         progress_callback=operation_progress(request_id),
                     )
@@ -5143,6 +5943,10 @@ def main(argv: list[str] | None = None) -> int:
             phase="completing" if args.command == "plan" else "persisting",
             command=command,
         )
+        if args.command == "status" and pending_poll_flow_ids(payload):
+            payload = attach_handoff(payload)
+        if payload.get("pending_flows"):
+            payload["check_command"] = host_monitor_check_command(args, payload)
         if args.command != "plan":
             payload = write_coverage_manifest(payload)
         artifact_flows = [
@@ -5166,6 +5970,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         payload.update(operation_log.correlation_metadata())
         print(json.dumps(payload, indent=2, sort_keys=False))
+        if payload.get("poll_timed_out"):
+            operation_log.finalize_partial(exit_code=0)
         return 0
     except (RuntimeError, ValueError) as exc:
         operation_log.record_exception(exc, stage=f"collection_{command}")

@@ -37,7 +37,8 @@ EXECUTION_FIELDS = frozenset(
 CONNECTION_FIELDS = frozenset(
     {"provider", "base_url", "auth_mode", "api_key_env", "api_version"}
 )
-PROFILE_BUDGET_FIELDS = frozenset({"max_input_tokens", "max_output_tokens"})
+PROFILE_TOKEN_PAIR = frozenset({"max_input_tokens", "max_output_tokens"})
+PROFILE_BUDGET_FIELDS = PROFILE_TOKEN_PAIR | {"max_analysis_item_tokens"}
 ANALYSIS_FIELDS = frozenset(
     {
         "context_window_tokens",
@@ -57,6 +58,7 @@ class Selection:
     origins: dict[str, str] = field(default_factory=dict)
     path: str = ""
     profile: str = ""
+    region: str = ""
     harness: str = ""
     source_path: str = ""
     analysis_defaults: dict[str, Any] = field(default_factory=dict)
@@ -153,7 +155,7 @@ def _fields(value: Any, allowed: frozenset[str], section: str) -> dict[str, Any]
     for name, item in value.items():
         if name == "enabled":
             valid = isinstance(item, bool)
-        elif name in PROFILE_BUDGET_FIELDS and item == "max":
+        elif name in PROFILE_TOKEN_PAIR and item == "max":
             valid = True
         elif name.endswith("correction_attempts"):
             valid = (
@@ -221,6 +223,7 @@ def normalize_document(data: Mapping[str, Any]) -> dict[str, Any]:
     sections = {
         "schema_version",
         "selection",
+        "routing",
         "execution_defaults",
         "analysis_defaults",
         "reporting",
@@ -253,7 +256,7 @@ def normalize_document(data: Mapping[str, Any]) -> dict[str, Any]:
             EXECUTION_FIELDS
             | CONNECTION_FIELDS
             | PROFILE_BUDGET_FIELDS
-            | {"connection"},
+            | {"connection", "region"},
             "profiles",
         )
         if "reporting" in value:
@@ -280,9 +283,14 @@ def normalize_document(data: Mapping[str, Any]) -> dict[str, Any]:
         and selection["default_profile"] not in profiles
     ):
         raise RuntimeError("Default execution profile does not exist")
+    from vraptor.analyze.limits import ANALYSIS_ROUTES
+    routing = _fields(data.get("routing", {}), frozenset(ANALYSIS_ROUTES), "routing")
+    if any(profile not in profiles for profile in routing.values()):
+        raise RuntimeError("Routing references a missing execution profile")
     result: dict[str, Any] = {"schema_version": 2, "profiles": profiles}
     for section, values in (
         ("selection", selection),
+        ("routing", routing),
         ("execution_defaults", defaults),
         ("analysis_defaults", analysis_defaults),
         ("reporting", reporting),
@@ -423,7 +431,9 @@ def load_document(layers: Any, cli: Mapping[str, Any]) -> tuple[dict[str, Any], 
     return normalize_document(read_config(path)), str(path)
 
 
-def load_selection(layers: Any, cli: Mapping[str, Any]) -> Selection:
+def load_selection(
+    layers: Any, cli: Mapping[str, Any], *, document: tuple[dict[str, Any], str] | None = None
+) -> Selection:
     """Read one optional profile document and at most its selected harness source."""
     env = layers.process.values
     home = str(env.get("HOME") or Path.home())
@@ -433,7 +443,7 @@ def load_selection(layers: Any, cli: Mapping[str, Any]) -> Selection:
         or setting(layers, PREFIX + "CONFIG_SOURCE")
         or "auto"
     )
-    data, config_path = load_document(layers, cli)
+    data, config_path = document if document is not None else load_document(layers, cli)
     result = Selection(
         path=config_path, analysis_defaults=dict(data.get("analysis_defaults", {})),
         reporting_defaults=dict(data.get("reporting", {}))
@@ -446,6 +456,7 @@ def load_selection(layers: Any, cli: Mapping[str, Any]) -> Selection:
         if selected is None:
             raise RuntimeError("Selected execution profile does not exist")
         result.profile = profile
+        result.region = selected.get("region", "").strip().casefold()
         result.reporting_profile = dict(selected.get("reporting", {}))
         result.analysis_profile = {
             key: selected[key] for key in PROFILE_BUDGET_FIELDS if key in selected

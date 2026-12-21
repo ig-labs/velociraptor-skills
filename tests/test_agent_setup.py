@@ -508,6 +508,103 @@ def test_doctor_offline_never_constructs_client(tmp_path):
     assert report["inference"] == "not_tested"
 
 
+@pytest.mark.parametrize(("missing", "profile", "affected"), [
+    ("SYNTHETIC_REVIEW_KEY", "review", ("synthesis",)),
+    ("openai", "review", ("synthesis",)),
+    ("SYNTHETIC_BASE_KEY", "base", ("high-volume", "reasoning", "planner")),
+])
+def test_offline_doctor_checks_reachable_routed_profiles(tmp_path, missing, profile, affected):
+    config = tmp_path / "agents.toml"
+    config.write_text("""schema_version = 2
+[selection]
+default_profile = "base"
+[routing]
+synthesis = "review"
+[profiles.base]
+provider = "anthropic"
+model = "base-model"
+api_key_env = "SYNTHETIC_BASE_KEY"
+[profiles.review]
+provider = "openai"
+model = "review-model"
+api_key_env = "SYNTHETIC_REVIEW_KEY"
+""")
+    args = manage.parser_for("doctor").parse_args(["--config-file", str(config)])
+    environment = {"HOME": str(tmp_path), "SYNTHETIC_BASE_KEY": "base-fixture-secret",
+                   "SYNTHETIC_REVIEW_KEY": "review-fixture-secret"}
+    for disabled in (missing, None):
+        def installed_version(package):
+            if package == disabled:
+                raise manage.PackageNotFoundError(package)
+            return "1.0.0"
+
+        with (
+            mock.patch.dict("os.environ", {k: v for k, v in environment.items() if k != disabled}, clear=True),
+            mock.patch.object(manage, "resolve_agent_execution",
+                              side_effect=lambda **kw: resolve_agent_execution(repo_root=tmp_path, **kw)),
+            mock.patch.object(manage, "version", side_effect=installed_version) as version,
+            mock.patch.object(manage, "model_metadata", side_effect=AssertionError("online check")),
+            mock.patch("vraptor.agent.providers.adapter_for", side_effect=AssertionError("provider accessed")),
+        ):
+            report, code = asyncio.run(manage.inspect_or_test("doctor", args))
+        assert sorted(call.args[0] for call in version.call_args_list) == ["anthropic", "openai"]
+        assert report["authentication"] == "not_checked" and report["inference"] == "not_tested"
+        assert "fixture-secret" not in json.dumps(report)
+        if disabled is None:
+            assert code == 0 and report["status"] == "ready" and report["issues"] == []
+        else:
+            assert code == 1 and report["status"] == "needs_configuration"
+            issue, = report["issues"]
+            assert missing in issue and profile in issue
+            assert all(route in issue for route in affected)
+            unaffected = {"high-volume", "reasoning", "synthesis", "planner"} - set(affected)
+            assert all(route not in issue for route in unaffected)
+
+
+@pytest.mark.parametrize(("disabled", "affected"), [
+    ("local", ("fallback", "high-volume", "reasoning", "planner")),
+    ("review", ("synthesis",)),
+])
+def test_offline_doctor_reports_disabled_routed_profile(tmp_path, disabled, affected):
+    profiles = PROFILE + '\n[routing]\nsynthesis = "review"\n[profiles.review]\nconnection = "local"\nmodel = "review-model"\n'
+    selected = execution(
+        tmp_path,
+        profiles.replace(f"[profiles.{disabled}]", f"[profiles.{disabled}]\nenabled = false"),
+        ANTHROPIC_API_KEY="fixture",
+    )
+    with (
+        mock.patch.object(manage, "resolve_agent_execution", return_value=selected),
+        mock.patch.object(manage, "version", return_value="1.0.0"),
+    ):
+        args = manage.parser_for("doctor").parse_args([])
+        report, code = asyncio.run(manage.inspect_or_test("doctor", args))
+    assert code == 1 and report["status"] == "needs_configuration"
+    issue, = report["issues"]
+    assert "disabled" in issue.lower() and disabled in issue
+    assert all(route in issue for route in affected)
+
+
+def test_live_doctor_honors_cli_only_binding_and_probes_default_once(tmp_path):
+    config = tmp_path / "agents.toml"
+    config.write_text(PROFILE + '\n[profiles.review]\nconnection = "local"\nmodel = "review-model"\n')
+    args = manage.parser_for("doctor").parse_args([
+        "--config-file", str(config), "--route-profile", "synthesis=review", "--live",
+    ])
+    with (
+        mock.patch.dict("os.environ", {"HOME": str(tmp_path), "ANTHROPIC_API_KEY": "fixture"}, clear=True),
+        mock.patch.object(manage, "resolve_agent_execution",
+                          side_effect=lambda **kw: resolve_agent_execution(repo_root=tmp_path, **kw)),
+        mock.patch.object(manage, "version", return_value="1.0.0"),
+        mock.patch.object(manage, "model_metadata", return_value={"authentication": "verified"}) as online,
+    ):
+        report, code = asyncio.run(manage.inspect_or_test("doctor", args))
+    assert code == 0 and report["inference"] == "not_tested"
+    profiles = report["configuration"]["analysis_routing"]["profiles"]
+    assert profiles["synthesis"]["execution_profile"] == "review"
+    online.assert_awaited_once()
+    assert online.await_args.args[0].route.execution_profile == "local"
+
+
 def test_setup_does_not_mutate_a_connection_shared_by_other_profiles(tmp_path):
     path = tmp_path / "agents.toml"
     path.write_text(
@@ -657,6 +754,10 @@ def test_synthetic_check_uses_bounded_request_and_no_persistent_files(tmp_path):
     assert factory.call_args.args[0].max_concurrency == 1
     assert factory.call_args.args[0].max_retries == 0
     assert factory.call_args.kwargs["persist_runtime_files"] is False
-    assert fake.run.call_args.args[0].max_output_tokens == 256
+    task = fake.run.call_args.args[0]
+    assert task.max_output_tokens == 256
+    assert (task.metadata["stage"], task.metadata["analysis_routing"]["route"]) == (
+        "synthetic-check", "high-volume",
+    )
     assert not fake.run.call_args.kwargs["output_dir"].exists()
     fake.close.assert_awaited_once()

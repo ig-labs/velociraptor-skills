@@ -5,7 +5,15 @@ inside `hunt_results()` or each batched `source()` query before transport. Host
 analysis applies the same resolved predicate to a numbered exact `source()` query
 before preferred-field projection and transport, while retaining original component
 row ordinals and defensively rejecting any returned out-of-window row.
-Repeated logical roles use OR semantics. With no bounds, all artifacts retain
+Use logical roles such as `--time-field event` for event logs. A source column
+such as `EventTime` fails role validation. When mappings exist, each requested
+role must match at least one selected artifact. Repeated roles use OR across
+each artifact's supported roles. For example, `--time-field event --time-field mtime`
+can filter EVTX by event time and MFT by modification time. Omit explicit
+roles to use each profile's defaults. A selection with no timestamp mappings
+reports unsupported time coverage for known policy roles.
+
+With no bounds, all artifacts retain
 the existing unfiltered behavior. A bounded mixed-artifact run filters only
 verified profiles, leaves the other artifacts unfiltered, and records partial
 time-filter coverage in state, command output, and `analysis-hunt.md`.

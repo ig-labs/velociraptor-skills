@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from vraptor.agent import runtime as agent_runtime
 from vraptor.agent.config import ResolvedAgentExecution
 from vraptor.agent.config import ResolvedAgentRoute
@@ -80,8 +82,8 @@ def args(**overrides):
         "request_id": None,
         "question": "Was malicious execution observed?",
         "timeout_seconds": 60,
-        "poll_interval_seconds": 15,
-        "poll_timeout_seconds": 3600,
+        "poll_interval_seconds": collection_analysis_cli.collection.HOST_MONITOR_INTERVAL_SECONDS,
+        "poll_timeout_seconds": collection_analysis_cli.collection.HOST_MONITOR_TIMEOUT_SECONDS,
         "force_run": False,
         "reset_artifact": [],
         "reset_analysis": False,
@@ -608,6 +610,47 @@ class CollectionAnalysisCliTest(unittest.TestCase):
             client=mock.ANY,
         )
 
+    def test_buffered_progress_preserves_poll_timeout(self):
+        pending = collection_payload(complete=False)
+        pending["artifact_flows"] = [{
+            "artifact": "Artifact.Test", "flow_id": "F.1", "is_finished": False,
+        }]
+
+        def poll(*_args, progress_callback, **_kwargs):
+            progress_callback(pending)
+            return {**pending, "poll_timed_out": True}
+
+        async def poll_finishes_first(tasks, *, return_when):
+            # Exercise the ordering where the callback's snapshot is still buffered.
+            poller = next(task for task in tasks if task.get_name() == "collection-poller")
+            reader = next(task for task in tasks if task is not poller)
+            reader.cancel()
+            await poller
+            return {poller}, {reader}
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(collection_analysis_cli.collection, "poll_collection", side_effect=poll),
+            mock.patch.object(asyncio, "wait", new=poll_finishes_first),
+        ):
+            _, result, _ = execute_incremental_analysis(
+                api=object(),
+                args=args(),
+                hostname="host01",
+                initial_payload=pending,
+                selected_client=object(),
+                question="What evidence is available?",
+                spec=execution_spec(True, "openai", "fixture", "high", 60, 0, 1),
+                paths=collection_analysis_cli.analysis_paths(
+                    case_root=Path(directory), investigation_id="IR1",
+                    hostname="host01", request_id="request-1",
+                ),
+                update_progress=lambda _event: None,
+            )
+        self.assertEqual(result["reason"], "foreground_poll_timeout")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["pending_flow_ids"], ["F.1"])
+
     def test_incremental_manager_starts_first_terminal_artifact_before_poll_finishes(self):
         first_started = threading.Event()
         first_finished = threading.Event()
@@ -639,6 +682,7 @@ class CollectionAnalysisCliTest(unittest.TestCase):
                     **initial["artifact_flows"][1],
                     "is_finished": True,
                     "total_rows": 1,
+                    "available_result_components": ["Artifact.B/Left", "Artifact.B/Right"],
                 },
             ],
         }
@@ -817,15 +861,16 @@ class CollectionAnalysisCliTest(unittest.TestCase):
         )
         self.assertNotIn("SECRET-EVIDENCE-VALUE", json.dumps(debug_payload))
         self.assertEqual(len(observed_source_aliases["Artifact.A"]), 2)
-        self.assertEqual(len(observed_source_aliases["Artifact.B"]), 2)
+        self.assertEqual(len(observed_source_aliases["Artifact.B"]), 4)
         self.assertEqual(
             set(observed_source_aliases["Artifact.A"].values()),
             {"S0001", "S0002"},
         )
         self.assertEqual(
-            set(observed_source_aliases["Artifact.B"].values()),
-            {"S0001", "S0002"},
+            {key: observed_source_aliases["Artifact.B"][key] for key in observed_source_aliases["Artifact.A"]},
+            observed_source_aliases["Artifact.A"],
         )
+        self.assertEqual(set(observed_source_aliases["Artifact.B"].values()), {"S0001", "S0002", "S0003", "S0004"})
 
     def test_artifact_failure_is_terminal_and_does_not_block_siblings(self):
         terminal = {
@@ -1111,17 +1156,19 @@ class CollectionAnalysisCliTest(unittest.TestCase):
             )
         )
 
-    def test_incremental_manager_explicitly_resets_failed_artifact(self):
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_verified_legacy_failed_artifact_holds_until_reset_and_reuses_complete_sibling(self):
         terminal = {
             **collection_payload(),
-            "requested_artifacts": ["Artifact.A"],
+            "requested_artifacts": ["Artifact.A", "Artifact.B"],
             "artifact_flows": [
                 {
                     "artifact": "Artifact.A",
                     "flow_id": "F.A",
                     "is_finished": True,
                     "total_rows": 1,
-                }
+                },
+                {"artifact": "Artifact.B", "flow_id": "F.B", "is_finished": True, "total_rows": 1},
             ],
         }
         analyst = execution_spec(
@@ -1182,24 +1229,35 @@ class CollectionAnalysisCliTest(unittest.TestCase):
                 hostname="host01",
                 request_id="request-1",
             )
+            config = Path(directory) / "api.yaml"
+            config.write_text("fixture API identity", encoding="utf-8")
+            api = mock.Mock(api_config=config, server_identity="fixture-server", org_id="root")
+            terminal["artifact_preflight"] = {
+                "org_id": api.org_id, "api_client_sha256": hashlib.sha256(config.read_bytes()).hexdigest(),
+            }
             saved_state = host_analysis_state.new_state(
                 hostname="host01",
                 client_id="C.1",
                 request_id="request-1",
                 analysis_identity=identity,
             )
-            saved_state["artifacts"] = {
-                "Artifact.A": {
-                    "artifact": "Artifact.A",
-                    "flow_id": "F.A",
+            for name, item in zip(terminal["requested_artifacts"], terminal["artifact_flows"], strict=True):
+                report = collection_analysis_cli.analysis_summary.artifact_report_file(paths["artifact_reports_dir"], name)
+                report.parent.mkdir(parents=True, exist_ok=True)
+                report.write_text(f"Legacy report for {name}", encoding="utf-8")
+                status = "failed" if name == "Artifact.A" else "complete"
+                saved_state["artifacts"][name] = {
+                    "artifact": name, "flow_id": item["flow_id"],
                     "source_fingerprint": host_analysis_state.artifact_source_fingerprint(
-                        terminal["artifact_flows"][0],
-                        analysis_identity=identity,
+                        item, analysis_identity=identity,
                     ),
-                    "analysis_status": "failed",
-                    "attempts": 1,
+                    "analysis_status": status, "result_status": status, "attempts": 1,
+                    "result": {**completed_run["artifact_results"][0], "artifact": name, "status": status},
+                    "report_file": str(report), "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+                    "plan_summary": host_analysis_state.plan_summary({
+                        **child_plan, "artifacts": [{"artifact": name}], "artifact_tasks": [],
+                    }),
                 }
-            }
             host_analysis_state.persist(paths["host_state"], saved_state)
             with mock.patch.object(
                 collection_analysis_cli,
@@ -1230,25 +1288,26 @@ class CollectionAnalysisCliTest(unittest.TestCase):
                     "tasks": [],
                 },
             ):
-                _combined, final_run, final_state = (
-                    execute_incremental_analysis(
-                        api=object(),
-                        args=selected_args,
-                        hostname="host01",
-                        initial_payload=terminal,
-                        selected_client=object(),
-                        question="Was execution observed?",
-                        spec=analyst,
-                        paths=paths,
-                        update_progress=lambda _event: None,
+                def resume(options):
+                    return execute_incremental_analysis(
+                        api=api, args=options, hostname="host01", initial_payload=terminal,
+                        selected_client=object(), question="Was execution observed?", spec=analyst,
+                        paths=paths, update_progress=lambda _event: None,
                     )
-                )
+
+                _, _, held = resume(args(request_id="request-1"))
+                self.assertEqual(build.call_count, 0)
+                self.assertEqual(held["artifacts"]["Artifact.A"]["analysis_status"], "failed")
+                self.assertEqual(held["artifacts"]["Artifact.B"]["analysis_status"], "complete")
+                _, final_run, final_state = resume(selected_args)
 
             persisted = collection_analysis_cli.json.loads(
                 paths["host_state"].read_text(encoding="utf-8")
             )
 
         build.assert_called_once()
+        self.assertEqual(build.call_args.args[2]["requested_artifacts"], ["Artifact.A"])
+        self.assertEqual(final_state["artifacts"]["Artifact.B"]["attempts"], 1)
         self.assertEqual(final_run["status"], "complete_with_failures")
         self.assertEqual(persisted["status"], "complete_with_failures")
         self.assertEqual(final_state["artifacts"]["Artifact.A"]["attempts"], 2)
@@ -1328,6 +1387,38 @@ class CollectionAnalysisCliTest(unittest.TestCase):
             self.assertEqual(result["status"], "planned")
             self.assertTrue(Path(result["analysis_plan_file"]).is_file())
             execute.assert_not_called()
+
+    def test_preparation_uses_the_request_aliases_after_a_late_component(self):
+        early = {**collection_payload(), "org_id": "test", "artifact_flows": [
+            {"artifact": "Artifact.Test", "flow_id": "F.1", "is_finished": True,
+             "available_result_components": ["Artifact.Test/First"]},
+        ]}
+        late = {**early, "artifact_flows": [
+            {**early["artifact_flows"][0], "available_result_components": [
+                "Artifact.Test/First", "Artifact.Test/Late",
+            ]},
+        ]}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            collection_analysis_cli.collection, "CASE_ROOT", Path(directory)
+        ):
+            paths = collection_analysis_cli.analysis_paths(
+                case_root=Path(directory), investigation_id="IR1", hostname="host01", request_id="request-1",
+            )
+            source = collection_analysis.collection_source_descriptors(early)[0]
+            collection_analysis_cli.evidence_references.reserve_collection_aliases(
+                paths["request_dir"] / "source-aliases.json", [source],
+                request_id="request-1", client_id="C.1", org_id="test",
+                accepted_maps=[{source["source_id"]: {**source, "alias": "S0017"}}],
+            )
+            with mock.patch.object(collection_analysis_cli, "resolve_collection", return_value=(
+                "host01", late, "reused_existing_flows",
+            )), mock.patch.object(collection_analysis_cli, "build_workload", return_value=(plan(), {})) as build:
+                for mode in ("plan_only", "skip_ai"):
+                    with self.subTest(mode=mode):
+                        run_analysis(object(), args(group_review="progress", request_id="request-1", **{mode: True}))
+                        aliases = build.call_args.kwargs["source_aliases"]
+                        self.assertEqual(aliases[source["source_id"]]["alias"], "S0017")
+                        self.assertEqual({item["alias"] for item in aliases.values()}, {"S0017", "S0018"})
 
     def test_rebuild_host_summary_does_not_launch_analysis(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1567,6 +1658,26 @@ class CollectionAnalysisCliTest(unittest.TestCase):
                 Path(result["host_report_file"]).read_text(),
             )
             self.assertTrue(Path(result["request_checkpoint_file"]).is_file())
+
+    def test_provisional_report_retains_chunks_until_their_own_artifact_settles(self):
+        early = {"summary": "Task ran a binary.", "rows": [{"ref": "S0001-R3"}]}
+        artifact = {"artifact": "Execution", "status": "complete",
+                    "findings": [{"summary": "Different binary ran.", "evidence": [{"ref": "S0002-R1"}]}]}
+        progress = {"artifacts": {"exec": artifact}, "tasks": {
+            "p1": {"phase": "chunk", "status": "accepted", "artifact": "Persistence",
+                   "normalized": {"row_count": 1, "findings": [early]}},
+        }}
+        def render():
+            return collection_analysis_cli.collection_analysis_runtime.render_running_host_report(
+                plan=plan(), question="What ran?", progress=progress,
+            )
+        running = render()
+        self.assertIn("Task ran a binary. (S0001-R3)", running)
+        self.assertIn("Different binary ran. (S0002-R1)", running)
+        progress["artifacts"]["p"] = {"artifact": "Persistence", "status": "complete", "findings": [early]}
+        self.assertEqual(render().count("Task ran a binary."), 1)
+        progress["artifacts"]["p"]["findings"] = []
+        self.assertNotIn("Task ran a binary.", render())
 
     def test_runtime_failure_leaves_failed_running_report(self):
         analyst = execution_spec(

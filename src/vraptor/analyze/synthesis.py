@@ -7,10 +7,15 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from vraptor.agent.config import ResolvedAgentExecution
+from vraptor.analyze import triage_mode
+from vraptor.analyze.stage_identity import stage_execution_identity
 from vraptor.common.hashing import sha256_json
 
 MODES = ("none", "full")
 VERSION = 1
+SPLIT_PRIORITY_CONTRACT = "synthesis-assessed-priority-v4"
+HUNT_OUTPUT_CONTRACT = "validated-hunt-analysis-summary-v3"
 
 
 def cache_key(
@@ -20,11 +25,15 @@ def cache_key(
 
     return fingerprint(
         {
-            "version": VERSION,
+            "version": SPLIT_PRIORITY_CONTRACT if plan.get("analysis_contract") == triage_mode.P2 else VERSION,
             "review_version": review_version,
+            **({"recover_hunt": True} if plan.get("recover_hunt") else {}),
+            **({"force_hunt_synthesis": True} if plan.get("force_hunt_synthesis") else {}),
             "results": results,
             "question": question,
             "execution": execution,
+            **({"assessment_inputs": plan["assessment_inputs"]} if plan.get("assessment_inputs") else {}),
+            **({"group_review_context": plan["group_review_context"]} if plan.get("group_review_context") else {}),
             "plan": {
                 key: plan.get(key)
                 for key in (
@@ -62,9 +71,10 @@ def cached_result(cache: Mapping, key: str) -> dict | None:
 
 
 def source_fingerprint(results: Sequence[Mapping], *, question: str, scope: str, plan: Mapping | None = None) -> str:
-    """Bind a derived review to accepted inputs independently of model settings."""
+    """Bind a derived review to accepted inputs independently of the synthesis model."""
     semantics = plan or {}
     return fingerprint({"version": 1, "results": results, "question": question, "scope": scope,
+                        **({"assessment_inputs": semantics["assessment_inputs"]} if semantics.get("assessment_inputs") else {}),
                         "plan": {key: semantics.get(key) for key in (
                             "task_mode", "response_depth", "analysis_profile", "analysis_objectives",
                             "time_filter", "collection_failures", "artifacts",
@@ -171,6 +181,89 @@ def preliminary(
         "bounded_follow_up": list(dict.fromkeys(follow_up)),
         "groups": groups,
     }
+
+
+def hunt_stage_key(
+    spec: ResolvedAgentExecution, *, limits: Mapping[str, Any], mode: str, split: bool = False
+) -> str | None:
+    if spec.route_set is None and not split:
+        return None
+    from vraptor.analyze.final_review import VERSION as review_version
+
+    return fingerprint({
+        "execution": stage_execution_identity(spec, "hunt-synthesis", HUNT_OUTPUT_CONTRACT),
+        "limits": dict(limits),
+        "mode": mode,
+        "synthesis_version": SPLIT_PRIORITY_CONTRACT if split else VERSION,
+        "review_version": review_version,
+    })
+
+
+def hunt_model_required(accepted: Mapping, previous: Mapping) -> bool:
+    """A saved aggregate can represent several independent synthesis inputs."""
+    groups = accepted.get("groups") or []
+    # An older zero-row update could wrap a whole prior hunt as one group.
+    nested = groups[0] if len(groups) == 1 and groups[0].get("artifact") == "multiple" else {}
+    return bool(
+        len(groups) > 1
+        or ((nested.get("coverage") or {}).get("accepted_chunks") or 0) > 1
+        or previous.get("model_required")
+        or (previous.get("input_result_count") or 0) > 1
+        or "recovery_analyst" in previous
+        or previous.get("verification_required")
+    )
+
+
+def preliminary_hunt_result(result: Mapping) -> bool:
+    # Older saved summaries could copy the candidate handoff and overwrite
+    # its review_status with "complete" without dispatching synthesis.
+    return result.get("result_role") == "preliminary_candidates" or result.get("review_status") == "not_requested"
+
+
+def incomplete_hunt_candidates(state: Mapping) -> bool:
+    """Only a failed final synthesis may hand off complete, unpublished candidate inputs."""
+    partial = state.get("partial_candidates")
+    if not partial:
+        return False
+    active = state.get("active_analysis") or {}
+    accepted = partial.get("accepted_result") or {}
+    coverage = accepted.get("coverage") or {}
+    return bool(
+        active.get("failure_stage") != "cumulative_synthesis"
+        or active.get("source_exhausted") is False
+        or active.get("failed_chunk_count")
+        or active.get("outstanding_chunk_count")
+        or active.get("acquired_unreviewed_row_count")
+        or accepted.get("status") in {"failed", "complete_with_failures"}
+        or coverage.get("result_review") == "incomplete"
+        or any(coverage.get(left) != coverage.get(right)
+               for left, right in (("accepted_chunks", "planned_chunks"), ("reviewed_rows", "planned_rows"))
+               if left in coverage and right in coverage)
+    )
+
+
+def hunt_checkpoint_input(checkpoint: Mapping) -> dict:
+    """Validate and adapt compact accepted candidates for another hunt synthesis."""
+    accepted = checkpoint.get("accepted_result")
+    if (
+        accepted is None
+        and dict(checkpoint.get("result") or {}).get("review_status")
+        == "not_requested"
+    ):
+        accepted = checkpoint["result"]
+    if not isinstance(accepted, dict):
+        raise ValueError(
+            "This older hunt checkpoint has no retained preliminary candidates; no analysis was rerun"
+        )
+    if checkpoint.get("accepted_fingerprint") != fingerprint(accepted):
+        raise ValueError("Saved hunt candidates failed integrity validation")
+    accepted = copy.deepcopy(accepted)
+    accepted.setdefault("artifact", "hunt-evidence")
+    for finding in accepted.get("findings", []):
+        for row in finding.get("evidence", []):
+            row.setdefault("chunk_index", 0)
+            row.setdefault("chunk_count", 1)
+    return accepted
 
 
 def page(

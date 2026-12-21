@@ -15,7 +15,7 @@ from test_collection_analysis_runtime import (
     successful,
     synthesis_output,
 )
-from vraptor.agent.runtime import AgentResult
+from vraptor.agent.runtime import AgentEvent, AgentResult
 from vraptor.analyze import (
     chunk_repair,
     command,
@@ -26,6 +26,9 @@ from vraptor.analyze import (
     summary,
 )
 from vraptor.artifacts import persistence
+
+# These fixtures exercise the original chunk records and their repair grammar.
+pytestmark = pytest.mark.usefixtures("legacy_analysis")
 
 SCOPE = {"kind": "host", "client_id": "C.1", "request_id": "R1"}
 
@@ -332,9 +335,9 @@ REPAIRED_CHUNK = (
 )
 
 
-def _parse(text, refs=("S0001-R1",), lines=3):
+def _parse(text):
     return chunk_repair.parse_repair_response(
-        text, defect_codes=["invalid_reference"], source_refs=set(refs), previous_line_count=lines
+        text, defects=[{"code": "invalid_reference"}], source_refs=["S0001-R1"], previous_output=INVALID_CHUNK,
     )
 
 
@@ -617,6 +620,8 @@ def test_streaming_hunt_chunk_is_repaired_without_leaking_the_rejected_answer(tm
 
     class Runner:
         def run(self, task, **_kwargs):
+            assert task.metadata["stage"] == "chunk"
+            assert task.metadata["analysis_routing"]["route"] == "high-volume"
             calls.append(bool(task.metadata.get("repair")))
             output = (
                 "DIAGNOSIS\tinvalid_evidence_record\tL3\textra column\nREPAIRED\n" + VALID_HUNT_CHUNK
@@ -697,6 +702,34 @@ class _HuntRunner:
         pass
 
 
+@pytest.mark.parametrize(("reply", "outcome", "defect"), [
+    ("UNREPAIRABLE\tmissing_evidence\nEND", "unrepairable", "repair_unrepairable"),
+    ("END", "failed", "repair_missing_body"),
+])
+def test_host_and_streaming_hunt_record_the_same_failed_repair(tmp_path, reply, outcome, defect):
+    repair_output = "DIAGNOSIS\tmissing_evidence\tL1\tmissing required evidence\n" + reply
+    _result, ledger, _events, prompts, calls, [task_id] = _repair_workload(
+        tmp_path, failing=[0], repair_output=repair_output, limit=1,
+    )
+    host_review = ledger.entries()[f"Artifact.0:{task_id}"]
+    assert len(prompts) == 1 and calls.count(task_id) == 4
+
+    runner = _HuntRunner(repair=repair_output)
+    with chunk_repair.session(1) as policy:
+        hunt = asyncio.run(coordinator._execute_streaming_chunk_work_async(
+            _hunt_chunk_work(), runner=runner, workdir=tmp_path, runtime_dir=tmp_path / ".api-runtime",
+        ))
+    assert policy.used == 1
+    assert [repairing for _stage, _task, repairing in runner.calls] == [False, False, False, True]
+    for review in (host_review, hunt["review"]):
+        assert review["attempts"] == 4
+        assert review["repair"]["outcome"] == outcome
+        assert review["repair"]["causes"] == [{"cause": "missing_evidence", "location": "L1"}]
+        last = review["attempt_history"][-1]
+        assert last["repair"] is True
+        assert last["defects"] == [{"code": defect}]
+
+
 def _analyze_hunt(tmp_path, api, artifact, runner=None, **kwargs):
     from dataclasses import replace
     from unittest import mock
@@ -711,12 +744,14 @@ def _analyze_hunt(tmp_path, api, artifact, runner=None, **kwargs):
             api, org_id="root", hunt_id="H.1", hunt_state="RUNNING",
             reported_result_rows=sum(len(rows) for rows in api.rows.values()),
             target_execution_coverage="partial", targeted_client_count=0,
-            question="What is suspicious?", hunt_root=tmp_path, selected_artifacts=[artifact],
+            question="What is suspicious?", hunt_root=tmp_path,
+            selected_artifacts=artifact if isinstance(artifact, list) else [artifact],
             limits=replace(test_flow_analysis.TEST_LIMITS, maximum_evidence_tokens_per_item=1_000),
-            spec=test_flow_analysis.FlowAnalysisTest().spec(), **kwargs,
+            spec=kwargs.pop("spec", test_flow_analysis.FlowAnalysisTest().spec()), **kwargs,
         )
     state = json.loads((tmp_path / "analysis" / "hunt-analysis-state.json").read_text())
-    ledger = json.loads((tmp_path / "analysis" / coordinator.FAILED_CHUNKS_FILENAME).read_text())
+    ledger_path = tmp_path / "analysis" / coordinator.FAILED_CHUNKS_FILENAME
+    ledger = json.loads(ledger_path.read_text()) if ledger_path.is_file() else {}
     return result, state["runs"][-1], ledger, runner, policy
 
 
@@ -812,6 +847,79 @@ def _rare_partition_fails():
         return await real(*args, **kwargs)
 
     return mock.patch.object(coordinator, "_analyze_detectraptor_partition", new=rare_fails)
+
+
+@pytest.mark.parametrize("occurrences", [1, 8], ids=["direct", "exact-stack"])
+def test_detectraptor_resumes_three_throttled_chunks_after_153_acceptances(tmp_path, occurrences):
+    from dataclasses import replace
+    from test_flow_analysis import FlowAnalysisTest
+
+    api, artifact, scope = _detectraptor_hunt()
+    default_spec = FlowAnalysisTest().spec()
+    spec = replace(default_spec, route=replace(default_spec.route, max_concurrency=8))
+    payloads = [f"fixture-{index:03d} " + "alpha " * 550 for index in range(156)]
+    api.rows[("C.1", "F.1")] = [
+        {"Detection": {"Name": "PowerShell"}, "EventTime": "2026-08-13T09:30:00Z",
+         "Message": payload, "Evidence": payload}
+        for payload in payloads for _ in range(occurrences)
+    ]
+
+    class ThrottledRunner(_HuntRunner):
+        throttled = 0
+
+        async def run(self, task, **kwargs):
+            result = await super().run(task, **kwargs)
+            if task.metadata.get("stage") == "chunk" and any(
+                f"fixture-{index}" in task.prompt for index in (153, 154, 155)
+            ):
+                # All three requests are already in flight when the gateway rejects them.
+                self.throttled += 1
+                if self.throttled == 3:
+                    failures_ready.set()
+                await asyncio.wait_for(failures_ready.wait(), timeout=5)
+                kwargs["progress_callback"](AgentEvent(
+                    type="request_failed", task_id=task.task_id, provider="openai",
+                    model="test", protocol="responses", timestamp="2026-08-13T10:00:00Z",
+                    attempt=3, metadata={"provider_status": 429, "provider_effective_concurrency": 4,
+                                         "provider_cooldown_seconds": 1.0},
+                ))
+                return replace(result, status="failed", output="", error="provider throttled",
+                               error_classification="rate_limit", provider_status=429, attempt_count=3)
+            return result
+
+    first = ThrottledRunner(broken=False)
+    failures_ready = asyncio.Event()
+    events = []
+    with pytest.raises(RuntimeError, match="3 chunk"):
+        _analyze_hunt(tmp_path, api, artifact, runner=first, time_scope=scope, spec=spec,
+                      progress_callback=events.append)
+    assert sum(event.get("provider_status") == 429 for event in events) == 3
+    first_calls = [task for stage, task, _ in first.calls if stage == "chunk"]
+    assert len(set(first_calls)) == len(first_calls) == 156
+    ledger_path = tmp_path / "analysis" / coordinator.FAILED_CHUNKS_FILENAME
+    assert "0 reused, 153 new, 3 failed" in (tmp_path / "analysis-hunt.md").read_text()
+    state_path = tmp_path / "analysis" / "hunt-analysis-state.json"
+    run = json.loads(state_path.read_text())["runs"][-1]
+    assert run["resumable"] and run["accepted_chunk_count"] == 153 and run["failed_chunk_count"] == 3
+    failed_tasks = {entry["task_id"] for entry in json.loads(ledger_path.read_text())["chunks"].values()}
+    api.cutoff = "2026-08-13T10:05:00Z"
+    result, _, ledger, second, _ = _analyze_hunt(
+        tmp_path, api, artifact, runner=_HuntRunner(broken=False), time_scope=scope, spec=spec,
+    )
+    second_calls = [task for stage, task, _ in second.calls if stage == "chunk"]
+    assert len(second_calls) == 3 and set(second_calls) == failed_tasks
+    assert all(entry["status"] == "resolved" for entry in ledger["chunks"].values())
+    assert result["accounted_row_count"] == 156 * occurrences
+    assert result["reviewed_row_count"] == 156
+    assert result["detectraptor_stack"]["partitions"][0]["mode"] == (
+        "exact_stack" if occurrences > 1 else "direct_fallback"
+    )
+    assert "153 reused, 3 new, 0 failed" in (tmp_path / "analysis-hunt.md").read_text()
+    assert not list((tmp_path / "analysis" / "detectraptor-chunk-recovery").rglob("*.json"))
+    _, _, _, fresh, _ = _analyze_hunt(
+        tmp_path, api, artifact, runner=_HuntRunner(broken=False), time_scope=scope, spec=spec,
+    )
+    assert len([task for stage, task, _ in fresh.calls if stage == "chunk"]) == 156
 
 
 def test_detectraptor_partition_completed_in_a_failed_run_updates_the_record(tmp_path):
@@ -915,6 +1023,7 @@ def test_repair_prompt_separates_earlier_defects_and_must_fit_the_input_limit():
 
 def test_repair_is_skipped_without_a_slot_when_the_prompt_cannot_fit(tmp_path, monkeypatch):
     monkeypatch.setattr(chunk_repair, "input_fits", lambda *_args: lambda text: "REPAIR REVIEW" not in text)
+    monkeypatch.setattr(chunk_repair.RepairPolicy, "claim", lambda _self: pytest.fail("oversized repair claimed a slot"))
     result, ledger, events, prompts, _calls, [task_id] = _repair_workload(
         tmp_path, failing=[0], repair_output=REPAIRED_CHUNK, limit=1,
     )
@@ -925,6 +1034,15 @@ def test_repair_is_skipped_without_a_slot_when_the_prompt_cannot_fit(tmp_path, m
         f"Artifact.0:{task_id}", ledger.entries()[f"Artifact.0:{task_id}"]
     ))
     assert "AI repair was skipped: the repair prompt would exceed the input limit." in line
+
+    runner = _HuntRunner()
+    with chunk_repair.session(1) as policy:
+        hunt = asyncio.run(coordinator._execute_streaming_chunk_work_async(
+            _hunt_chunk_work(), runner=runner, workdir=tmp_path, runtime_dir=tmp_path / ".api-runtime",
+        ))
+    assert policy.used == 0
+    assert [repairing for _stage, _task, repairing in runner.calls] == [False] * 3
+    assert (hunt["attempts"], hunt["review"]["repair"]["reason"]) == (3, "repair_prompt_too_large")
 
 
 def test_host_diagnosis_may_cite_only_the_chunk_references(tmp_path):
@@ -978,3 +1096,152 @@ def test_shared_hunt_runner_applies_the_input_limit_to_the_repair_prompt(tmp_pat
     [repair_prompt] = [prompt for prompt in sent if "REPAIR REVIEW" in prompt]
     quoted, total = map(int, re.search(r"quoted ([0-9]+) of ([0-9]+) lines", repair_prompt).groups())
     assert quoted < total == len(invalid.splitlines())
+
+
+def test_evtx_chunk_resume_revalidates_current_input_and_survives_interrupted_write(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from vraptor.common import atomic_io
+
+    calls = []
+    output = VALID_HUNT_CHUNK
+    limits = {
+        "model_context_tokens": 16_000, "operational_context_tokens": 12_000,
+        "maximum_input_tokens": 10_000, "maximum_output_tokens": 2_000,
+    }
+
+    def execute(task, **_kwargs):
+        calls.append(task.task_id)
+        return successful(task, output)
+
+    def run(*, changed=False, neighbor_changed=False, hostname="", contract="contract"):
+        work = _hunt_chunk_work()
+        if hostname:
+            work["provenance"]["S0001-R1"]["hostname"] = hostname
+        if neighbor_changed:
+            work["task"] = replace(work["task"], task_id="revision-from-adjacent-rows")
+        if changed:
+            work["task"] = replace(work["task"], prompt=work["task"].prompt + "\nNEW GUIDANCE")
+        [outcome] = asyncio.run(coordinator.execute_streaming_chunks_async(
+            work_items=[work], spec=spec(), limits=limits, encoding_name="cl100k_base",
+            workdir=tmp_path, runtime_dir=tmp_path / ".api-runtime",
+            shared_execute=execute, chunk_checkpoint_dir=tmp_path / "detectraptor-chunk-recovery" / contract,
+        ))
+        return outcome
+
+    first = run()
+    saved = next((tmp_path / "detectraptor-chunk-recovery").rglob("*.json"))
+    original = saved.read_bytes()
+    assert b'"Value"' not in original and b'"source"' not in original
+    assert saved.stat().st_mode & 0o077 == 0
+    cached = run()
+    assert cached["reused"] and first["result"] == cached["result"]
+    assert run(neighbor_changed=True)["reused"] and len(calls) == 1
+
+    # A crash after writing a new decision but before rename preserves the last acceptance.
+    with monkeypatch.context() as patch:
+        patch.setattr(atomic_io.os, "replace", mock.Mock(side_effect=OSError("interrupted")))
+        with pytest.raises(OSError, match="interrupted"):
+            run(changed=True)
+    assert saved.read_bytes() == original
+    assert run()["reused"] and len(calls) == 2
+    assert not run(changed=True).get("reused") and len(calls) == 3
+    assert not run(changed=True, contract="other").get("reused") and len(calls) == 4
+
+    # Identical inputs cannot make a corrupted classification reusable.
+    saved.write_text(original.decode().replace("Suspicious event.", "Invalid event."))
+    assert not run().get("reused") and len(calls) == 5
+    rebound = run(hostname="updated-host")
+    assert not rebound.get("reused") and len(calls) == 6
+    assert rebound["result"]["findings"][0]["evidence"][0]["source"]["hostname"] == "updated-host"
+
+    # The evidence field "Value" is "one". Literal source values in model prose
+    # must not enter a recovery file, even when the model decision is accepted.
+    output = VALID_HUNT_CHUNK.replace("Suspicious event.", "Observed one.")
+    unsafe = run(contract="unsafe")
+    assert unsafe["status"] == "accepted" and unsafe["checkpoint_skipped"]
+    assert not (tmp_path / "detectraptor-chunk-recovery" / "unsafe").exists()
+
+
+@pytest.mark.parametrize("method", ["full", "update", "mixed"])
+def test_streaming_hunt_replays_only_unaccepted_generic_chunks(tmp_path, method):
+    from dataclasses import replace
+
+    from test_flow_analysis import FakeFlowApi, flow_row
+
+    artifact = "Artifact.Test"
+    selection = [artifact]
+    state_path = tmp_path / "analysis" / coordinator.STATE_FILENAME
+    api = FakeFlowApi([flow_row("C.1", "F.1")], {("C.1", "F.1"): [{"Value": "prior"}]})
+    if method == "update":
+        _analyze_hunt(tmp_path, api, artifact, runner=_HuntRunner(broken=False), synthesis_mode="none")
+        baseline = json.loads(state_path.read_text())
+        api.cutoff = "2026-08-13T11:00:00Z"
+        api.inventory.append(flow_row("C.2", "F.2", active_time="2026-08-13T10:30:00Z"))
+        flow = ("C.2", "F.2")
+    else:
+        flow = ("C.1", "F.1")
+    api.rows[flow] = [{"Value": f"generic-{i} " + "alpha " * 550} for i in range(5)]
+    if method == "mixed":
+        evtx = coordinator.flow_analysis_runtime.DETECTRAPTOR_EVTX_ARTIFACT
+        selection.append(evtx)
+        api.inventory.append(flow_row("C.3", "F.3", artifact=evtx))
+        api.rows[("C.3", "F.3")] = [{"Detection": {"Name": "Common"}, "Message": "event"}]
+
+    class LateFailure(_HuntRunner):
+        async def run(self, task, **kwargs):
+            result = await super().run(task, **kwargs)
+            if task.metadata.get("stage") == "chunk" and "generic-4" in task.prompt:
+                return replace(result, status="failed", output="", error="rate limited",
+                               error_classification="rate_limit", provider_status=429, attempt_count=3)
+            return result
+
+    options = {"update": method == "update", "synthesis_mode": "none"}
+    with pytest.raises(RuntimeError, match="1 chunk"):
+        _analyze_hunt(tmp_path, api, selection, runner=LateFailure(broken=False), **options)
+    failed = json.loads(state_path.read_text())
+    assert failed["runs"][-1]["streaming_chunk_review"]["newly_accepted_chunk_count"] == 4
+    if method == "update":
+        assert failed["inventory"]["last_successful_check_at"] == baseline["inventory"]["last_successful_check_at"]
+        assert failed["checkpoint"] == baseline["checkpoint"]
+
+    api.cutoff = "2026-08-13T12:00:00Z"
+    result, _, ledger, rerun, _ = _analyze_hunt(
+        tmp_path, api, selection, runner=_HuntRunner(broken=False), **options,
+    )
+    assert len([stage for stage, *_ in rerun.calls if stage == "chunk"]) == 1
+    stats = result["streaming_chunk_review"]
+    assert (stats["reused_chunk_count"], stats["newly_accepted_chunk_count"]) == (4, 1)
+    assert all(entry["status"] == "resolved" for entry in ledger["chunks"].values())
+    assert result["accounted_row_count"] == (6 if method == "mixed" else 5)
+    published = json.loads(state_path.read_text())
+    assert "streaming_chunk_recovery" not in published
+    assert not list((tmp_path / "analysis" / "streaming-chunk-recovery").rglob("*.json"))
+    if method == "update":
+        assert published["checkpoint"]["row_count"] == 6
+        assert published["inventory"]["last_successful_check_at"] == api.cutoff
+
+
+@pytest.mark.parametrize("change,expected_requests", [("none", 0), ("row", 1), ("server", 4)])
+def test_generic_hunt_resumes_failed_synthesis_against_current_server_rows(tmp_path, change, expected_requests):
+    from test_flow_analysis import FakeFlowApi, flow_row
+
+    artifact = "Artifact.Test"
+    records = [{"Value": f"row-{i} " + "alpha " * 550} for i in range(4)]
+    api = FakeFlowApi([flow_row("C.1", "F.1")], {("C.1", "F.1"): records})
+    first = _HuntRunner(broken=False)
+    with mock.patch.object(coordinator, "_synthesize_transient_results", side_effect=RuntimeError("offline")), \
+            pytest.raises(RuntimeError, match="synthesis failed closed"):
+        _analyze_hunt(tmp_path, api, artifact, runner=first, synthesis_mode="none")
+
+    assert len([stage for stage, *_ in first.calls if stage == "chunk"]) == 4
+    if change == "server":
+        api.server_identity = "replacement-test-instance"
+    if change == "row":
+        records[2]["Value"] = "replacement-2 " + "beta " * 550
+    result, _, _, rerun, _ = _analyze_hunt(
+        tmp_path, api, artifact, runner=_HuntRunner(broken=False), synthesis_mode="none",
+    )
+    assert len([stage for stage, *_ in rerun.calls if stage == "chunk"]) == expected_requests
+    assert result["streaming_chunk_review"]["reused_chunk_count"] == 4 - expected_requests
+    assert result["reviewed_row_count"] == 4

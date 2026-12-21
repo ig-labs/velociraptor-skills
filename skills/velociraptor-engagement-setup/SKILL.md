@@ -1,6 +1,6 @@
 ---
 name: velociraptor-engagement-setup
-description: Set up and map local, remote and live Velociraptor engagements, including local-server and remote dead-disk mapping. Initialize or resume an investigation, configure reusable operational and AI analyst settings, verify readiness, and inspect or stop owned local resources. Not for collection, hunting, analysis or direct VQL; use velociraptor-collection, velociraptor-hunting, velociraptor-host-analysis or velociraptor-live-api-client.
+description: Initialize or resume Velociraptor investigations, configure operational and analyst settings, and verify local or remote connection readiness. Route offline evidence mapping to velociraptor-mapped-client. Use collection, hunting, host-analysis or live-api-client for evidence operations.
 ---
 
 # Velociraptor Engagement Setup
@@ -80,7 +80,8 @@ settings, precedence or credential sources, or before export, deploy or reset.
 When setup includes the analyst agent, follow
 [AI analyst configuration](references/configuration.md#ai-analyst-configuration)
 and report the effective profile and offline `vraptor ai doctor` status
-separately from server readiness.
+separately from server readiness. When routing is configured, identify the
+affected profiles and routes for any reported issue.
 
 ## Concurrent work and switching projects
 
@@ -108,6 +109,8 @@ After a connection failure, repair readiness and resume saved operations rather
 than blindly resubmitting a collection.
 
 ### Live remote
+
+First-use SSH host keys are accepted automatically. Relay any `ssh_notice` with the completed setup result. Setup learns replacement keys advertised during an authenticated connection. Verify the fingerprint independently if the server has lost all trusted keys.
 
 ```bash
 vraptor setup start --mode live-remote --id ir1234 --server-profile lab \
@@ -157,89 +160,31 @@ selected `investigation` profile requires `investigator,api`, rejects an
 administrator credential, and verifies query, result-read, collection and hunt
 permissions. Preserve the selected credential profile during recovery.
 
-### Local server and mapped client
+### Offline evidence mapping
 
-`setup start --mode local-deaddisk|remote-deaddisk` accepts `--evidence-type`:
-`auto` (default), `windows-disk`, `windows-directory`, `velociraptor-export`, or
-`velociraptor-kapefiles-zip`. The lower-level `setup remote-deaddisk` always
-auto-detects and `setup local-deaddisk` only verifies an existing mapping;
-neither accepts `--evidence-type`.
-Auto detects collections by `uploads.json` (or a protected `data.zip`) and rejects
-ambiguous directories. Collections map Windows drive uploads only; results-only
-collector ZIPs are rejected.
-See [extracted collection exports](../velociraptor-mapped-client/SKILL.md#extracted-velociraptor-kapefiles-collection)
-for mapping behavior and coverage limits.
+Use [mapped-client](../velociraptor-mapped-client/SKILL.md#choose-execution-location)
+for evidence formats, execution location, mapping commands and validation.
+`setup start --mode local-deaddisk` prepares a managed local server and mapping.
+`remote-deaddisk` runs the mapped client on the operator's machine and connects
+it to an existing remote server. Evidence already on that server uses the
+[server-hosted workflow](../velociraptor-mapped-client/references/server-hosted.md)
+after this skill establishes live-remote readiness.
 
-```bash
-vraptor setup start --mode local-deaddisk --id ir1234 \
-  --evidence-path /evidence/disk.E01
-```
-
-Setup initializes or reuses a managed loopback-only local server, then starts or
-reuses its mapped client. Native server configuration, datastore and credentials
-persist under `<case-root>/<id>/runtime/velociraptor/server/`; the default local
-profile is `local`. For an existing shared server, select a named connection or supply its
-`--api-client` and matching `--client-config`; setup does not take ownership of
-that server. The legacy `setup local-deaddisk --client-id ...` command remains a
-verification-only interface for an existing mapping.
+Managed local setup initializes a loopback-only server. Native server
+configuration, datastore and credentials persist under
+`<case-root>/<id>/runtime/velociraptor/server/`. The default local profile is
+`local`. Existing shared servers use matching explicit API and endpoint
+configurations and retain their existing ownership.
 
 For a newly generated local server, an unset `VELO_LOCAL_API_PASSWORD` retains
-the native test GUI default: `admin` / `password`. If it is set, setup creates
-or updates the selected `VELO_LOCAL_API_USER` with that explicit password.
-Local GUI access is loopback-only and intended for testing, not production use.
-
-### Remote dead-disk client
-
-Use the same API-account/YAML provisioning and retrieval procedure as live
-remote, including role selection and automatic root/sudo preparation. Passwords
-are entered only in the operator's terminal; manual handoff is the fallback.
-The additional credential is the matching endpoint YAML, needed to enroll the mapped client.
-See [shared generation and manual fallback](../velociraptor-live-api-client/references/service-account-config.md).
-
-```bash
-vraptor setup start --mode remote-deaddisk --id ir1234 --server-profile lab \
-  --api-client /configs/lab_api_client.yaml \
-  --client-config /configs/lab_client.config.yaml \
-  --evidence-path /evidence/disk.E01 --hostname evidence-host
-```
-
-Both offline modes share the `velociraptor-mapped-client` lifecycle and verify
-the evidence remap, enrolled identity, API-visible hostname, `LastSeen`, client
-and supervisor processes, and final online health. Inspect existing mapping
-state before invoking creation; do not recreate an active mapping merely to
-resume analysis. Mutable mapping state defaults to
-`<case-root>/<id>/runtime/velociraptor/mapping/`; `--workspace` selects an explicit
-mapping workspace. Existing cases keep saved paths; an explicitly configured
-`runtime_root` retains its external layout. Native API/client YAML may remain in
-a common directory referenced by several investigations. Remote live mode
-creates no local server or mapping runtime. See the mapped-client skill for
-supported evidence and the lower-level mapping interface.
+the native test GUI default of `admin` / `password`. An explicit value configures
+the selected `VELO_LOCAL_API_USER`. Keep the local GUI loopback-only.
 
 ### Several mapped hosts in one investigation
 
-Use one investigation ID per use case/server and a stable `--mapping-id` per
-image. For example, put both local images in `test-local` and both remote images
-in `test-remote`, under the configured case root:
-
-```bash
-vraptor setup start --mode local-deaddisk --id test-local --mapping-id wkstn01 \
-  --evidence-path /evidence/wkstn01.E01 --hostname test-local-wkstn01
-vraptor setup start --mode local-deaddisk --id test-local --mapping-id wkstn05 \
-  --evidence-path /evidence/wkstn05.E01 --hostname test-local-wkstn05
-vraptor setup resume --id test-local --mapping-id wkstn01
-vraptor setup status --id test-local --mapping-id wkstn05
-```
-
-The case shares one server/organization/API identity and, for managed local
-setup, one server runtime. Each host retains its own evidence binding, remap,
-writeback and readiness in `engagement.json`'s `mappings` records. Default runtime
-is `runtime/velociraptor/mappings/<mapping-id>/`; reports remain in
-`systems/<hostname>/`. Select `--mapping-id` for status/resume/stop when more than
-one mapping exists. Stop every mapping before stopping the shared local server.
-Existing single-mapping investigations keep their saved paths; when adding a
-named mapping, the original becomes `default`. Do not relocate existing cases.
-Case readiness is conservative if any mapping is stopped or failed; a command
-selecting an exact host validates that host's own saved readiness independently.
+Keep one case for the shared investigation and select each host by mapping ID.
+The [multi-host mapping workflow](../velociraptor-mapped-client/SKILL.md#several-mapped-hosts-in-one-investigation)
+owns mapping layout, per-host lifecycle and compatibility with existing cases.
 
 ### Resume, inspect and stop
 

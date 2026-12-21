@@ -12,6 +12,40 @@ Analyze one endpoint. Use `velociraptor-hunting` for cross-host questions and
 existing evidence only, `vraptor analyze --flow F.ID --client C.ID --id ID`
 never collects; see the [shared CLI contract](../../docs/contracts/cli.md).
 
+For automated host analysis, follow the [native host workflow](../../docs/contracts/investigation-run.md#automated-host-investigations).
+Use `investigate run --auto` with the exact client and goal. A new automated
+run authorizes standard collection, one automatic selective retry of confirmed
+baseline failures and bounded follow-ups on that client. Use `--no-auto-retry`
+to opt out at creation or suppress the retry for one resume.
+Leave any additional `investigate grant` decision to the operator.
+Use `--baseline existing` for existing evidence only. Resume with
+`investigate run --run RUN_ID --json` using the same case and connection.
+For a human operator who wants readable results and follow-ups, use
+[`--chat`](../../docs/contracts/investigation-run.md#investigation-console) in place of `--json`.
+Chat shows live progress. Use `/ask QUESTION` for immediate read-only
+answers from saved work and `/lead TEXT` to queue further investigation
+under the existing permissions.
+The runtime calls the shared host workflow. Never launch a second collection
+to advance the same run. Check `automation.plans[].automatic_retry` and the
+resulting receipt. If still blocked with `NotSubmitted`, inspect `actions[].recovery`
+when available and preview the original selection with `collect check`.
+In the console, direct the operator to `/retry` at `You >` for the same
+read-only check. Leave [manual retry](../../docs/contracts/investigation-run.md#selective-baseline-recovery)
+approval to the operator. Review the saved assessment, required questions,
+evidence references and coverage before closure. Report blocked leads and
+their exact next steps.
+
+When the operator requests a standalone Deep Agents investigation, use
+[`vraptor investigate run`](../../docs/contracts/investigation-run.md#deep-agents-cli)
+with the exact client ID and goal, or resume the saved run ID. The `planner`
+route controls Deep Agents. Use `--planner-profile NAME` to override it for one
+invocation. For existing evidence only, start with `--max-remote-actions 0`
+and check the terminal confirmation. Server reads and model calls still use
+the network. Operators can answer clarifications in the terminal. Use `--json` for unattended runs and
+surface questions with their IDs. Check pending actions before resuming and
+leave grants to the operator. Verify the underlying
+host report and coverage before treating the provisional assessment as final.
+
 The CLI defaults to `--synthesis full`; use it for normal analysis. Only add
 `--synthesis none` when preliminary-only analysis or caller-only final review is
 requested. In that mode, retrieve bounded candidates with
@@ -50,9 +84,9 @@ Read only what the task needs, before the step it governs:
 2. Execute normal workflow actions without another approval prompt.
 3. Treat Velociraptor as authoritative and keep ordinary evidence server-side.
 4. Reuse exact terminal-success or in-flight flows.
-5. Ask only before adding `--force-run` unless already authorized.
+5. Confirm authority before replacing failed flows or forcing fresh collection.
 6. Use only `collect analyze` for automatic collection and analysis.
-7. Do not manually spawn artifact or chunk agents; the CLI owns the globally bounded pool.
+7. Let the CLI schedule artifact and chunk agents within the configured concurrency limits.
 8. Require validated line-oriented analyst results; models select source references
    and field names, while Python hydrates exact evidence values.
 9. Publish supported findings only after final review: caller review with
@@ -81,15 +115,32 @@ already validated matching analysis checkpoint may be reused.
    validation remains enabled.
    Readiness has no age expiry and is bound to setup provenance,
    API identity/hash, server fingerprint, org, and live provisioning at `<case-root>/<id>/engagement.json`.
-2. Resolve the exact client and case directory.
+2. Resolve the exact client and case directory. If asked for current findings
+   during an existing request, render its saved reviews immediately:
+   `vraptor reports render --case-root PATH --id CASE --host HOST --request-id REQUEST`.
+   Use the returned report and its as-of coverage. Keep the active coordinator
+   running. Defer resume, synthesis retry and fresh collection to requests for
+   further work. To inspect [saved recovery options](../../docs/reference/analysis-recovery.md#inspect-saved-host-reviews-offline),
+   use `vraptor reports recovery --case-root PATH --id CASE`. Separate native
+   execution, triaged rows, scoped review, time validation and final review.
+   A zero-flag artifact still requires the final host review in full mode.
 3. Select `--task-mode host-forensics` for incident and machine deep dives.
    Select response depth independently: `rapid` for high-signal triage,
    `standard` for normal review, or `deep` for full bounded forensic chronology.
    Use `--task-mode compromise-assessment` only when environment discovery is
    explicitly requested.
-4. For Linux or macOS, use inventory-validated explicit artifacts rather than the
-   default Windows `all` target.
-5. Run the canonical command once:
+4. For Linux, use the [Linux plan workflow](references/linux-host-analysis.md#inventory-and-plan).
+   For a [mapped Linux disk](references/linux-host-analysis.md#mapped-linux-disks)
+   verify the disk plan and use its file-based selections. Keep the VM's
+   architecture, uptime and check-in separate from historical host evidence.
+   Use [`--mode disk-timeline`](references/linux-timeline-filesystem.md#mapped-disk-timeline)
+   for file timestamps with optional WTMP and persistent journal correlation.
+   Use [disk-review](references/linux-host-analysis.md#additional-disk-evidence)
+   for explicit monitoring, persistence or package history evidence.
+   Pass `--linux-plan PATH` to `collect analyze`. Linux Sysinternals Autoruns
+   is live-only and uses Linux registration fields. Keep Windows GoldenDB
+   separate. For macOS, use inventory-validated explicit artifacts.
+5. For Windows, run the canonical command once:
 
    ```bash
    vraptor collect analyze \
@@ -109,10 +160,15 @@ already validated matching analysis checkpoint may be reused.
 
 6. Add `--artifact Windows.Forensics.Prefetch` for one artifact or
    `--collection-type execution` for a focused bundle.
+   For concurrent Windows persistence and execution triage, use the policy groups
+   `persistence-state` and `execution-history`. Select `--group-review progress`
+   for source coverage, or `--group-review specialist` with full synthesis for
+   provisional relationships between accepted findings. See the
+   [CLI example](../../docs/reference/analysis-synthesis.md#single-host-group-review).
 7. Let the CLI verify server artifacts, ensure/reuse flows, and manage one batched
    poll cycle. One in-process coordinator tracks queued/running artifact keys in
-   memory. It must create one task per artifact as each becomes terminal while
-   polling continues.
+   memory. It can start reviewing confirmed terminal artifacts during submission
+   and dispatches each ready artifact once while polling continues.
 8. Monitor flushed `DFIR-STATUS` markers on stderr; request `state.json` remains
    the durable fallback. Submission and flow-ID discovery are bounded.
    Claude managed execution and Codex app-server report completed assistant
@@ -121,15 +177,30 @@ already validated matching analysis checkpoint may be reused.
    `--progress-interval-seconds`). Request lifecycle and retry events remain visible.
 9. Monitor the atomically refreshed current host report at
    `<case_root>/<id>/systems/<host>/analysis-host.md`, then review the final
-   request checkpoint and linked per-artifact reports. Default stdout is a bounded
+   request checkpoint and linked per-artifact reports. Read the running report's
+   completion fraction as distinct reviewed artifacts out of the artifacts in the
+   request. An artifact already reviewed before a timeout or resume counts once.
+   In split analysis, report source chunks from `chunk_review` separately
+   from reasoning tasks in `assessment_review_counts`.
+   Default stdout is a bounded
    text result containing `chat_summary`. Keep text output for interactive and
    operator-initiated runs. Use `--format json` only when an explicit downstream
    integration will parse the structured response.
-   Surface every successful or provisional result to the operator.
-10. If collection polling times out, rerun with the reported `--request-id`; do not
-   create replacement flows. If the saved request has a missing flow ID, correct the
-   queue failure and start a new request instead of polling it.
-11. For follow-up, ask one exact question and choose the smallest relevant artifact.
+   Notify the operator when findings, review dispositions, coverage or decisions
+   change. Answer explicit status requests from the latest saved state.
+10. At the ten-minute foreground handoff, show available findings, pending flows
+    and the earliest suggested check time. On the next AI pass, make one status
+    check of the exact saved request. Resume analysis when more evidence is
+    ready. For a missing flow ID, check the original collection selection and
+    reconcile any pending submission before requesting a replacement. See
+    [host flow monitoring and handoff](../../docs/reference/analysis-recovery.md#host-flow-monitoring-and-handoff).
+11. For follow-up, ask one exact question and choose the smallest relevant
+    artifact. If a selected filename bears directly on an open question, inspect
+    the exact client's flow upload inventory and review available verified
+    content using the [uploaded-file workflow](../velociraptor-collection/references/export-and-state.md#review-uploaded-files).
+    Cite any unresolved filename/hash conflict beside the finding: identify
+    each source's assignment, the independently verified host value if
+    available, and the attribution that remains open.
 12. Send every material finding through the bounded CTI enrichment decision,
     then merge the returned identity, session, process, file, network,
     prevalence, or chronology context into the finding. The CTI worker must not
@@ -142,10 +213,11 @@ already validated matching analysis checkpoint may be reused.
 
 ## Analyst pool and settings
 
-The manager polls all request artifacts, fans each newly terminal flow into analysis once, and continues polling unfinished flows. The default reconciliation interval is 30 seconds; completion events may wake it earlier.
-The runtime sends a fitting artifact to one analyst. Oversized artifacts split into contiguous chunks and run as artifact lanes in the same host-scoped async scheduler, sharing one runner/client, one flat global concurrency limit, one production-credit bound, and one in-flight token-weight bound. With `AI_SKILLS_ANALYST_AGENT_TRANSPORT=codex_app_server`, those requests are ephemeral turns on one shared Codex daemon connection, not separate Codex processes.
+The manager checks the request's flow IDs together and dispatches each newly ready artifact once. Completion events can wake it early. After five minutes without a new terminal flow it switches to status checks every 30 seconds by default.
+The runtime reviews a fitting artifact as one batch and splits oversized artifacts into contiguous chunks. New analyses default to [split triage and assessment](../../docs/reference/analysis-synthesis.md#triage-and-assessment). Triage flags exact references with notes. Reasoning assesses the flagged rows and assigns priority by the urgency of the justified response, including for Autoruns and DetectRaptor. A file or registry observation can support a finding even when execution remains unverified or no ATT&CK tactic applies. For a later priority review or follow-up question, use [selected-item reassessment](../../docs/reference/analysis-synthesis.md#reassess-selected-flagged-items) on the request’s saved flags. The host scheduler bounds concurrency and in-flight tokens per execution profile. By default all stages share one profile. With `codex_app_server` transport, the requests are ephemeral turns on a shared Codex daemon connection.
+For a recall evaluation, [capture the native triage batches](../../docs/reference/analysis-synthesis.md#capture-triage-batches-for-shadow-review) when starting the analysis. This preserves unflagged rows for independent review.
 No nested agent holds a worker slot. With `--synthesis full`, chunked artifacts
-receive one synthesis pass and every host run receives final AI review, including
+receive one synthesis pass and completed host runs receive final AI review, including
 one artifact with one chunk. With `--synthesis none`, the caller reviews the
 validated candidates. See [final-review.md](references/final-review.md).
 
@@ -157,11 +229,9 @@ and `azure_openai` IDs retain the Azure adapter and `/openai/v1/` endpoint
 normalization. Inspect the effective route with `vraptor ai config` before
 analysis; see [model execution](../../docs/model-execution.md) for routing details.
 
-Inspect the effective model, endpoint and provenance before analysis. Model
-selection is independent of artifact profiles, and analysis limits resolve once
-per host operation. Artifact profiles use `analysis_routes`; code owns the
-route-to-task mapping and accepts only `high-volume`, `reasoning`, and
-`synthesis`.
+Saved routes apply automatically. Other stages use the selected profile.
+Override with `--route-profile ROUTE=PROFILE`. Check profiles with
+`vraptor ai config`. See [analysis route profiles](../../docs/model-execution.md#analysis-route-profiles).
 
 For diagnosis, `--debug` writes schema-2 bounded, value-free `analysis/host-analysis-validation-debug.json`. It covers every collection type and explicit artifact run; records provider/model/protocol selection and provenance, request-option presence, timing, usage, retries, HTTP status, error classification, provider request ID, validation failures, and synthesis status; and excludes prompts, model output, raw provider payloads, stderr, runtime files, raw rows, and evidence values.
 
@@ -171,7 +241,10 @@ Transport cannot alter request-wide `Sxxxx-R<number>` identities: aliases bind r
 Optional `--time-after`, `--time-before`, and repeatable `--time-field` arguments
 filter analysis of existing exact flows without recollection. Bounds are
 timezone-aware and strict `(after,before)`. Logical fields resolve from each
-artifact profile before a new collection can be queued. Artifact names containing
+artifact profile before a new collection can be queued. Use a logical role
+such as `--time-field event` for EVTX. The column name `EventTime` is invalid.
+Repeated roles use OR across the roles supported by each artifact.
+Artifact names containing
 `EventLogs` default to `event=EventTime` unless explicitly overridden or disabled;
 `Windows.Detection.PublicIP` is explicitly mapped to `EventTime`. A bounded mixed request
 filters artifacts with a known requested/default role and analyzes other
@@ -208,7 +281,7 @@ Read only the relevant reference:
 
 - Windows mode selection: [windows-host-analysis.md](references/windows-host-analysis.md)
 - Windows execution: [windows-artifact-analysis.md](references/windows-artifact-analysis.md)
-- Autoruns/GoldenDB: [windows-autoruns-analysis.md](references/windows-autoruns-analysis.md)
+- [Autoruns and GoldenDB](references/windows-autoruns-analysis.md) for full or filtered flow results.
 - DetectRaptor: [detectraptor-host-analysis.md](references/detectraptor-host-analysis.md)
 - Linux: run `artifacts linux-plan`, then read
   [linux-host-analysis.md](references/linux-host-analysis.md) and one specialist.
@@ -256,14 +329,16 @@ export every rendered chunk to the case debug directory, including its evidence,
 raw responses and correction retries. A positive N exports the first N chunks.
 The flag alone exports one. Host `--skip-ai` saves prompts only. Follow the shared
 [prompt export contract](../../docs/reference/chunk-prompt-debug.md).
-Queued/running
-status is in-memory only. A failed component does not block sibling artifacts and
+Queued and running status is transient. Each eligible accepted chunk is
+checkpointed independently. A chunk excluded by the prose retention check
+still counts toward coverage. The flow summary counts reused, newly accepted,
+failed and waived chunks for the current pass. A failed component does not block sibling artifacts and
 remains terminal until explicitly selected for reanalysis. Use
-`--retry-failed --request-id REQUEST_ID` to resume it with accepted chunks reused,
+`--retry-failed --request-id REQUEST_ID` to resume it with revalidated chunks reused,
 or repeatable `--reset-artifact NAME --request-id REQUEST_ID` or
 `--reset-analysis --request-id REQUEST_ID` to discard accepted work; none of these
-recollects evidence. A chunk whose correction attempts all fail validation is
-recorded, then gets one AI repair call in the same run (at most 4 per run;
+recollects evidence. Only the legacy protocol offers one extra AI repair call
+after failed validation corrections (at most 4 per run;
 `--chunk-repair-limit 0` disables). A repaired chunk is published but labelled
 `accepted after AI repair ... verify these rows in Velociraptor`; report that
 label with any finding from those rows. A chunk that still fails is named in the summary
@@ -286,14 +361,17 @@ The report is question-first:
 6. limitations;
 7. bounded follow-up.
 
-See [report-contract.md](references/report-contract.md).
+Follow the [report contract](references/report-contract.md). Lead with the
+case question and competing explanations. Preserve incident context and
+source-linked customer credential values in the restricted report.
+
 ## Failure behavior
 - Provider-resolution errors happen before collection; resolve the effective provider route before continuing and do not report them as Velociraptor collection failures.
 - Stop if the configured read-only analyst runner is unavailable.
 - Mark failed collection or analysis tasks as coverage failures.
 - Use the configured validation-correction budget (two extra attempts by default),
-  separately from transport retries. When it is exhausted, the runtime makes one
-  bounded AI repair call; do not add further attempts by hand. Follow
+  separately from transport retries. Only the legacy protocol can make an
+  extra repair call. Do not add further attempts by hand. Follow
   the shared [recovery contract](../../docs/reference/analysis-recovery.md)
   to resume failed work without discarding accepted results.
 - Distinguish completed candidate analysis from final review. Claim a completed

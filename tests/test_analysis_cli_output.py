@@ -294,6 +294,44 @@ class AnalysisCliOutputTests(unittest.TestCase):
         self.assertIn("heartbeat=1", lines[-1])
         self.assertNotIn("\nINJECTED", lines[-1])
 
+    def test_host_poll_heartbeat_preserves_artifact_counts_after_provider_work(self):
+        stream = io.StringIO()
+        reporter = analysis_cli_output.ProgressReporter(scope="host", stream=stream)
+        for i in range(5):
+            for status in ("request_started", "request_completed"):
+                reporter.emit(phase="provider", status=status, task_id=f"task-{i}")
+        reporter.heartbeat()
+        self.assertIn("work_unit=provider_tasks", stream.getvalue().splitlines()[-1])
+        self.assertIn("total=5", stream.getvalue().splitlines()[-1])
+        reporter.update({
+            "phase": "polling", "work_unit": "artifacts",
+            "submitted": 7, "completed": 5, "total": 7,
+        })
+        reporter.heartbeat()
+        poll = stream.getvalue().splitlines()[-1].split()
+        self.assertIn("work_unit=artifacts", poll)
+        self.assertIn("completed=5", poll)
+        self.assertIn("total=7", poll)
+        self.assertIn("submitted=7", poll)
+        self.assertNotIn("active=0", poll)
+
+    def test_hunt_heartbeat_reports_chunk_work_separately_from_provider_work(self):
+        stream = io.StringIO()
+        reporter = analysis_cli_output.ProgressReporter(scope="hunt", stream=stream)
+        reporter.emit(phase="provider", status="request_started", task_id="one")
+        for phase, completed in (("chunk_analysis", 0), ("cumulative_synthesis", 30)):
+            reporter.update({
+                "phase": phase, "work_unit": "chunks", "submitted": 30,
+                "completed": completed, "accepted": completed,
+            })
+            reporter.heartbeat()
+            for line in stream.getvalue().splitlines()[-2:]:
+                counters = line.split()
+                self.assertIn("work_unit=chunks", counters)
+                self.assertIn("submitted=30", counters)
+                self.assertIn(f"completed={completed}", counters)
+                self.assertNotIn("total=1", counters)
+
 
 if __name__ == "__main__":
     unittest.main()

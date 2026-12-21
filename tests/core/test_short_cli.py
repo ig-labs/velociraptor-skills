@@ -13,6 +13,7 @@ from vraptor.common import token_budget
 @pytest.mark.parametrize("args", [
     [], ["--flow", "F.1", "--hunt", "H.1"],
     ["--request", "r", "--force-run"],
+    ["--flow", "F.1", "--client", "C.1", "--retry-failed-flows"],
     ["--hunt", "H.1", "--retry-missing-after-hours", "1"],
     ["--hunt", "H.1", "--client", "C.1"],
     ["--from", "manifest.json", "--group", "group"],
@@ -22,6 +23,18 @@ def test_conflicting_or_mutating_selectors_fail(args):
         assert cli.main(["analyze"]) == 0
     else:
         assert cli.main(["analyze", *args]) == 1
+
+
+@pytest.mark.parametrize("case_flag", ["--engagement-id", "--investigation-id"])
+def test_phase_a_commands_accept_existing_case_selectors(tmp_path, case_flag, capsys):
+    scope = [case_flag, "case", "--case-root", str(tmp_path), "--no-log-file"]
+    assert cli.main(["reports", "render", *scope, "--host", "host", "--request", "req"]) == 1
+    assert "request-analysis.json" in capsys.readouterr().err
+    missing_paths = tmp_path / "missing-path-selection.json"
+    assert cli.main(["export", "uploads", *scope, "--client", "C.1", "--flow-id", "F.1",
+                     "--artifact", "Linux.Search.FileFinder", "--paths-file", str(missing_paths),
+                     "--output-dir", str(tmp_path)]) == 1
+    assert str(missing_paths) in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("target", ["venv", "velociraptor", "volatility", "plaso", "tsk", "all"])

@@ -1,4 +1,4 @@
 interface:
-  display_name: "Velociraptor Mapped Client"
-  short_description: "Map offline evidence as a verified read-only client"
-  default_prompt: "Use $velociraptor-mapped-client to create, supervise, validate or inspect a read-only mapped client for a disk image, mounted Windows volume or Velociraptor KapeFiles collection when $velociraptor-engagement-setup is not used. Never write to the evidence, and treat a missing client id, LastSeen, identity mismatch or non-online supervisor as a blocking failure."
+  display_name: "Velociraptor Offline Mapping"
+  short_description: "Map offline evidence on a workstation or server"
+  default_prompt: "Use $velociraptor-mapped-client to select the execution location and evidence format, create or reuse a read-only offline mapping, verify its client identity and health, and inspect, resume or stop its owned processes. Reuse valid engagement readiness."

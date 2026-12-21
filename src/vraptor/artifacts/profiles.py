@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from vraptor.analyze import limits as analysis_limits
+from vraptor.autoruns import FILTERED_AUTORUNS_ARTIFACT, LEGACY_FILTERED_AUTORUNS_ARTIFACT
 from vraptor.common.hashing import sha256_json
 SCHEMA_VERSION = 4
 SUPPORTED_SCHEMA_VERSIONS = {SCHEMA_VERSION}
@@ -49,6 +50,7 @@ REVIEW_KEYS = {
     "filter_fields",
     "filter_scope_fields",
     "known_bad",
+    "source_verdict",
     "analysis_fields",
     "sample_fields",
     "context_fields",
@@ -184,6 +186,34 @@ def _require_vql_expression_map(value: Any, label: str) -> dict[str, str]:
     return output
 
 
+def validate_source_verdict(value: Any, artifact: str) -> None:
+    """Validate an exact native source and its literal verdict vocabulary."""
+    label = f"Profile {artifact!r} review.source_verdict"
+    keys = {"source", "identity_field", "verdict_field", "known_good", "known_bad"}
+    if not isinstance(value, dict) or set(value) != keys:
+        raise RuntimeError(f"{label} requires exactly {', '.join(sorted(keys))}.")
+    source = value["source"]
+    if (not isinstance(source, str) or not re.fullmatch(r"[A-Za-z0-9_. -]+(?:/[A-Za-z0-9_. -]+)?", source)
+            or any(not part.strip() or part != part.strip() for part in source.split("/"))
+            or artifact not in (source, source.partition("/")[0])):
+        raise RuntimeError(f"{label}.source must name this exact artifact or one of its native result components.")
+    for key in ("identity_field", "verdict_field"):
+        if not isinstance(value[key], str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value[key]):
+            raise RuntimeError(f"{label}.{key} must be a top-level field identifier.")
+    if value["identity_field"] == value["verdict_field"]:
+        raise RuntimeError(f"{label} requires distinct identity and verdict fields.")
+    literals: set[str] = set()
+    for key in ("known_good", "known_bad"):
+        entries = value[key]
+        if not isinstance(entries, list) or any(not isinstance(entry, str) or not entry.strip() for entry in entries):
+            raise RuntimeError(f"{label}.{key} must be a list of nonblank string literals.")
+        if len(set(entries)) != len(entries) or not literals.isdisjoint(entries):
+            raise RuntimeError(f"{label} cannot repeat a verdict literal within or across classes.")
+        literals.update(entries)
+    if not literals:
+        raise RuntimeError(f"{label} requires at least one verdict literal.")
+
+
 def _validate_time_filter(value: Any, label: str) -> dict[str, Any]:
     if value is None:
         return {}
@@ -297,6 +327,8 @@ def validate_profile(
     if "review" in normalized or apply_defaults:
         normalized["review"] = review
     reject_unknown_keys(review, REVIEW_KEYS, f"Profile {artifact_name!r} review")
+    if "source_verdict" in review:
+        validate_source_verdict(review["source_verdict"], artifact_name)
     if "strategy" in review and not isinstance(review["strategy"], str):
         raise RuntimeError(f"Profile {artifact_name!r} review.strategy must be a string.")
     for key in REVIEW_LIST_KEYS:
@@ -694,15 +726,25 @@ def validate_reference_document(payload: Any, *, source: Path) -> dict[str, dict
     profiles = payload.get("profiles")
     if not isinstance(profiles, dict):
         raise RuntimeError(f"Artifact reference {source} profiles must be an object keyed by artifact name.")
-    return {
-        str(artifact_name): validate_profile(
-            str(artifact_name),
-            profile,
-            source=source,
-            apply_defaults=False,
+    validated = {}
+    for artifact_name, profile in profiles.items():
+        if isinstance(profile, dict) and "extends" in profile:
+            parent_name = profile["extends"]
+            parent = profiles.get(parent_name) if isinstance(parent_name, str) else None
+            if not isinstance(parent, dict) or "extends" in parent:
+                raise RuntimeError(
+                    f"Profile {artifact_name!r} in {source}: extends requires a concrete "
+                    f"profile in the same document, got {parent_name!r}."
+                )
+            parent_review = parent.get("review")
+            if isinstance(parent_review, dict) and "source_verdict" in parent_review:
+                # Each named child owns its verdict policy, including its accepted literal values.
+                parent = dict(parent, review={k: v for k, v in parent_review.items() if k != "source_verdict"})
+            profile = deep_merge(parent, {key: value for key, value in profile.items() if key != "extends"})
+        validated[str(artifact_name)] = validate_profile(
+            str(artifact_name), profile, source=source, apply_defaults=False,
         )
-        for artifact_name, profile in profiles.items()
-    }
+    return validated
 
 
 def merge_reference_documents(
@@ -762,13 +804,19 @@ def resolve_profile_match(
     parent = normalized.partition("/")[0]
     if parent and parent != normalized:
         candidates.append((parent, "parent"))
+    if parent == LEGACY_FILTERED_AUTORUNS_ARTIFACT:
+        candidates.append((FILTERED_AUTORUNS_ARTIFACT, "legacy-artifact"))
     for key, resolution in candidates:
         if key not in profiles:
             continue
         profile = profiles[key]
         if not profile or profile.get("enabled", True) is False:
             return key, None, f"disabled-{resolution}"
-        return key, public_profile(profile), resolution
+        resolved = public_profile(profile)
+        verdict = resolved.get("review", {}).get("source_verdict")
+        if verdict is not None and verdict["source"] != artifact_name:
+            del resolved["review"]["source_verdict"]
+        return key, resolved, resolution
     return "", None, "generic-default"
 
 

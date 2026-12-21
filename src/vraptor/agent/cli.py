@@ -10,6 +10,7 @@ from typing import Any
 from vraptor.analyze import limits as analysis_limits
 from vraptor.common.cli_arguments import non_negative_int
 from vraptor.common.cli_arguments import positive_int
+from vraptor.agent.config import resolved_route_profiles
 from vraptor.agent.config import CONFIG_SOURCES
 from vraptor.agent.config import ResolvedAgentExecution
 from vraptor.agent.config import application_default_agent_route
@@ -18,6 +19,13 @@ from vraptor.agent.config import VALID_ANALYST_AGENT_TRANSPORTS
 
 
 AGENT_CONFIG_SCHEMA_VERSION = 3
+
+
+def add_route_profile_argument(parser: argparse._ActionsContainer) -> None:
+    parser.add_argument(
+        "--route-profile", action="append", metavar="ROUTE=PROFILE",
+        help="Bind one analysis route to a saved execution profile for this operation (repeatable).",
+    )
 
 
 def add_agent_config_arguments(parser: argparse.ArgumentParser) -> None:
@@ -36,6 +44,7 @@ def add_agent_config_arguments(parser: argparse.ArgumentParser) -> None:
 
     selection.add_argument("--config-file", metavar="PATH", help="Select an analyst-agents.toml file.")
     selection.add_argument("--execution-profile", metavar="NAME", help="Select a named AI execution profile.")
+    add_route_profile_argument(selection)
     route = parser.add_argument_group("Diagnostic route overrides (not saved)")
     route.add_argument(
         "--provider",
@@ -103,6 +112,7 @@ def agent_config_cli_values(args: argparse.Namespace) -> dict[str, Any]:
         ("codex_profile", "codex_profile", "--codex-profile"),
         ("config_file", "config_file", "--config-file"),
         ("execution_profile", "execution_profile", "--execution-profile"),
+        ("route_profile", "route_profile", "--route-profile"),
     )
     for argument_name, field_name, source_name in fields:
         value = getattr(args, argument_name, None)
@@ -174,7 +184,8 @@ def _configuration_payload(
     view: str,
     credentials: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    from vraptor.analyze import reporting
+    from vraptor.analyze import reporting, triage_mode
+    contract = triage_mode.selected() if view == "effective" else triage_mode.DEFAULT
     route = execution.route
     # An invocation-wide scope already includes CLI overrides; do not re-resolve it.
     policy = (
@@ -194,7 +205,12 @@ def _configuration_payload(
         },
         "analysis_limits": limits.public_dict(),
         "reporting": policy.public_dict(),
-        "analysis_routing": analysis_limits.routing_catalog(),
+        "analysis_routing": {
+            **analysis_limits.routing_catalog(split=contract == triage_mode.P2),
+            "contract": contract,
+            "bindings": dict(execution.route_set.bindings) if execution.route_set else {},
+            "profiles": resolved_route_profiles(execution),
+        },
         "credentials": credentials,
     }
 
@@ -257,6 +273,13 @@ def print_ai_report(payload: dict, format_name: str | None) -> None:
             print("Issue:", issue)
     print("Profile:", route["execution_profile"] or config["view"])
     print("Route:", route["provider"], "/", route["model"], "(" + route["protocol"] + ")")
+    bindings = config["analysis_routing"]["bindings"]
+    detail = "configured for " + ", ".join(sorted(bindings)) if bindings else "selected profile for all stages"
+    print(f"Model routing: automatic ({detail})")
+    print("Analysis contract:", config["analysis_routing"]["contract"])
+    for name, selected in config["analysis_routing"]["profiles"].items():
+        effort = f", {selected['reasoning_effort']}" if selected.get("reasoning_effort") else ""
+        print(f"  {name}: {selected['execution_profile'] or '(default)'} ({selected['provider']}/{selected['model']}{effort})")
     for credential in config["credentials"]:
         source = credential.get("source") or {}
         print("Configured credential:", credential["variable"])

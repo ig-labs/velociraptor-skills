@@ -1,0 +1,58 @@
+name: Custom.Linux.Disk.Monitoring
+type: CLIENT
+description: |
+  Inspect static OP5, Nagios, Naemon and NRPE checks on a read-only Linux image.
+  Return simple identifiers and schedule fields from selected configuration
+  roots. Exclude credential files, link targets, command arguments and bodies.
+  Intervals use the configured scheduler unit. Definitions alone do not prove
+  that a check was enabled, executed or responsible for an observed connection.
+  Coverage excludes dynamic configuration, template expansion, compound host
+  lists, free-text service descriptions and files larger than 2 MiB.
+precondition: SELECT OS FROM info() WHERE OS = 'linux'
+sources:
+  - query: |-
+      LET files = SELECT OSPath, Size, Mtime
+        FROM glob(accessor='file', nosymlink=TRUE, globs=[
+          '/opt/monitor/etc/**4/*.cfg',
+          '/etc/op5/**4/*.cfg',
+          '/etc/nagios/**4/*.cfg',
+          '/usr/local/nagios/etc/**4/*.cfg',
+          '/etc/naemon/**4/*.cfg',
+          '/etc/nrpe.cfg',
+          '/etc/nrpe.d/*.{cfg,conf}',
+          '/etc/nagios/nrpe.d/*.conf'
+        ])
+        WHERE Mode.IsRegular AND NOT IsLink AND Size > 0 AND Size <= 2097152
+          AND NOT OSPath =~ '(?i)(auth|password|passwd|secret|token|credential|resource|private|community|keytab|htpass|users?[.]cfg|contacts?[.]cfg)'
+
+      LET records = SELECT * FROM foreach(row=files, query={
+        SELECT OSPath, Size, Mtime, ObjectType, NRPEName, Settings, NRPEBody
+        FROM parse_records_with_regex(file=OSPath, accessor='file', buffer_size=2097152,
+          regex='''(?ms)^[\t ]*(?:define[\t ]+(?P<ObjectType>host|service|command)[\t ]*\{[\t ]*\r?\n(?P<Settings>[^{}]*?)^[\t ]*\}[\t ]*\r?$|command\[(?P<NRPEName>[a-z0-9_.-]{1,80})\][\t ]*=(?P<NRPEBody>[^\r\n]*))''')
+      })
+
+      LET checks = SELECT OSPath, Size, Mtime,
+        if(condition=NRPEName, then='nrpe', else=ObjectType) AS Kind,
+        NRPEName, parse_string_with_regex(
+          string=if(condition=NRPEName, then='command_line ' + NRPEBody, else=Settings),
+          regex=[
+            '''(?m)^[\t ]*host_name[\t ]+(?P<Host>[a-z0-9_.-]{1,128})[\t ]*\r?$''',
+            '''(?m)^[\t ]*address[\t ]+(?P<Address>[a-z0-9_.-]{1,253}|[0-9a-f]{0,4}:(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{0,4})[\t ]*\r?$''',
+            '''(?m)^[\t ]*service_description[\t ]+(?P<Service>[a-z0-9_.-]{1,80})[\t ]*\r?$''',
+            '''(?m)^[\t ]*(?:check_command|command_name)[\t ]+(?P<Check>[a-z0-9_.-]{1,80})(?:!|[\t ]*\r?$)''',
+            '''(?m)^[\t ]*command_line[\t ]+(?:(?:\$USER[0-9]+\$|/[a-z0-9_./-]+)/)?(?P<Plugin>check_[a-z0-9_.-]{1,60})(?:[\t ]|\r?$)''',
+            '''(?m)^[\t ]*(?:normal_)?check_interval[\t ]+(?P<Interval>[0-9]{1,6}(?:\.[0-9]{1,6})?)[\t ]*\r?$''',
+            '''(?m)^[\t ]*retry_(?:check_)?interval[\t ]+(?P<Retry>[0-9]{1,6}(?:\.[0-9]{1,6})?)[\t ]*\r?$''',
+            '''(?m)^[\t ]*check_period[\t ]+(?P<Period>[a-z0-9_.-]{1,80})[\t ]*\r?$''',
+            '''(?m)^[\t ]*active_checks_enabled[\t ]+(?P<Active>[01])[\t ]*\r?$'''
+          ]) AS Fields
+        FROM records
+
+      SELECT OSPath, Mtime, Size, Kind, Fields.Host AS HostName,
+        Fields.Address AS Address, Fields.Service AS Service,
+        if(condition=NRPEName, then=NRPEName, else=Fields.Check) AS CheckName,
+        Fields.Plugin AS Plugin, Fields.Interval AS CheckInterval,
+        Fields.Retry AS RetryInterval, Fields.Period AS CheckPeriod,
+        Fields.Active AS ActiveChecksEnabled
+      FROM checks
+      WHERE HostName OR Address OR Service OR CheckName OR Plugin

@@ -12,7 +12,8 @@ Keep concurrent workstreams scoped to this folder and distinct hosts, hunts or r
 Reuse engagement.json, host/hunt reports and accepted checkpoints before acquiring evidence.
 Velociraptor is authoritative for server evidence; export raw evidence only when requested.
 `analyze` uses existing evidence; `collect analyze` may obtain missing collections.
-Keep credentials in the configured credential store, never in this folder.
+Keep investigator and tooling credentials in the configured credential store, never in this folder.
+Lead with the incident question, affected entities, timeline and unresolved alternatives. Preserve the full case context in the restricted customer report, including exact customer credentials observed in relevant evidence with their source references. Distinguish exposure from use and flag any gaps. Keep those values out of chat, logs, Git and general handoffs.
 Preserve exact provenance, coverage gaps and uncertainty in findings.
 
 ## Default collection and analysis behavior
@@ -20,10 +21,8 @@ Preserve exact provenance, coverage gaps and uncertainty in findings.
 Requests to run a collection group or investigate a host imply collection/reuse through analysis and final review.
 Honor explicit collection-only, planning, no-AI, and existing-evidence-only scope; setup or inventory alone does not start an investigation.
 Use `collect analyze` for the combined workflow; successful `collect ensure` output alone does not complete it.
-Analyze terminal artifacts while remaining collections run. Continue monitoring during other work.
-Before ending a turn with unfinished work, verify an available, authorized continuation mechanism carrying the exact case, client, request and checkpoint paths.
-If none is available, keep monitoring in the active task or report a concrete blocker and exact resume command; never promise unarranged monitoring.
-Resume the saved request after polling timeouts, preserving accepted analysis and avoiding duplicate runners or replacement collections.
+Analyze terminal artifacts while other collections run. At the foreground handoff, show available findings, pending native flows and the recommended next check.
+On the next pass, check the saved request once using the same case, client and connection. Resume its analysis when evidence is ready. Preserve accepted work and honor collection-only intent.
 Verify the analysis checkpoint, final-review outcome and coverage before reporting completion; distinguish partial, failed and prepared-only results.
 Honor explicit stop/pause requests. Follow `velociraptor-collection` and `velociraptor-host-analysis` for command and recovery details.
 
@@ -42,7 +41,10 @@ Honor explicit stop/pause requests. Follow `velociraptor-collection` and `veloci
 - Give each subagent an exact question, case path, host/hunt/request IDs, evidence references, permitted actions, owned outputs and expected result. Delegation does not expand collection, export or external-service authorization.
 - Reuse established engagement readiness and successful session analyst checks. Repeat setup only when the delegated target or connection requires it; retain automatic CLI validation.
 - Assign non-overlapping work and one writer/coordinator per host or hunt request. Subagents return findings and provenance to that owner; they must not overwrite another agent's reports or accepted state.
-- Use available specialist roles: `hunt-agent` for cross-host searches, `investigation-agent` for one host or lead, `analyst-agent` for read-only evidence review, `collection-agent` for bounded acquisition, `cti-agent` for enrichment, and `audit-agent` for claims and coverage review. Use `setup-agent` for readiness recovery. If roles or delegation are unavailable, perform the bounded work locally.
+- Use `hunt-agent` for cross-host searches, `investigation-agent` for one host or lead, `analyst-agent` for read-only evidence review, `collection-agent` for bounded acquisition, `cti-agent` for enrichment, and `audit-agent` for claims and coverage review. Use `setup-agent` for readiness recovery.
+- Verify required roles in this session before relying on them. Reuse a successful assignment or, when delegation is authorized, request an acknowledgement only with no tools or evidence. Record the role, returned agent ID, UTC time and outcome. Disclose missing roles, permission or capacity limits and continue permitted independent work.
+- At handoff, record each hunt's owner, operation ID, scope, checkpoint cutoff, evidence references, blocker and next owner. Reconcile active analyzers, monitors and uncertain submissions before restarting. Observe an active owner without launching another writer.
+- If independent audit is required, keep closure pending until the designated reviewer checks the exact report and source digests, critical findings, scope exceptions and open coverage. Reopen the audit when the report or evidence changes. A role probe or local self-review cannot fulfill an independent audit.
 - Do not manually spawn artifact/chunk analysts around `collect analyze`; the canonical runtime owns that analyst pool. Delegate distinct investigations or specialist questions, not duplicate artifact analysis.
 - Track delegated work through completion or a concrete blocker. Review returned evidence, coverage, contradictions and unresolved work before merging results and declaring completion; honor stop requests across owned workers.
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
@@ -100,6 +102,9 @@ class TimeScope:
             "after": self.after,
             "before": self.before,
             "requested_roles": list(self.requested_roles),
+            # Legacy mixed-role requests could leave every artifact unfiltered.
+            # Their old checkpoints cannot establish the new OR predicate.
+            **({"role_resolution": "per_artifact_or"} if len(self.requested_roles) > 1 else {}),
         }
 
     def environment(self) -> dict[str, str]:
@@ -175,6 +180,41 @@ class ResolvedTimeScope:
         return [dict(row) for row in rows if self.includes(row)]
 
 
+_required_filter: ContextVar[TimeScope | None] = ContextVar("required_analysis_filter", default=None)
+
+
+@contextmanager
+def require_filter(bounds: Mapping[str, Any] | None):
+    """Pin operator-selected time bounds for all host actions in a tracked run."""
+    required = _required_filter.get()
+    if bounds:
+        requested = TimeScope.from_values(
+            after=bounds.get("time_after", ""), before=bounds.get("time_before", ""),
+            roles=bounds.get("time_fields"),
+        )
+        if not requested.bounded or (required and requested != required):
+            raise TimeScopeError("The investigation's required time bounds cannot be changed.")
+        required = requested
+    token = _required_filter.set(required)
+    try:
+        yield
+    finally:
+        _required_filter.reset(token)
+
+
+def _check_required_filter(scope: TimeScope, resolved: Mapping[str, ResolvedTimeScope] | None = None) -> None:
+    required = _required_filter.get()
+    if required is None:
+        return
+    if scope != required:
+        raise TimeScopeError("Analysis must use the investigation's original time bounds and roles.")
+    if resolved is not None and not any(item.scope.bounded for item in resolved.values()):
+        raise TimeScopeError(
+            "No selected artifact supports the required time filter. Select a mapped source or "
+            "obtain operator approval for a separate unfiltered review."
+        )
+
+
 def _dotted_value(row: Mapping[str, Any], expression: str) -> Any:
     value: Any = row
     for part in str(expression).split("."):
@@ -219,28 +259,50 @@ def _parse_row_time(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def resolve_for_profile(
-    artifact: str,
-    profile: Mapping[str, Any] | None,
-    scope: TimeScope,
-) -> ResolvedTimeScope:
-    if not scope.bounded:
-        return ResolvedTimeScope(artifact, scope, (), {}, {})
+def _time_filter(artifact: str, profile: Mapping[str, Any] | None) -> dict[str, Any]:
     review = dict((profile or {}).get("review") or {})
     if "time_filter" in review:
         # An explicit mapping, including an empty mapping, overrides or disables
         # the EventLogs naming fallback.
-        contract = dict(review.get("time_filter") or {})
-    elif EVENT_LOG_ARTIFACT_TOKEN in str(artifact).split("[", 1)[0]:
-        contract = EVENT_LOG_FALLBACK_TIME_FILTER
-    else:
-        contract = {}
-    configured_roles = dict(contract.get("roles") or {})
-    roles = scope.requested_roles or tuple(contract.get("default_roles") or ())
-    if not configured_roles or not roles:
-        return ResolvedTimeScope(artifact, TimeScope("all"), (), {}, {})
-    missing = [role for role in roles if role not in configured_roles]
+        return dict(review.get("time_filter") or {})
+    if EVENT_LOG_ARTIFACT_TOKEN in str(artifact).split("[", 1)[0]:
+        return EVENT_LOG_FALLBACK_TIME_FILTER
+    return {}
+
+
+def _validate_roles(
+    scope: TimeScope,
+    contracts: Mapping[str, dict[str, Any]],
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
+) -> None:
+    """Distinguish a mistyped role from a source with no known timestamps."""
+    if not scope.requested_roles or not contracts:
+        return
+    available = {role for contract in contracts.values() for role in contract.get("roles") or ()}
+    if not available and profiles:
+        # Preserve unsupported coverage for a known policy role when none of
+        # the selected artifacts has any timestamp mapping.
+        known = set(EVENT_LOG_FALLBACK_TIME_FILTER["roles"])
+        for name, profile in profiles.items():
+            known.update(_time_filter(name, profile).get("roles") or ())
+        if known.issuperset(scope.requested_roles):
+            return
+    missing = sorted(set(scope.requested_roles) - available)
     if missing:
+        raise TimeScopeError(
+            f"Invalid --time-field for the selected artifacts: {', '.join(missing)}. "
+            f"Available logical roles: {', '.join(sorted(available)) or 'none'}. "
+            "Use a logical role instead of a column name, or omit --time-field for profile defaults."
+        )
+
+
+def _resolve(artifact: str, contract: Mapping[str, Any], scope: TimeScope) -> ResolvedTimeScope:
+    configured_roles = contract.get("roles") or {}
+    if scope.requested_roles:
+        roles = tuple(role for role in scope.requested_roles if role in configured_roles)
+    else:
+        roles = tuple(contract.get("default_roles") or ())
+    if not roles or any(role not in configured_roles for role in roles):
         return ResolvedTimeScope(artifact, TimeScope("all"), (), {}, {})
     expressions = {
         role: tuple(str(value) for value in configured_roles[role]["expressions"])
@@ -252,10 +314,25 @@ def resolve_for_profile(
     return ResolvedTimeScope(
         artifact=artifact,
         scope=scope,
-        roles=tuple(roles),
+        roles=roles,
         expressions=expressions,
         semantics=semantics,
     )
+
+
+def resolve_for_profile(
+    artifact: str,
+    profile: Mapping[str, Any] | None,
+    scope: TimeScope,
+) -> ResolvedTimeScope:
+    if not scope.bounded:
+        _check_required_filter(scope, {})
+        return ResolvedTimeScope(artifact, scope, (), {}, {})
+    contract = _time_filter(artifact, profile)
+    _validate_roles(scope, {artifact: contract})
+    resolved = _resolve(artifact, contract, scope)
+    _check_required_filter(scope, {artifact: resolved})
+    return resolved
 
 
 def resolve_all(
@@ -266,11 +343,15 @@ def resolve_all(
     profile_resolver: Any,
 ) -> dict[str, ResolvedTimeScope]:
     if not scope.bounded:
+        _check_required_filter(scope, {})
         return {}
-    resolved: dict[str, ResolvedTimeScope] = {}
-    for artifact in sorted({str(value) for value in artifacts if str(value).strip()}):
-        profile = profile_resolver(artifact, profiles)
-        resolved[artifact] = resolve_for_profile(artifact, profile, scope)
+    contracts = {
+        artifact: _time_filter(artifact, profile_resolver(artifact, profiles))
+        for artifact in sorted({str(value) for value in artifacts if str(value).strip()})
+    }
+    _validate_roles(scope, contracts, profiles)
+    resolved = {name: _resolve(name, contract, scope) for name, contract in contracts.items()}
+    _check_required_filter(scope, resolved)
     return resolved
 
 
@@ -358,15 +439,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Profile-defined logical time field. Repeat for OR semantics. "
             "Requires a time bound; omitted values use each artifact's defaults. "
-            "Unsupported artifacts remain unfiltered and are reported as partial "
-            "time-filter coverage."
+            "If mappings exist, each requested role must match at least one selected artifact. "
+            "Artifacts without a matching role remain unfiltered and are reported separately."
         ),
     )
 
 
 def from_args(args: argparse.Namespace) -> TimeScope:
-    return TimeScope.from_values(
+    scope = TimeScope.from_values(
         after=str(getattr(args, "time_after", "") or ""),
         before=str(getattr(args, "time_before", "") or ""),
         roles=list(getattr(args, "time_field", []) or []),
     )
+    _check_required_filter(scope)
+    return scope

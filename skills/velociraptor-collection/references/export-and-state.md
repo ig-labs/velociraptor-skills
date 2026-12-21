@@ -132,3 +132,26 @@ vraptor collect hydrate --investigation-id IR1234
 Use `--host` to restrict the target and `--force-export` only when a new snapshot is
 required. Hydration records complete, partial, incomplete, and missing saved-request
 states in the case-level manifest.
+
+## Review uploaded files
+
+When an exact file can answer an open host question, check the selected
+client, flow and artifact for uploads. Supply the selected file paths as a
+JSON array in `paths.json`. Inspect metadata before retrieving file content:
+
+```bash
+vraptor export uploads --id CASE --client-id CLIENT --flow-id FLOW \
+  --artifact ARTIFACT --paths-file paths.json --output-dir DIR --inventory-only
+```
+
+For an authorized content review, run the same command without
+`--inventory-only` and use the receipt to bind verified bytes to source
+paths. Report how many files were selected, present, verified and actually
+reviewed. If the required upload is absent, identify the exact file and
+collection scope needed. A blank upload parameter or a metadata row alone
+does not establish whether a blob is available.
+
+Reuse the same output directory after an interruption. The exporter checks
+completed files locally against the current source identity and digest.
+For sparse files, use the logical source SHA-256 to verify expanded contents.
+The upload SHA-256 can identify only the compact stored extents.

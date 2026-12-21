@@ -21,7 +21,50 @@ For deterministic local correlation, use a strict open interval:
 `date_after < normalized_event_time < date_before`. Preserve the source value
 and document any different inclusion behavior enforced by the artifact.
 
-## Timeline workflow
+## Mapped disk timeline
+
+Use `disk-timeline` for a path on a [verified mapped Linux image](linux-host-analysis.md#mapped-linux-disks).
+Use the case, inventory and client variables from [inventory and plan](linux-host-analysis.md#inventory-and-plan).
+Replace the example path and times with an interval supported by the investigation.
+
+```bash
+plan="$inventory/linux-disk-timeline-$client.json"
+vraptor artifacts linux-plan --inventory "$inventory/artifact_definitions_inventory.json" \
+  --id "$case_id" --client-id "$client" --mode disk-timeline --target-mode mapped-disk \
+  --path-glob '/etc/systemd/system/**' \
+  --date-after 2026-08-01T10:00:00Z --date-before 2026-08-01T11:00:00Z \
+  --include-optional journal --include-optional recent_logins --output "$plan"
+vraptor collect check --id "$case_id" --case-root "$case_root" --server-profile "$server" \
+  --client-id "$client" --linux-plan "$plan"
+```
+
+The two optional flags are independent. Omit both for metadata alone.
+After approval, use the [monitored host workflow](linux-host-analysis.md#run-an-approved-host-plan)
+with the same `--linux-plan`. Resume the exact request ID after handoff.
+Do not add separate analysis time filters. Use a new plan to change the interval.
+
+| Source | Acquisition | Interpretation |
+| --- | --- | --- |
+| `Linux.Search.FileFinder` | Every matching entry in the path, with hashing, uploads and symlink traversal disabled | Compare MTime, ATime and CTime separately. FileFinder omits birth time. Deleted entries are outside scope. |
+| `Linux.Forensics.Journal` | Persistent journal files under `/var/log/journal`, with both dates and no uploads | Use `System.Timestamp`. Missing persistent logs and rotation can leave gaps. |
+| `Linux.Sys.LastUserLogin` | All supported session types within the configured lookback, up to 10,000 records per file | Separate user sessions from boot and other records. Verify inferred logouts against PID and terminal reuse. |
+
+Choose a narrow directory. FileFinder and WTMP can return rows from outside the
+window. The runtime evaluates each timestamp before sending matched rows to
+review. FileFinder's local-device filter, glob depth and case-insensitive
+matching can affect coverage. Preserve the original path spelling. Use a
+single standalone `**` for recursion. Check other mounts separately.
+Do not substitute a raw `ext4` accessor on a mapper verified for `file` and `auto`.
+
+The saved `linux_disk_timeline` counts every matching timestamp. The first 20
+per component and the earliest 20 overall are retained as bounded previews
+with time, role, subject, flow, component and original row reference. A subject
+can reveal a path, account or service. Keep reports in the case. Only matching
+clocks appear in `TimelineUTC`. Other fields on the same row are context.
+Missing, invalid and timezone-free clocks do not become events. Check the
+per-source counts and missing sources before interpreting an empty interval.
+
+## Journal-led timeline workflow
 
 1. Require both `DateAfter` and `DateBefore` for
    `Linux.Forensics.Journal`.
@@ -48,7 +91,7 @@ For suspicious paths preserve when available:
 - symlink target and whether traversal was disabled;
 - exact search glob, exclusions, accessor, and one-filesystem behavior.
 
-Keep `Calculate_Hash=Y`, `Upload_File=N`, `LocalFilesystemOnly=Y`, and
+For a targeted content review keep `Calculate_Hash=Y`, `Upload_File=N`, `LocalFilesystemOnly=Y`, and
 `DoNotFollowSymlinks=Y` as safe planning defaults. Change them only for an
 explicit evidence question.
 

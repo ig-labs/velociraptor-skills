@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator
 
 from vraptor.analyze import recovery
+from vraptor.analyze.host import WorkerResultError
 from vraptor.common import token_budget
 
 DEFAULT_REPAIR_LIMIT = 4
@@ -62,6 +63,27 @@ class RepairPolicy:
                 return False
             self.used += 1
             return True
+
+    def prepare_prompt(
+        self,
+        base_prompt: str,
+        *,
+        defects: Iterable[dict[str, Any]],
+        earlier_defects: Iterable[dict[str, Any]],
+        previous_output: str,
+        rejected_count: int,
+        fits: Callable[[str], bool] | None,
+    ) -> tuple[str | None, str]:
+        """Reserve a repair call only after its prompt fits, or return the skip reason."""
+        prompt = build_repair_prompt(
+            base_prompt, defects=defects, earlier_defects=earlier_defects,
+            previous_output=previous_output, rejected_count=rejected_count, fits=fits,
+        )
+        if prompt is None:
+            return None, "repair_prompt_too_large"
+        if not self.claim():
+            return None, "repair_limit_reached"
+        return prompt, ""
 
 
 def resolve_limit(value: Any = None) -> int:
@@ -216,13 +238,14 @@ def build_repair_prompt(
 def parse_repair_response(
     text: str,
     *,
-    defect_codes: Iterable[str],
+    defects: Iterable[dict[str, Any]],
     source_refs: Iterable[str],
-    previous_line_count: int,
+    previous_output: str | None,
 ) -> RepairReply:
     """Split diagnosis from body; the diagnosis never decides acceptance."""
     lines = str(text or "").strip().splitlines()
-    allowed_causes = REPAIR_CAUSES | {str(code) for code in defect_codes}
+    allowed_causes = REPAIR_CAUSES | {str(item.get("code") or "") for item in defects}
+    previous_line_count = len(str(previous_output or "").splitlines())
     references = set(source_refs)
     reply = RepairReply(body=None)
     preamble: list[str] = []
@@ -255,6 +278,15 @@ def parse_repair_response(
         valid = False
     reply.diagnosis_status = "absent" if not preamble else "valid" if valid else "invalid"
     return reply
+
+
+def validation_body(output: str | None, repair_reply: RepairReply | None) -> str:
+    """Use the corrected body when present and keep marker failures in the review ledger."""
+    body = repair_reply.body if repair_reply is not None else output
+    if body is None:
+        code = "repair_unrepairable" if repair_reply and repair_reply.unrepairable else "repair_missing_body"
+        raise WorkerResultError("repair response has no REPAIRED body", diagnostics=[{"code": code}])
+    return body
 
 
 def summary(

@@ -171,6 +171,9 @@ def parser_for(command: str) -> argparse.ArgumentParser:
         help="Named profile; setup otherwise selects by config type.",
     )
     if command == "doctor":
+        from vraptor.agent.cli import add_route_profile_argument
+
+        add_route_profile_argument(selection)
         parser.add_argument(
             "--live",
             action="store_true",
@@ -310,6 +313,7 @@ def _toml(data: dict[str, Any]) -> str:
 
     for group in (
         "selection",
+        "routing",
         "execution_defaults",
         "analysis_defaults",
         "reporting",
@@ -370,6 +374,9 @@ def _rename_profile(data: dict[str, Any], old: str, new: str) -> None:
     selection = data.get("selection", {})
     if selection.get("default_profile") == old:
         selection["default_profile"] = new
+    for route, profile in data.get("routing", {}).items():
+        if profile == old:
+            data["routing"][route] = new
 
 
 def _rename_default_profile(data: dict[str, Any]) -> dict[str, str]:
@@ -1268,21 +1275,11 @@ async def model_metadata(execution) -> dict[str, Any]:
         await adapter.close()
 
 
-async def inspect_or_test(
-    command: str, args: argparse.Namespace
-) -> tuple[dict[str, Any], int]:
-    from vraptor.agent.cli import agent_configuration_payload
+def _local_profile_checks(execution, environment_layers=None):
+    """Check the resolved model envelope, local SDK and credential availability."""
     from vraptor.analyze.limits import resolve_analysis_limits
 
-    cli = {
-        key: value
-        for key in ("config_file", "execution_profile")
-        if (value := getattr(args, key, None))
-    }
-    execution = resolve_agent_execution(
-        cli_values=cli, allow_missing_credentials=command == "doctor" and not args.live
-    )
-    limits = resolve_analysis_limits(execution=execution)
+    limits = resolve_analysis_limits(execution=execution, environment_layers=environment_layers)
     issues = []
     try:
         limits = limits.for_execution(execution)
@@ -1317,14 +1314,62 @@ async def inspect_or_test(
             issues.append("Missing dependency: azure-identity; install vraptor[azure]")
     if route.auth_mode == "api_key" and not execution.inputs.credential_present:
         issues.append(f"Missing credential variable: {route.credential_variable}")
+    return limits, {"name": dependency, "version": installed_version}, issues
+
+
+def _routed_doctor_issues(route_set, default_issues):
+    from vraptor.agent.runtime import validate_spec
+
+    bindings = {"fallback": route_set.default, **route_set.routes}
+    profiles = {member.route.execution_profile: member for member in bindings.values()}
+    issues = []
+    for profile, member in profiles.items():
+        if member is route_set.default:
+            member_issues = default_issues
+        else:
+            try:
+                _, _, member_issues = _local_profile_checks(member, route_set.budget_environment)
+            except (RuntimeError, ValueError) as exc:
+                member_issues = [str(exc)]
+        try:
+            validate_spec(member)
+        except RuntimeError as exc:
+            member_issues = [*member_issues, str(exc)]
+        routes = ", ".join(name for name, bound in bindings.items() if bound is member)
+        issues.extend(f"{profile or '(default)'} ({routes}): {issue}" for issue in member_issues)
+    return issues
+
+
+async def inspect_or_test(
+    command: str, args: argparse.Namespace
+) -> tuple[dict[str, Any], int]:
+    from vraptor.agent.cli import agent_configuration_payload
+
+    cli = {
+        key: value
+        for key in ("config_file", "execution_profile", "route_profile")
+        if (value := getattr(args, key, None))
+    }
+    execution = resolve_agent_execution(
+        cli_values=cli, allow_missing_credentials=command == "doctor" and not args.live
+    )
+    route = execution.route
+    routed_doctor = execution.route_set if command == "doctor" else None
+    limits, dependency, issues = _local_profile_checks(
+        execution, routed_doctor.budget_environment if routed_doctor else None,
+    )
+    if routed_doctor:
+        issues = _routed_doctor_issues(routed_doctor, issues)
     payload = {
         "status": "ready" if not issues else "needs_configuration",
         "configuration": agent_configuration_payload(execution, limits),
         "issues": issues,
-        "dependency": {"name": dependency, "version": installed_version},
+        "dependency": dependency,
         "authentication": "not_checked",
         "inference": "not_tested",
     }
+    if routed_doctor and not args.live:
+        return payload, int(bool(issues))
     if command == "models" or command == "doctor" and args.live:
         payload.update(await model_metadata(execution))
         if payload["authentication"] == "login_required":
@@ -1343,9 +1388,10 @@ async def inspect_or_test(
             )
         from vraptor.agent.factory import create_agent_runner
         from vraptor.agent.runtime import AgentRequest
+        from vraptor.analyze.limits import stage_metadata
 
         bounded = replace(
-            execution, route=replace(route, max_retries=0, max_concurrency=1)
+            execution, route=replace(route, max_retries=0, max_concurrency=1), route_set=None,
         )
         runner = create_agent_runner(
             bounded, limits=limits.runtime_limits(), persist_runtime_files=False
@@ -1357,7 +1403,7 @@ async def inspect_or_test(
                         task_id="synthetic-check",
                         prompt="Return exactly READY and nothing else.",
                         output_name="check.txt",
-                        metadata={},
+                        metadata=stage_metadata("synthetic-check"),
                         max_output_tokens=args.max_output_tokens,
                     ),
                     output_dir=Path(directory),

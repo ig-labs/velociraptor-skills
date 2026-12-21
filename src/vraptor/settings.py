@@ -28,7 +28,10 @@ SCHEMA = {
     },
     "credentials": {"env_file": ("env_file", None, "path")},
     "analyst": {"config_file": ("analyst_config_file", None, "path")},
-    "api": {"grpc_max_message_bytes": ("grpc_max_message_bytes", "VELO_GRPC_MAX_MESSAGE_BYTES", "message_bytes")},
+    "api": {
+        "grpc_max_message_bytes": ("grpc_max_message_bytes", "VELO_GRPC_MAX_MESSAGE_BYTES", "message_bytes"),
+        "bulk_readers": ("bulk_readers", "VELO_API_BULK_READERS", "readers"),
+    },
     "connection_defaults": {
         "api_user": ("api_user", "VELO_REMOTE_API_USER", "string"),
         "api_role_profile": ("api_role_profile", "VELO_REMOTE_API_ROLE_PROFILE", "role"),
@@ -70,6 +73,7 @@ _FIELDS = {value[0]: value for section in SCHEMA.values() for value in section.v
 APPLICATION_DEFAULTS = MappingProxyType({
     "case_root": "~/cases", "velociraptor_bin": "~/velociraptor/velociraptor",
     "config_root": "~/.config/velociraptor", "grpc_max_message_bytes": 64 * 1024 * 1024,
+    "bulk_readers": 1,
     "startup_timeout_seconds": 120, "ready_timeout_seconds": 45,
     "run_as": "velociraptor",
     "api_role_profile": "provisioning-admin",
@@ -116,9 +120,12 @@ def validate(document: dict) -> dict:
     return document
 
 
+_INTEGER_LIMITS = {"positive": None, "port": 65535, "message_bytes": 2147483647, "readers": 8}
+
+
 def _validate_value(label, value, kind):
-    if kind in {"positive", "port", "message_bytes"}:
-        maximum = {"port": 65535, "message_bytes": 2147483647}.get(kind)
+    if kind in _INTEGER_LIMITS:
+        maximum = _INTEGER_LIMITS[kind]
         if type(value) is not int or value < 1 or (maximum is not None and value > maximum):
             raise ValueError(f"{label} must be a positive integer" + (f" at most {maximum}" if maximum else ""))
     elif not isinstance(value, str) or not value.strip() or any(c in value for c in ("\x00", "\n", "\r")):
@@ -128,7 +135,7 @@ def _validate_value(label, value, kind):
 
 
 def _normalize(name, value, kind, *, base, home):
-    if kind in {"positive", "port", "message_bytes"} and isinstance(value, str):
+    if kind in _INTEGER_LIMITS and isinstance(value, str):
         try:
             value = int(value)
         except ValueError:
@@ -353,7 +360,7 @@ def config_main(argv=None):
     parser.add_argument("--settings-file", "--config-file", dest="settings_file", help="Select an operational config.toml file.")
     parser.add_argument("--server-profile")
     for name, (_, _, kind) in _FIELDS.items():
-        parser.add_argument("--" + name.replace("_", "-"), type=int if kind in {"positive", "port", "message_bytes"} else str)
+        parser.add_argument("--" + name.replace("_", "-"), type=int if kind in _INTEGER_LIMITS else str)
     args = parser.parse_args(argv)
     if args.view == "defaults":
         if any(value is not None for key, value in vars(args).items() if key != "view"):
@@ -489,7 +496,7 @@ def main(argv=None):
     parser.add_argument("--preview", action="store_true", help="Preview configure without writing.")
     parser.add_argument("--write", action="store_true", help="Write migration; default is preview.")
     for name, (_, _, kind) in _FIELDS.items():
-        parser.add_argument("--" + name.replace("_", "-"), type=int if kind in {"positive", "port", "message_bytes"} else str)
+        parser.add_argument("--" + name.replace("_", "-"), type=int if kind in _INTEGER_LIMITS else str)
     args = parser.parse_args(argv)
     path = Path(args.settings_file).expanduser().resolve() if args.settings_file else default_path()
     if args.action == "show":

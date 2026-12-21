@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+import pytest
+
 from vraptor.agent.config import ResolvedAgentExecution
 from vraptor.agent.config import ResolvedAgentRoute
 from vraptor.agent.runtime import AgentRequest
@@ -298,9 +300,9 @@ class CollectionAnalysisIntegrationTest(unittest.TestCase):
                 exchanges: dict[str, list[tuple[str, str]]] = {}
 
                 def execute(task, **_kwargs):
-                    self.assertEqual(task.metadata["stage"], "chunk")
+                    self.assertEqual(task.metadata["stage"], "triage")
                     history = exchanges.setdefault(task.task_id, [])
-                    output = "RESULT\tno_reportable_findings\nEND\n" if history else "invalid fixture response\n"
+                    output = "END\n" if history else "invalid fixture response\n"
                     history.append((task.prompt, output))
                     return AgentResult(task_id=task.task_id, status="succeeded", output=output,
                                        output_file="", events_file="", manifest_file="", elapsed_seconds=0.01)
@@ -366,6 +368,7 @@ class CollectionAnalysisIntegrationTest(unittest.TestCase):
                              for a in record["attempts"]]
                     self.assertEqual(saved, [(p.encode(), r.encode()) for p, r in exchanges[record["task_id"]]])
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_full_mocked_collect_analyze_workflow_retries_and_publishes(self):
         api = PaginatedFixtureApi(self.fixture, page_size=2)
         payload = self.payload()
@@ -609,6 +612,166 @@ class CollectionAnalysisIntegrationTest(unittest.TestCase):
             self.assertFalse((request_analysis / "run.json").exists())
             self.assertFalse((request_analysis / ".api-runtime").exists())
 
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_exact_flow_resume_rechecks_changed_and_failed_chunks_then_only_synthesis(self):
+        collection = collection_analysis_cli.collection
+        artifact = "Artifact.Resume"
+        flow_id = "F.resume"
+        component = f"{artifact}/Events"
+        sibling = "Artifact.Completed"
+        sibling_component = f"{sibling}/Events"
+        client_record = collection.ClientRecord("C.fixture", "fixture-host", "")
+        artifact_spec = collection.ArtifactSpec(artifact, artifact, {})
+        sibling_spec = collection.ArtifactSpec(sibling, sibling, {})
+        flow = collection.FlowRecord(flow_id, "FINISHED", 101, "1", "2", None,
+                                     [component, sibling_component], [artifact_spec, sibling_spec])
+        api = PaginatedFixtureApi({"artifacts": [{"components": [{
+            "name": component,
+            "rows": [{"Command": f"marker-{i:03d}" + " sample" * 64} for i in range(100)],
+        }, {"name": sibling_component, "rows": [{"Command": "completed sibling"}]}]}]}, page_size=7)
+        api.org_id = "root"
+        policy = collection_analysis_cli.artifact_policy.build_artifact_policy(
+            profiles={name: {"enabled": True, "review": {"analysis_fields": ["Command"]}} for name in (sibling, artifact)}
+        )
+        # Size the real CSV planner for one synthetic event per chunk.
+        limits = replace(TEST_LIMITS, maximum_evidence_tokens_per_item=105)
+        spec = ResolvedAgentExecution(route=ResolvedAgentRoute(
+            provider="openai", model="fixture-model", protocol="responses", max_concurrency=8,
+        ))
+        chunk_calls: list[int] = []
+        sibling_calls = []
+        failed = {15, 43, 72}
+        fail_synthesis = True
+        synthesis_calls = []
+
+        def execute(task: AgentRequest, **_kwargs) -> AgentResult:
+            stage = task.metadata["stage"]
+            if stage == "chunk":
+                chunk = task.metadata["chunk"]
+                index = int(chunk["task_chunk_index"])
+                if chunk["artifact"] == sibling:
+                    sibling_calls.append(index)
+                else:
+                    self.assertEqual((chunk["row_count"], chunk["task_chunk_count"]), (1, 100))
+                    chunk_calls.append(index)
+                if chunk["artifact"] == artifact and index in failed:
+                    return AgentResult(
+                        task_id=task.task_id, status="failed", error="fixture rate limit",
+                        error_classification="rate_limit", provider_status=429, output="",
+                        output_file="", events_file="", manifest_file="", elapsed_seconds=0.01,
+                    )
+                output = "RESULT\tno_reportable_findings\nEND"
+            else:
+                synthesis_calls.append(stage)
+                output = (
+                    "invalid final review" if stage == "host-synthesis" and fail_synthesis
+                    else "\n".join([
+                        "ANSWER", "No findings.", "FINDINGS", "None.", "RELEVANT_CONTEXT", "None.",
+                        "LIMITATIONS", "None.", "FOLLOW_UP", "None.",
+                        *(["DISPOSITIONS", "None."] if stage == "host-synthesis" else []), "END",
+                    ])
+                )
+            return AgentResult(task_id=task.task_id, status="succeeded", output=output,
+                               output_file="", events_file="", manifest_file="", elapsed_seconds=0.01)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            context = SimpleNamespace(case_root=root, engagement_id="FIXTURE", server_profile="fixture",
+                                      api_client=root / "api.yaml", state_path=root / "engagement.json")
+            api.api_config = context.api_client
+            api.api_config.write_text("fixture server A")
+            runner = mock.Mock()
+            runner.run.side_effect = execute
+
+            def run(*selector, expected_error=None):
+                with (mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+                      mock.patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                    code = cli.main(["analyze", *selector, "--case-root", directory, "--id", "FIXTURE",
+                                     "--client", client_record.client_id, "--synthesis", "full",
+                                     "--format", "json", "--no-progress"])
+                if expected_error is not None:
+                    self.assertNotEqual(code, 0)
+                    self.assertIn(expected_error, stderr.getvalue())
+                    return
+                return code, json.loads(stdout.getvalue())
+
+            with (
+                mock.patch.object(collection_analysis_cli.engagement_context, "resolve", return_value=context),
+                mock.patch.object(collection, "CASE_ROOT", root),
+                mock.patch.object(collection, "resolve_cli_collection_target", return_value=("fixture-host", client_record)),
+                mock.patch.object(collection, "get_saved_client", return_value=client_record),
+                mock.patch.object(collection, "get_flow", return_value=flow),
+                mock.patch.object(collection, "get_flows_by_id", return_value={flow_id: flow}),
+                mock.patch.object(collection, "get_all_flows", return_value=[flow]),
+                mock.patch.object(collection, "queue_single_artifact", side_effect=AssertionError("recollection")) as queue,
+                mock.patch.object(collection_analysis_cli, "VeloApiClient") as client,
+                mock.patch.object(collection_analysis_cli.artifact_policy, "load_artifact_policy", return_value=policy),
+                mock.patch.object(collection_analysis_cli.analysis_limits, "resolve_analysis_limits", return_value=limits),
+                mock.patch.object(collection_analysis_cli, "resolve_agent_execution", side_effect=lambda **_: spec),
+                mock.patch.object(collection_analysis_cli, "create_agent_runner", return_value=runner),
+            ):
+                client.return_value.__enter__.return_value = api
+                first_code, first = run("--flow", flow_id)
+                self.assertEqual(first_code, 2)
+                self.assertIn("0 reused, 98 new, 3 failed, 0 waived", first["chat_summary"])
+                self.assertEqual(set(chunk_calls), set(range(100)))
+                self.assertCountEqual([i for i in chunk_calls if i not in failed], set(range(100)) - failed)
+                retry = ["--request", first["request_id"], "--retry-failed"]
+                self.assertEqual(sibling_calls, [0])
+                reads = list(api.calls)
+                first_calls = list(chunk_calls)
+                api.org_id = "wrong-org"
+                run(*retry, expected_error="org_id")
+                api.org_id = "root"
+                api.api_config.write_text("fixture server B")
+                run(*retry, expected_error="api_client_sha256")
+                api.api_config.write_text("fixture server A")
+                self.assertEqual(api.calls, reads)
+                self.assertEqual(chunk_calls, first_calls)
+                self.assertEqual(sibling_calls, [0])
+                changed = 8
+                api.rows[component][changed]["Command"] += " revised"
+                spec = replace(spec, route=replace(spec.route, max_concurrency=2))
+                expected_calls = {changed, *failed}
+                failed.clear()
+                chunk_calls.clear()
+                second_code, second = run(*retry)
+                self.assertEqual(second_code, 2)
+                self.assertIn("96 reused, 4 new, 0 failed, 0 waived", second["chat_summary"])
+                self.assertIn("96 reused, 4 new, 0 failed, 0 waived", Path(second["host_report_file"]).read_text())
+                self.assertEqual(second["analysis_result"]["chunk_review"], {
+                    "reused_chunk_count": 96, "newly_accepted_chunk_count": 4,
+                    "failed_chunk_count": 0, "waived_chunk_count": 0, "uncached_chunk_count": 0,
+                })
+                self.assertCountEqual(chunk_calls, expected_calls)
+                self.assertEqual(sibling_calls, [0])
+                self.assertEqual(api.calls.count(sibling_component), 1)
+                state = json.loads(Path(second["host_state_file"]).read_text())
+                artifact_result = state["artifacts"][artifact]["accepted_result"]
+                self.assertEqual(artifact_result["coverage"]["planned_chunks"], 100)
+                self.assertEqual(artifact_result["coverage"]["accepted_chunks"], 100)
+                diagnostics = [record for record in state["artifacts"][artifact]["diagnostics"]
+                               if record["stage"] == "chunk"]
+                accepted_ordinals = [int(record["task_id"].rsplit("-chunk-", 1)[1])
+                                     for record in diagnostics if record["status"] == "accepted"]
+                self.assertCountEqual(accepted_ordinals, range(100))
+                self.assertEqual(sum(r["attempts"] == 0 for r in diagnostics), 96)
+                self.assertEqual(second["analysis_result"]["final_review"]["status"], "failed")
+                source_reads = list(api.calls)
+                chunk_calls.clear()
+                synthesis_calls.clear()
+                fail_synthesis = False
+                final_code, final = run(*retry)
+                self.assertEqual(final_code, 0)
+                self.assertIn("0 reused, 0 new, 0 failed, 0 waived", final["chat_summary"])
+                self.assertEqual(final["analysis_result"]["final_review"]["status"], "complete")
+                self.assertEqual(chunk_calls, [])
+                self.assertEqual(synthesis_calls, ["host-synthesis"])
+                self.assertEqual(sibling_calls, [0])
+                self.assertEqual(api.calls, source_reads)
+                queue.assert_not_called()
+
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_exhausted_chunk_is_recorded_then_waived_after_review(self):
         api = PaginatedFixtureApi(self.fixture, page_size=2)
         payload = self.payload()
@@ -692,6 +855,7 @@ class CollectionAnalysisIntegrationTest(unittest.TestCase):
                 )
                 self.assertEqual(calls.count(entry["task_id"]), 3)
                 waived = json.loads(ledger_path.read_text())["chunks"][key]
+                self.assertIn("1 reused, 0 new, 0 failed, 1 waived", second["chat_summary"])
                 self.assertEqual(waived["status"], "waived")
                 self.assertEqual(waived["decision"]["reason"], "Rows reviewed manually in Velociraptor")
                 state = json.loads(Path(second["host_state_file"]).read_text())
@@ -722,6 +886,7 @@ class CollectionAnalysisIntegrationTest(unittest.TestCase):
                 self.assertIn("An earlier waiver lapsed: the chunk input changed.", third["chat_summary"])
                 self.assertNotIn("--keep-failed-chunk-evidence", lapsed["next"]["retry"])
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_exhausted_chunk_is_logged_then_repaired_and_labelled(self):
         api = PaginatedFixtureApi(self.fixture, page_size=2)
         payload = self.payload()

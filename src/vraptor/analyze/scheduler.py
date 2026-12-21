@@ -8,7 +8,11 @@ import contextvars
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
+
+if TYPE_CHECKING:
+    from vraptor.agent.config import ResolvedAgentExecution
+    from vraptor.analyze.limits import AnalysisLimits
 
 
 WorkItem = TypeVar("WorkItem")
@@ -408,8 +412,142 @@ class AsyncAnalysisScheduler(Generic[WorkItem, WorkResult]):
         return collected
 
 
+@dataclass(frozen=True)
+class QueueBudget:
+    profile: str
+    max_concurrency: int
+    max_inflight_weight: int | None
+
+
 class DynamicAnalysisQueue(Generic[WorkItem, WorkResult]):
-    """One scope-wide async worker queue with dynamically registered lanes."""
+    """Share admission credits and workers across routes bound to the same profile."""
+
+    def __init__(
+        self,
+        *,
+        max_concurrency: int,
+        prefetch: int = 1,
+        lane_queue_size: int = 1,
+        on_status_change: Callable[[SchedulerStatus], None] | None = None,
+        max_inflight_weight: int | None = None,
+        route_limits: Mapping[str, QueueBudget] | None = None,
+    ) -> None:
+        budgets = {"": QueueBudget("", max_concurrency, max_inflight_weight), **(route_limits or {})}
+        self.on_status_change = on_status_change
+        self._routes: dict[str, _ProfileQueue[WorkItem, WorkResult]] = {}
+        pools: dict[str, _ProfileQueue[WorkItem, WorkResult]] = {}
+        for route, budget in budgets.items():
+            pool = pools.get(budget.profile)
+            if pool is None:
+                pool = pools[budget.profile] = _ProfileQueue(
+                    max_concurrency=budget.max_concurrency,
+                    max_inflight_weight=budget.max_inflight_weight,
+                    prefetch=prefetch,
+                    lane_queue_size=lane_queue_size,
+                    on_status_change=self._report,
+                )
+            elif (pool.max_concurrency, pool.max_inflight_weight) != (
+                budget.max_concurrency, budget.max_inflight_weight,
+            ):
+                raise ValueError(f"Inconsistent queue limits for profile {budget.profile!r}")
+            self._routes[route] = pool
+        self._pools = tuple(pools.values())
+        self.max_concurrency = sum(pool.max_concurrency for pool in self._pools)
+        self.prefetch = prefetch
+        self.lane_queue_size = lane_queue_size
+        self.max_inflight_weight = (
+            sum(pool.max_inflight_weight or 0 for pool in self._pools)
+            if all(pool.max_inflight_weight is not None for pool in self._pools)
+            else None
+        )
+
+    @classmethod
+    def for_execution(
+        cls,
+        spec: ResolvedAgentExecution,
+        limits: AnalysisLimits,
+        *,
+        on_status_change: Callable[[SchedulerStatus], None] | None = None,
+    ) -> DynamicAnalysisQueue:
+        budgets = {}
+        if spec.route_set is not None:
+            limits = limits.with_routes(spec)
+            for route, execution in {"": spec.route_set.default, **spec.route_set.routes}.items():
+                budgets[route] = QueueBudget(
+                    execution.route.execution_profile,
+                    execution.max_concurrency,
+                    limits.for_route(route).maximum_evidence_tokens_per_item * execution.max_concurrency,
+                )
+        return cls(
+            max_concurrency=spec.max_concurrency,
+            max_inflight_weight=limits.maximum_evidence_tokens_per_item * spec.max_concurrency,
+            on_status_change=on_status_change,
+            route_limits=budgets,
+        )
+
+    @property
+    def status(self) -> SchedulerStatus:
+        if len(self._pools) == 1:
+            return self._pools[0].status
+        return SchedulerStatus(
+            **{
+                name: sum(getattr(pool.status, name) for pool in self._pools)
+                for name in SchedulerStatus.__dataclass_fields__ if name != "stop_requested"
+            },
+            stop_requested=any(pool.status.stop_requested for pool in self._pools),
+        )
+
+    def _report(self, _status: SchedulerStatus) -> None:
+        if self.on_status_change is not None:
+            self.on_status_change(self.status)
+
+    async def start(self) -> None:
+        for pool in self._pools:
+            await pool.start()
+
+    async def enqueue(
+        self, lane_id: str, item: WorkItem, *,
+        execute: Callable[[WorkItem], Awaitable[WorkResult]], weight: int = 1,
+        route: str | None = None,
+    ) -> asyncio.Future[WorkResult]:
+        pool = self._routes.get(route or "", self._routes[""])
+        return await pool.enqueue(lane_id, item, execute=execute, weight=weight)
+
+    async def submit(
+        self, lane_id: str, item: WorkItem, *,
+        execute: Callable[[WorkItem], Awaitable[WorkResult]], weight: int = 1,
+        route: str | None = None,
+    ) -> WorkResult:
+        future = await self.enqueue(lane_id, item, execute=execute, weight=weight, route=route)
+        return await future
+
+    def request_stop(self) -> None:
+        for pool in self._pools:
+            pool.request_stop()
+
+    def mark_sources_exhausted(self) -> None:
+        for pool in self._pools:
+            pool.mark_sources_exhausted()
+
+    async def join(self) -> None:
+        await asyncio.gather(*(pool.join() for pool in self._pools))
+
+    async def abort(self) -> None:
+        await asyncio.gather(*(pool.abort() for pool in self._pools))
+
+    async def close(self) -> None:
+        await asyncio.gather(*(pool.close() for pool in self._pools))
+
+    async def __aenter__(self) -> DynamicAnalysisQueue[WorkItem, WorkResult]:
+        await self.start()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        await self.close()
+
+
+class _ProfileQueue(Generic[WorkItem, WorkResult]):
+    """Bound concurrent work, queued evidence and producer prefetch for one profile."""
 
     def __init__(
         self,
@@ -451,6 +589,8 @@ class DynamicAnalysisQueue(Generic[WorkItem, WorkResult]):
         self._tasks: list[asyncio.Task[Any]] = []
         self._pending = 0
         self._pending_condition = asyncio.Condition()
+        self._executing: dict[asyncio.Task[Any], asyncio.Future[WorkResult]] = {}
+        self._aborting = False
         self._sequence = 0
         self._started = False
         self._closing = False
@@ -488,21 +628,6 @@ class DynamicAnalysisQueue(Generic[WorkItem, WorkResult]):
                 for index in range(self.max_concurrency)
             ],
         ]
-
-    async def submit(
-        self,
-        lane_id: str,
-        item: WorkItem,
-        *,
-        execute: Callable[[WorkItem], Awaitable[WorkResult]],
-        weight: int = 1,
-    ) -> WorkResult:
-        future = await self.enqueue(lane_id, item, execute=execute, weight=weight)
-        try:
-            return await future
-        except asyncio.CancelledError:
-            future.cancel()
-            raise
 
     async def enqueue(
         self,
@@ -616,6 +741,8 @@ class DynamicAnalysisQueue(Generic[WorkItem, WorkResult]):
                 self._ready_lanes.task_done()
 
     async def _worker(self) -> None:
+        worker = asyncio.current_task()
+        assert worker is not None
         while True:
             value = await self._work_queue.get()
             try:
@@ -623,66 +750,50 @@ class DynamicAnalysisQueue(Generic[WorkItem, WorkResult]):
                 if value is _WORKER_STOP:
                     return
                 envelope = value
-                if envelope.future.cancelled():
-                    self._credits.release()
-                    if self.max_inflight_weight is not None:
-                        async with self._weight_condition:
-                            self._weight_in_use = max(
-                                0, self._weight_in_use - envelope.weight
-                            )
-                            self._weight_condition.notify_all()
-                    self._update(
-                        queued=max(0, self._status.queued - 1),
-                        abandoned=self._status.abandoned + 1,
-                        production_credits_in_use=max(
-                            0, self._status.production_credits_in_use - 1
-                        ),
-                        production_weight_in_use=self._weight_in_use,
-                    )
-                    async with self._pending_condition:
-                        self._pending -= 1
-                        self._pending_condition.notify_all()
-                    continue
-                self._update(
-                    queued=max(0, self._status.queued - 1),
-                    active=self._status.active + 1,
-                )
+                started = not self._aborting and not envelope.future.cancelled()
                 failed = False
                 try:
-                    result = await envelope.execute(envelope.item)
-                except asyncio.CancelledError:
-                    failed = True
-                    if not envelope.future.done():
+                    if started:
+                        self._update(
+                            queued=self._status.queued - 1,
+                            active=self._status.active + 1,
+                        )
+                        self._executing[worker] = envelope.future
+                        try:
+                            result = await envelope.execute(envelope.item)
+                        except asyncio.CancelledError:
+                            failed = True
+                            envelope.future.cancel()
+                        except Exception as exc:
+                            failed = True
+                            if not envelope.future.done():
+                                # Consumers may clear exception frames (e.g. unittest).
+                                # Expose the executor's traceback without the live worker.
+                                if exc.__traceback__ is not None:
+                                    exc = exc.with_traceback(exc.__traceback__.tb_next)
+                                envelope.future.set_exception(exc)
+                        else:
+                            failed = _result_failed(result)
+                            if not envelope.future.done():
+                                envelope.future.set_result(result)
+                        finally:
+                            del self._executing[worker]
+                    else:
                         envelope.future.cancel()
-                except Exception as exc:
-                    failed = True
-                    if not envelope.future.done():
-                        # Consumers may clear exception frames (e.g. unittest).
-                        # Do not expose this still-running worker's frame, which
-                        # Python 3.12 can close while it waits for the next item.
-                        # Retain the executor's traceback and exception identity.
-                        if exc.__traceback__ is not None:
-                            exc = exc.with_traceback(exc.__traceback__.tb_next)
-                        envelope.future.set_exception(exc)
-                else:
-                    failed = _result_failed(result)
-                    if not envelope.future.done():
-                        envelope.future.set_result(result)
                 finally:
+                    completed = started and not self._aborting
                     self._credits.release()
                     if self.max_inflight_weight is not None:
                         async with self._weight_condition:
-                            self._weight_in_use = max(
-                                0, self._weight_in_use - envelope.weight
-                            )
+                            self._weight_in_use -= envelope.weight
                             self._weight_condition.notify_all()
                     self._update(
-                        active=max(0, self._status.active - 1),
-                        completed=self._status.completed + 1,
-                        failed=self._status.failed + int(failed),
-                        production_credits_in_use=max(
-                            0, self._status.production_credits_in_use - 1
-                        ),
+                        queued=self._status.queued - int(not started),
+                        active=self._status.active - int(started),
+                        completed=self._status.completed + int(completed),
+                        failed=self._status.failed + int(completed and failed),
+                        abandoned=self._status.abandoned + int(not completed),
+                        production_credits_in_use=self._status.production_credits_in_use - 1,
                         production_weight_in_use=self._weight_in_use,
                     )
                     async with self._pending_condition:
@@ -690,6 +801,16 @@ class DynamicAnalysisQueue(Generic[WorkItem, WorkResult]):
                         self._pending_condition.notify_all()
             finally:
                 self._work_queue.task_done()
+
+    async def abort(self) -> None:
+        """Release pending local work, preserving results already delivered."""
+        if not self._aborting:
+            self._aborting = True
+            self.request_stop()
+            for worker, future in self._executing.items():
+                future.cancel()
+                worker.cancel()
+        await self.close()
 
     async def close(self) -> None:
         if self._closing:
@@ -712,10 +833,3 @@ class DynamicAnalysisQueue(Generic[WorkItem, WorkResult]):
             work_queue_depth=0,
             result_queue_depth=0,
         )
-
-    async def __aenter__(self) -> "DynamicAnalysisQueue[WorkItem, WorkResult]":
-        await self.start()
-        return self
-
-    async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        await self.close()

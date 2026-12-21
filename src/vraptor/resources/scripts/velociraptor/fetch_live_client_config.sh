@@ -79,25 +79,6 @@ require_cmd() {
     done
 }
 
-bootstrap_ssh_known_hosts() {
-    local scan_output=""
-    local known_hosts_dir
-
-    known_hosts_dir="$(dirname "$LOCAL_KNOWN_HOSTS_FILE")"
-    mkdir -p "$known_hosts_dir"
-    if [ -f "$LOCAL_KNOWN_HOSTS_FILE" ] && ssh-keygen -F "$SERVER_IP" -f "$LOCAL_KNOWN_HOSTS_FILE" >/dev/null 2>&1; then
-        return 0
-    fi
-
-    info "Bootstrapping SSH host key cache for ${SERVER_IP} at ${LOCAL_KNOWN_HOSTS_FILE}"
-    scan_output="$(ssh-keyscan -H -T 5 -t rsa,ecdsa,ed25519 "$SERVER_IP" 2>/dev/null || true)"
-    if [ -z "$scan_output" ]; then
-        error "Could not retrieve an SSH host key from ${SERVER_IP}. Verify network reachability and retry."
-    fi
-    printf '%s\n' "$scan_output" >> "$LOCAL_KNOWN_HOSTS_FILE"
-    chmod 600 "$LOCAL_KNOWN_HOSTS_FILE"
-}
-
 json_escape() {
     local value="${1-}"
     value="${value//\\/\\\\}"
@@ -249,7 +230,7 @@ if [ -f "$LOCAL_DEST_PATH" ] && [ "$FORCE" -ne 1 ]; then
 fi
 
 [ -n "$SERVER_IP" ] || error "--server-ip is required when remote client configuration must be fetched"
-require_cmd ssh scp ssh-keyscan ssh-keygen mkdir chmod mv rm
+require_cmd ssh scp mkdir chmod mv rm
 [ -n "$IDENTITY_FILE" ] || error "Missing required config: set VELO_REMOTE_SSH_KEY in .env or the shell environment"
 IDENTITY_FILE="$(expand_home_path "$IDENTITY_FILE")"
 [ -f "$IDENTITY_FILE" ] || error "Configured SSH identity file does not exist: $IDENTITY_FILE"
@@ -259,16 +240,15 @@ SSH_KEYCHAIN_ARGS=()
 if [[ "$(uname -s)" == "Darwin" ]]; then
     SSH_KEYCHAIN_ARGS=(-o UseKeychain=yes -o AddKeysToAgent=yes)
 fi
-SCP_ARGS=(-o BatchMode=yes -o IdentitiesOnly=yes "${SSH_KEYCHAIN_ARGS[@]}" -o UserKnownHostsFile="$LOCAL_KNOWN_HOSTS_FILE" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -i "$IDENTITY_FILE")
-SSH_ARGS=(-o BatchMode=yes -o IdentitiesOnly=yes "${SSH_KEYCHAIN_ARGS[@]}" -o UserKnownHostsFile="$LOCAL_KNOWN_HOSTS_FILE" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -i "$IDENTITY_FILE")
+SSH_ARGS=(-o BatchMode=yes -o IdentitiesOnly=yes "${SSH_KEYCHAIN_ARGS[@]}" -o UserKnownHostsFile="$LOCAL_KNOWN_HOSTS_FILE" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=yes -o StrictHostKeyChecking=accept-new -i "$IDENTITY_FILE")
+SCP_ARGS=("${SSH_ARGS[@]}")
 SSH_TARGET="${REMOTE_SSH_USER}@${SERVER_IP}"
 REMOTE_CLIENT_DIR="$(remote_dirname "$REMOTE_CLIENT_CONFIG_PATH")"
 prepare_remote_commands "$REMOTE_CLIENT_CONFIG_PATH" "set -e; umask 077; mkdir -p $(shell_quote "$REMOTE_CLIENT_DIR"); $(shell_quote "$REMOTE_VELOCIRAPTOR_BIN") --config $(shell_quote "$REMOTE_SERVER_CONFIG_PATH") config client > $(shell_quote "$REMOTE_CLIENT_CONFIG_PATH")" client
 
 if [ "$DRY_RUN" -eq 1 ]; then
     printf 'umask 077\n'
-    printf 'ssh-keyscan -H -T 5 -t rsa,ecdsa,ed25519 %q >> %q\n' "$SERVER_IP" "$LOCAL_KNOWN_HOSTS_FILE"
-    printf 'mkdir -p %q\n' "$LOCAL_DEST_DIR"
+    printf 'mkdir -p %q %q\n' "$LOCAL_OUTPUT_ROOT" "$LOCAL_DEST_DIR"
     preview_remote_copy "$REMOTE_CLIENT_CONFIG_PATH"
     if [ "$PROVISION_CLIENT" -eq 1 ]; then
         printf '# Only after a failed privileged read and confirmed remote absence:\n'
@@ -287,7 +267,7 @@ fi
 mkdir -p "$LOCAL_DEST_DIR"
 
 trap 'rm -f "$LOCAL_TEMP_PATH"' EXIT
-bootstrap_ssh_known_hosts
+mkdir -p "$LOCAL_OUTPUT_ROOT"
 
 info "Trying to copy existing remote client config from ${REMOTE_CLIENT_CONFIG_PATH}"
 if copy_remote_config "$REMOTE_CLIENT_CONFIG_PATH"; then

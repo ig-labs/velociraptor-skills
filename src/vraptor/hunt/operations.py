@@ -16,14 +16,23 @@ REPO_ROOT = repository_root()
 from vraptor.artifacts import policy as artifact_policy
 from vraptor.artifacts import profiles as artifact_profiles
 from vraptor import context as engagement_context
+from vraptor.autoruns import (
+    COLLECTABLE_AUTORUNS_ARTIFACTS,
+    DEFAULT_AUTORUNS_ARTIFACT,
+    FILTERED_AUTORUNS_ARTIFACT,
+)
+from vraptor.autoruns.linux import matches as linux_autoruns_matches
 from vraptor.logging import operations as operation_log
 from vraptor.artifacts import persistence as persistence_policy
 from vraptor.analyze import identity as run_identity
-from vraptor.api import is_resource_exhausted_error
+from vraptor.hunt import diagnostics as hunt_diagnostics
+from vraptor.hunt import status_view
+from vraptor.hunt.coverage import flow_summary as summary_from_hunt_flows
+from vraptor.api import HuntFlowsNotFoundError, is_resource_exhausted_error
 
 from vraptor.common import atomic_io
 from vraptor.common.clock import now_utc
-from vraptor.common.hashing import canonical_json, sha256_file
+from vraptor.common.hashing import canonical_json, sha256_file, sha256_json
 from vraptor.common.labels import parse_label_values
 from vraptor.common.sequences import unique_ordered
 from vraptor.paths import add_case_root_arg
@@ -35,13 +44,15 @@ from vraptor.collect import requests as collection
 
 
 TARGET_CHOICES = ("windows", "linux", "macos")
+LINUX_LIVE_TAG = "vraptor-linux-live"
 UNSCOPED_TARGET_NAMESPACE = "all"
 
 HUNT_PROFILES: dict[str, dict[str, Any]] = {
     "autoruns": {
         "description": "Autoruns collection for complete-stack dedup AI review with regex-only GoldenDB.",
         "collection_type": None,
-        "artifacts": ["IG.Windows.Sysinternals.Autoruns"],
+        "artifacts": [DEFAULT_AUTORUNS_ARTIFACT],
+        "artifact_choices": COLLECTABLE_AUTORUNS_ARTIFACTS,
         "env": [],
     },
     "detectraptor": {
@@ -60,20 +71,6 @@ HUNT_PROFILES: dict[str, dict[str, Any]] = {
 
 OPEN_HUNT_STATES = {"RUNNING"}
 PAUSED_HUNT_STATES = {"PAUSED"}
-FLOW_OPEN_STATES = set(
-    getattr(
-        collection,
-        "OPEN_STATES",
-        {"RUNNING", "IN_PROGRESS", "WAITING", "QUEUED"},
-    )
-)
-FLOW_FAILURE_TOKENS = (
-    "FAIL",
-    "ERROR",
-    "CANCEL",
-    "TIMEOUT",
-    "UNRESPONSIVE",
-)
 HOST_KEYS = ("Fqdn", "Hostname", "HostName", "ComputerName", "SystemName")
 CLIENT_KEYS = ("ClientId", "client_id")
 TIME_BOUND_ARTIFACTS = {
@@ -265,11 +262,12 @@ def parse_json_list(value: Any) -> list[str]:
     return []
 
 
-def build_request_for_profile(profile: str, *, validate_target: bool = True) -> Any:
-    if validate_target and current_target_os() not in {"", "windows"}:
+def build_request_for_profile(profile: str, *, validate_target: bool = True, target_os: str | None = None) -> Any:
+    target = current_target_os() if target_os is None else target_os
+    if validate_target and target not in {"", "windows"}:
         raise RuntimeError(
             f"Profile {profile!r} is Windows-only and cannot use "
-            f"--target {current_target_os()}. "
+            f"--target {target}. "
             "Use velociraptor-artifact-selection to choose an explicit artifact "
             "for Linux, macOS, or unscoped generic hunts."
         )
@@ -296,11 +294,14 @@ def select_profile_artifact(profile: str, artifact_selector: str) -> str:
     if not selector:
         raise RuntimeError("Artifact selector cannot be empty.")
 
+    choices = HUNT_PROFILES[profile].get("artifact_choices", ())
+    if selector in choices:
+        return selector
     for spec in request.expected_specs:
         if selector in {spec.label, spec.artifact}:
             return spec.label
 
-    available = ", ".join(spec.label for spec in request.expected_specs)
+    available = ", ".join(choices or [spec.label for spec in request.expected_specs])
     raise RuntimeError(
         f"Artifact {selector!r} is not part of profile {profile!r}. "
         f"Available profile artifacts: {available}"
@@ -376,7 +377,7 @@ def build_request_from_args(args: argparse.Namespace) -> Any:
     env_values = list(getattr(args, "env", []) or [])
 
     if profile:
-        profile_request = build_request_for_profile(profile)
+        profile_request = build_request_for_profile(profile, target_os=getattr(args, "os", None))
         if artifact_selector:
             if len(artifact_selector) != 1:
                 raise RuntimeError(
@@ -499,6 +500,14 @@ def safe_description_value(value: str, *, limit: int) -> str:
     return normalized[:limit].strip("-_")
 
 
+GROUP_PATTERN = re.compile(r"(?:^|\s)dfir-group=([^\s]+)")
+
+
+def extract_group(description: str) -> str:
+    matches = GROUP_PATTERN.findall(str(description or ""))
+    return matches[0] if len(matches) == 1 else ""
+
+
 def hunt_group_marker(group: str) -> str:
     token = safe_description_value(group, limit=96)
     return f"dfir-group={token}" if token else ""
@@ -543,7 +552,7 @@ def build_hunt_tags(
         )
     if CURRENT_HUNT_GROUP:
         tags.append(f"dfir-group:{safe_description_value(CURRENT_HUNT_GROUP, limit=96)}")
-    if profile == "autoruns":
+    if profile.partition("--")[0] == "autoruns":
         tags.append("dfir-analysis:autoruns")
     return tags
 
@@ -553,7 +562,11 @@ def is_autoruns_hunt(row: dict[str, Any]) -> bool:
     if {"dfir-analysis:autoruns", "dfir-analysis:autoruns_test"}.intersection(hunt_tags(row)):
         return True
     parts = str(row.get("hunt_description") or "").split()
-    return len(parts) >= 5 and parts[0] == GENERIC_HUNT_NAMESPACE and parts[3] in {"autoruns", "autoruns_test"}
+    return (
+        len(parts) >= 5
+        and parts[0] == GENERIC_HUNT_NAMESPACE
+        and parts[3].partition("--")[0] in {"autoruns", "autoruns_test"}
+    )
 
 
 def combined_hunt_tags(
@@ -573,7 +586,7 @@ def single_hunt_target_name(profile: str | None, request: Any) -> str:
     spec_label = str(request.expected_specs[0].label)
     if profile:
         profile_request = build_request_for_profile(profile)
-        if len(profile_request.expected_specs) == 1:
+        if [spec.label for spec in profile_request.expected_specs] == [spec_label]:
             return profile
         return f"{profile}--{spec_label}"
     return spec_label
@@ -594,23 +607,16 @@ def normalize_hunt_state(value: Any) -> str:
 
 def normalize_target_os(value: Any) -> str:
     text = str(value or "").strip().lower()
-    return text
+    return "macos" if text == "osx" else text
 
 
 def client_matches_target_os(row: dict[str, Any], target_os: str | None) -> bool:
     normalized = normalize_target_os(target_os)
     if not normalized:
         return True
-    os_type = str(row.get("OSType") or row.get("os_type") or "").strip().lower()
-    if not os_type:
-        return True
-    if normalized == "windows":
-        return "windows" in os_type
-    if normalized == "linux":
-        return "linux" in os_type
-    if normalized == "macos":
-        return "darwin" in os_type or "mac" in os_type or "osx" in os_type
-    return True
+    # Match the server's client OS enum. Unknown systems never qualify.
+    os_type = str(row.get("OSType") or row.get("os_type") or "").lower()
+    return os_type == {"windows": "windows", "linux": "linux", "macos": "darwin"}.get(normalized)
 
 
 def normalized_label_scope(values: list[str]) -> list[str]:
@@ -829,6 +835,8 @@ def artifact_filters_match(
 
 def query_single_hunt(api: Any, hunt_id: str) -> dict[str, Any] | None:
     rows = api.query("SELECT * FROM hunts(hunt_id=HuntId)", {"HuntId": hunt_id})
+    if len(rows) > 1 or (rows and rows[0].get("hunt_id") not in {None, hunt_id}):
+        raise RuntimeError("Native hunt lookup returned an ambiguous or different ID.")
     if rows:
         row = dict(rows[0])
         # Modern servers return the complete request and result sources at the
@@ -847,6 +855,8 @@ def query_single_hunt(api: Any, hunt_id: str) -> dict[str, Any] | None:
         {"HuntId": hunt_id},
     )
     info_hunt = dict(info_rows[0]["Hunt"]) if info_rows and isinstance(info_rows[0].get("Hunt"), dict) else None
+    if len(info_rows) > 1 or (info_hunt and info_hunt.get("hunt_id") not in {None, hunt_id}):
+        raise RuntimeError("Native hunt detail lookup returned an ambiguous or different ID.")
     if rows:
         row = dict(rows[0])
         if info_hunt:
@@ -854,6 +864,8 @@ def query_single_hunt(api: Any, hunt_id: str) -> dict[str, Any] | None:
                 row["Request"] = info_hunt.get("Request")
             if not isinstance(row.get("start_request"), dict) and isinstance(info_hunt.get("start_request"), dict):
                 row["start_request"] = info_hunt.get("start_request")
+            if not native_hunt_stats(row) and native_hunt_stats(info_hunt):
+                row["stats"] = info_hunt["stats"]
         return row
     if info_hunt:
         return info_hunt
@@ -868,7 +880,11 @@ def find_hunt_by_description(api: Any, description: str) -> dict[str, Any] | Non
 
 
 def request_needs_validation(request: Any) -> bool:
-    return any(spec.env for spec in request.expected_specs)
+    return any(spec.env for spec in request.expected_specs) or has_linux_autoruns(request)
+
+
+def has_linux_autoruns(request: Any) -> bool:
+    return any(linux_autoruns_matches(spec.artifact) for spec in request.expected_specs)
 
 
 def artifact_token_variants(name: str) -> list[str]:
@@ -891,6 +907,15 @@ def compiled_arg_env_map(compiled_arg: dict[str, Any]) -> dict[str, str]:
     return env_values
 
 
+def unique_env_keys(items: Any) -> bool:
+    if not isinstance(items, list):
+        return False
+    if any("value" in item and not isinstance(item["value"], str) for item in items if isinstance(item, dict)):
+        return False
+    keys = [str(item.get("key") or "") for item in items if isinstance(item, dict)]
+    return bool(all(keys)) and len(keys) == len(items) and len(keys) == len(set(keys))
+
+
 def parse_json_string_list(value: str) -> list[str]:
     text = str(value or "").strip()
     if not text:
@@ -902,19 +927,6 @@ def parse_json_string_list(value: str) -> list[str]:
     if isinstance(parsed, list):
         return [str(item).strip() for item in parsed if str(item).strip()]
     return []
-
-
-def compiled_arg_text(compiled_arg: dict[str, Any]) -> str:
-    parts: list[str] = []
-    for artifact in compiled_arg.get("artifacts") or []:
-        if isinstance(artifact, dict):
-            parts.append(str(artifact.get("name") or ""))
-    for query in compiled_arg.get("Query") or []:
-        if not isinstance(query, dict):
-            continue
-        parts.append(str(query.get("Name") or ""))
-        parts.append(str(query.get("VQL") or ""))
-    return "\n".join(part for part in parts if part)
 
 
 def registry_hunter_env_matches(env_map: dict[str, str], expected: Any) -> bool:
@@ -930,19 +942,232 @@ def registry_hunter_env_matches(env_map: dict[str, str], expected: Any) -> bool:
     return True
 
 
+def compiled_arg_owns_spec(compiled_arg: dict[str, Any], expected: Any) -> bool:
+    # An incidental mention in VQL or an embedded dependency is not an
+    # ownership binding. Only the named result source identifies the owner.
+    tokens = {
+        casefold_text(token)
+        for token in artifact_token_variants(expected.artifact) + artifact_token_variants(expected.label)
+    }
+    for query in compiled_arg.get("Query") or []:
+        if not isinstance(query, dict):
+            continue
+        name = casefold_text(query.get("Name"))
+        if any(name == token or name.startswith(token + "/") for token in tokens):
+            return True
+    return False
+
+
 def compiled_arg_matches_spec(compiled_arg: dict[str, Any], expected: Any) -> bool:
+    if not unique_env_keys(compiled_arg.get("env")):
+        return False
     env_map = compiled_arg_env_map(compiled_arg)
     if expected.artifact == "Windows.Registry.Hunter":
         if not registry_hunter_env_matches(env_map, expected):
             return False
-    else:
-        for key, value in expected.env.items():
-            if env_map.get(key) != value:
-                return False
+    elif any(env_map.get(key) != value for key, value in expected.env.items()):
+        return False
+    queries = compiled_arg.get("Query")
+    return (
+        compiled_arg_owns_spec(compiled_arg, expected)
+        and isinstance(queries, list)
+        and all(isinstance(query, dict) for query in queries)
+        and vql_parameters_used(queries, expected.env)
+    )
 
-    searchable = compiled_arg_text(compiled_arg)
-    tokens = artifact_token_variants(expected.artifact) + artifact_token_variants(expected.label)
-    return any(token in searchable for token in tokens)
+
+def vql_unquoted_code(value: str) -> str:
+    """Remove comments and quoted literals before checking parameter use."""
+    result: list[str] = []
+    index = 0
+    while index < len(value):
+        if value.startswith(("--", "//", "#"), index):
+            end = value.find("\n", index)
+            index = len(value) if end < 0 else end
+            result.append(" ")
+            continue
+        if value.startswith("/*", index):
+            end = value.find("*/", index + 2)
+            if end < 0:
+                return ""
+            index = end + 2
+            result.append(" ")
+            continue
+        if value[index] in ("'", '"', chr(96)):
+            char = value[index]
+            delimiter = char * 3 if value.startswith(char * 3, index) else char
+            index += len(delimiter)
+            while index < len(value) and not value.startswith(delimiter, index):
+                index += 2 if value[index] == "\\" and index + 1 < len(value) else 1
+            if index >= len(value):
+                return ""
+            index += len(delimiter)
+            result.append(" ")
+            continue
+        result.append(value[index])
+        index += 1
+    return "".join(result)
+
+
+def vql_identifier_referenced(identifier: str, statement: str) -> bool:
+    for match in re.finditer(identifier, statement):
+        before, after = statement[:match.start()], statement[match.end():]
+        # Aliases, member names and named-argument keys are not parameter reads.
+        if re.search(r"\bAS\s*$|\.\s*$", before, re.IGNORECASE):
+            continue
+        if re.match(r"\s*(?:=(?![~=>])|\()", after):
+            continue
+        return True
+    return False
+
+
+def vql_parameters_used(queries: list[dict[str, Any]], keys: Any) -> bool:
+    raw = [str(query.get("VQL") or "") for query in queries]
+    code = [vql_unquoted_code(statement) for statement in raw]
+    if not any(code):
+        return False
+    for key in keys:
+        identifier = r"(?<![A-Za-z0-9_])" + re.escape(key) + r"(?![A-Za-z0-9_])"
+        binding = r"\bLET\s+" + re.escape(key) + r"\s*(?:\(|<=|=)"
+        bindings = [i for i, statement in enumerate(code) for _ in re.finditer(binding, statement, re.IGNORECASE)]
+        if len(bindings) > 1:
+            return False
+        first_reference = 0
+        if bindings:
+            # Permit only whole, known server-generated coercion preambles.
+            # Incidental parser or boolean mentions cannot excuse a rebinding.
+            escaped = re.escape(key)
+            csv_preamble = (
+                r"\s*LET\s+" + escaped + r"\s*<=\s*SELECT\s+\*\s+FROM\s+if\s*\(\s*"
+                r"condition\s*=\s*format\s*\(\s*format\s*=\s*(?:'%T'|\"%T\")\s*,\s*args\s*=\s*\[\s*"
+                + escaped + r"\s*,?\s*\]\s*\)\s*=~\s*(?:'string'|\"string\")\s*,\s*then\s*=\s*\{\s*"
+                r"SELECT\s+\*\s+FROM\s+parse_csv\s*\(\s*filename\s*=\s*" + escaped
+                + r"\s*,\s*accessor\s*=\s*'data'\s*\)\s*\}\s*,\s*else\s*=\s*"
+                + escaped + r"\s*\)\s*;?\s*"
+            )
+            boolean_preamble = (
+                r"\s*LET\s+" + escaped + r"\s*<=\s*get\s*\(\s*field\s*=\s*'" + escaped
+                + r"'\s*\)\s*=\s*TRUE\s+OR\s+get\s*\(\s*field\s*=\s*'" + escaped
+                + r"'\s*\)\s*=~\s*'\^\(Y\|TRUE\|YES\|OK\)\$'\s*;?\s*"
+            )
+            if not (
+                re.fullmatch(csv_preamble, raw[bindings[0]], re.IGNORECASE)
+                or re.fullmatch(boolean_preamble, raw[bindings[0]])
+            ):
+                return False
+            first_reference = bindings[0] + 1
+        if not any(vql_identifier_referenced(identifier, statement) for statement in code[first_reference:]):
+            return False
+    return True
+
+
+def embedded_dependencies_match(compiled: dict[str, Any], queries: list[dict[str, Any]], owner: str) -> bool:
+    """Accept only complete client dependencies directly called by the collector."""
+    definitions = compiled.get("artifacts", [])
+    if not isinstance(definitions, list):
+        return False
+    if not definitions:
+        return True
+    calls = {
+        match.group(1)
+        for query in queries
+        for match in re.finditer(
+            r"(?i:\bFROM)\s+Artifact\.([A-Za-z_][A-Za-z0-9_.]*)\s*\(",
+            vql_unquoted_code(str(query.get("VQL") or "")),
+        )
+    }
+    seen = {owner.casefold()}
+    for definition in definitions:
+        if not isinstance(definition, dict) or definition.get("type") != "client":
+            return False
+        name = definition.get("name")
+        if not isinstance(name, str) or name not in calls or name.casefold() in seen:
+            return False
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", name, re.ASCII):
+            return False
+        seen.add(name.casefold())
+        sources = definition.get("sources")
+        if not isinstance(sources, list) or not sources:
+            return False
+        for source in sources:
+            statements = source.get("queries") if isinstance(source, dict) else None
+            if not isinstance(statements, list) or not statements or not all(
+                isinstance(statement, str) and statement.strip() for statement in statements
+            ):
+                return False
+    return True
+
+
+def single_artifact_obfuscated_collector_matches(
+    row: dict[str, Any], start_request: dict[str, Any], request: Any, expected: Any
+) -> bool:
+    """Bind an unnamed compiled collector only through an unambiguous request.
+
+    Current servers can obfuscate query names and omit compiled artifact names.
+    Require the server's declared artifact sources, an exact single-artifact
+    request/spec and one indexed collector; environment values alone are insufficient.
+    """
+    expected_specs = list(request.expected_specs)
+    if len(expected_specs) != 1:
+        return False
+    artifacts = collection.normalize_artifacts(start_request.get("artifacts") or [])
+    if len(artifacts) != 1 or casefold_text(artifacts[0]) != casefold_text(expected.artifact):
+        return False
+    sources = collection.normalize_artifacts(row.get("artifact_sources") or [])
+    artifact_name = casefold_text(expected.artifact)
+    if not sources or len({casefold_text(source) for source in sources}) != len(sources) or any(
+        casefold_text(source) != artifact_name
+        and not casefold_text(source).startswith(artifact_name + "/")
+        for source in sources
+    ):
+        return False
+    raw_specs = start_request.get("specs")
+    if not isinstance(raw_specs, list) or len(raw_specs) != 1:
+        return False
+    raw_spec = raw_specs[0]
+    if not isinstance(raw_spec, dict):
+        return False
+    parameters = raw_spec.get("parameters")
+    spec_env = parameters.get("env") if isinstance(parameters, dict) else None
+    if not unique_env_keys(spec_env):
+        return False
+    actual_specs = collection.parse_specs_json(json.dumps(raw_specs))
+    if len(actual_specs) != 1:
+        return False
+    actual = actual_specs[0]
+    if (
+        casefold_text(actual.artifact) != casefold_text(expected.artifact)
+        or dict(actual.env) != dict(expected.env)
+        or actual.timeout_seconds != expected.timeout_seconds
+    ):
+        return False
+
+    compiled_args = start_request.get("compiled_collector_args")
+    if not isinstance(compiled_args, list) or len(compiled_args) != 1:
+        return False
+    compiled = compiled_args[0]
+    if not isinstance(compiled, dict) or compiled.get("query_id") != 1 or compiled.get("total_queries") != 1:
+        return False
+    env_items = compiled.get("env")
+    if not unique_env_keys(env_items):
+        return False
+    env_map = compiled_arg_env_map(compiled)
+    if any(env_map.get(key) != value for key, value in expected.env.items()):
+        return False
+
+    queries = compiled.get("Query")
+    if not isinstance(queries, list) or not queries or any(not isinstance(query, dict) for query in queries):
+        return False
+    if not embedded_dependencies_match(compiled, queries, expected.artifact):
+        return False
+    names = [str(query.get("Name") or "") for query in queries]
+    obfuscated_name = r"\$(?:[0-9a-fA-F]{32})+"
+    result_names = [name for name in names if name]
+    if len(result_names) != len(sources) or len(set(result_names)) != len(result_names):
+        return False
+    if any(not re.fullmatch(obfuscated_name, name) for name in result_names):
+        return False
+    return vql_parameters_used(queries, expected.env)
 
 
 def hunt_validation_errors(row: dict[str, Any], request: Any) -> list[str]:
@@ -959,16 +1184,64 @@ def hunt_validation_errors(row: dict[str, Any], request: Any) -> list[str]:
         return ["hunt has no compiled_collector_args to validate against"]
 
     errors: list[str] = []
+    if has_linux_autoruns(request):
+        from vraptor.linux_target import AUTORUNS, has_alternate_root
+
+        # A compiled default can override the absence of Root in the submitted
+        # spec. A labelled live cohort must never scan an alternate root.
+        if any(not isinstance(item, dict) or not unique_env_keys(item.get("env", [])) for item in compiled_args):
+            errors.append("Linux Autoruns has unverifiable compiled parameters")
+        elif has_alternate_root(AUTORUNS, compiled_args):
+            errors.append("Linux Autoruns compiled request specifies an alternate Root")
     for expected in request.expected_specs:
         if not expected.env:
             continue
-        if any(
-            compiled_arg_matches_spec(compiled_arg, expected)
-            for compiled_arg in compiled_args
-            if isinstance(compiled_arg, dict)
-        ):
+        artifacts = collection.normalize_artifacts(start_request.get("artifacts") or [])
+        if not artifacts or casefold_text(expected.artifact) not in {casefold_text(name) for name in artifacts}:
+            errors.append(f"{expected.label} is absent from the server start_request artifacts")
             continue
-        expected_env = ", ".join(f"{key}={value}" for key, value in sorted(expected.env.items()))
+        raw_specs = start_request.get("specs")
+        if not isinstance(raw_specs, list) or not raw_specs:
+            errors.append(f"{expected.label} has no authoritative server start_request specs")
+            continue
+        if raw_specs:
+            matching_raw = [
+                spec for spec in raw_specs
+                if isinstance(spec, dict)
+                and casefold_text(spec.get("artifact")) == casefold_text(expected.artifact)
+            ]
+            if len(matching_raw) > 1:
+                errors.append(f"{expected.label} has duplicate server start_request specs")
+                continue
+            if any(
+                not unique_env_keys((spec.get("parameters") or {}).get("env"))
+                for spec in matching_raw
+                if isinstance(spec.get("parameters"), dict)
+            ):
+                errors.append(f"{expected.label} has ambiguous server start_request parameters")
+                continue
+            actual_specs = collection.parse_specs_json(json.dumps(raw_specs))
+            if not any(
+                casefold_text(actual.artifact) == casefold_text(expected.artifact)
+                and dict(actual.env) == dict(expected.env)
+                and actual.timeout_seconds == expected.timeout_seconds
+                for actual in actual_specs
+            ):
+                errors.append(f"{expected.label} differs from the server start_request spec")
+                continue
+        named_collectors = [
+            compiled_arg
+            for compiled_arg in compiled_args
+            if isinstance(compiled_arg, dict) and compiled_arg_owns_spec(compiled_arg, expected)
+        ]
+        if len(named_collectors) > 1:
+            errors.append(f"{expected.label} has ambiguous named compiled collectors")
+            continue
+        if named_collectors and compiled_arg_matches_spec(named_collectors[0], expected):
+            continue
+        if single_artifact_obfuscated_collector_matches(row, start_request, request, expected):
+            continue
+        expected_env = ", ".join(sorted(expected.env))
         errors.append(
             f"{expected.label} did not honor expected env ({expected_env}) in compiled_collector_args"
         )
@@ -988,6 +1261,8 @@ def raise_for_hunt_validation_errors(row: dict[str, Any], request: Any) -> None:
 
 
 def start_hunt(api: Any, hunt_id: str) -> None:
+    from vraptor.results import require_remote_mutation
+    require_remote_mutation("start_hunt")
     api.query(
         "SELECT hunt_update(hunt_id=HuntId, start=TRUE) AS Result FROM scope()",
         {"HuntId": hunt_id},
@@ -1011,16 +1286,22 @@ def query_hunt_flows(api: Any, hunt_id: str) -> list[dict[str, Any]]:
     # Full Flow records repeat compiled collector requests for every client.
     # Retain the nested shape used by status and snapshot routing, but project
     # only their required metadata before serialization on the server.
-    return api.query(
+    rows = api.query(
         """SELECT ClientId, FlowId,
     dict(client_id=Flow.client_id, session_id=Flow.session_id,
          state=Flow.state, total_collected_rows=Flow.total_collected_rows,
-         artifacts_with_results=Flow.artifacts_with_results) AS Flow
+         artifacts_with_results=Flow.artifacts_with_results, status=Flow.status,
+         requested_artifacts=Flow.request.artifacts, total_logs=Flow.total_logs,
+         query_stats={SELECT Artifact, status, error_message, result_rows, query_id, names_with_response
+                      FROM foreach(row=Flow.query_stats)}) AS Flow
 FROM hunt_flows(hunt_id=HuntId, basic_info=FALSE)""",
         {"HuntId": hunt_id},
         max_wait=30,
         max_row=100,
     )
+
+    hunt_diagnostics.attach_flow_logs(api, rows)
+    return rows
 
 
 def query_hunt_results(api: Any, hunt_id: str, artifact_name: str) -> list[dict[str, Any]]:
@@ -1427,6 +1708,7 @@ def review_hunt_results(
     artifact_references: list[str] | None = None,
     policy_snapshot: artifact_policy.ArtifactPolicySnapshot | None = None,
     stack_id: str | None = None,
+    server_hunt_stats: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     if limit <= 0:
         raise RuntimeError("--limit must be a positive integer.")
@@ -1627,6 +1909,7 @@ def review_hunt_results(
         "reviewed_at": now_utc(),
         "investigation_id": investigation_id,
         "hunt_id": hunt_id,
+        "server_hunt_stats": dict(server_hunt_stats or {}),
         "operation": operation,
         "review_request_signature": request_signature,
         "field_profile": field_profile,
@@ -1657,6 +1940,25 @@ def review_hunt_results(
     return manifest
 
 
+def native_hunt_stats(row: dict[str, Any]) -> dict[str, int]:
+    """Read explicitly reported counters from this hunt's Velociraptor stats."""
+    stats = row.get("stats")
+    counts: dict[str, int] = {}
+    if not isinstance(stats, dict):
+        return counts
+    for field in (
+        "total_clients_scheduled", "total_finished_clients", "total_clients_with_results",
+        "total_clients_without_results", "total_clients_with_errors", "total_collected_rows",
+    ):
+        try:
+            count = int(str(stats.get(field)))
+        except ValueError:
+            continue
+        if count >= 0:
+            counts[field] = count
+    return counts
+
+
 def hunt_summary_from_row(row: dict[str, Any], request: Any | None = None) -> dict[str, Any]:
     specs = hunt_requested_specs(row)
     if not specs and request is not None:
@@ -1665,6 +1967,7 @@ def hunt_summary_from_row(row: dict[str, Any], request: Any | None = None) -> di
     server_target_os = hunt_target_os(row)
     return {
         "hunt_id": str(row.get("hunt_id") or ""),
+        "server_hunt_stats": native_hunt_stats(row),
         "hunt_description": str(row.get("hunt_description") or ""),
         "state": normalize_hunt_state(row.get("state")),
         "is_open": normalize_hunt_state(row.get("state")) in OPEN_HUNT_STATES,
@@ -1674,6 +1977,7 @@ def hunt_summary_from_row(row: dict[str, Any], request: Any | None = None) -> di
         "started_raw": str(row.get("start_time") or ""),
         "expires_raw": str(row.get("expires") or ""),
         "requested_artifacts": hunt_requested_artifacts(row),
+        "artifact_sources": collection.normalize_artifacts(row.get("artifact_sources") or []),
         "expected_spec_arguments": collection.serialize_specs(specs),
         "start_request": row.get("start_request"),
         "Request": row.get("Request"),
@@ -1699,92 +2003,46 @@ def baseline_client_ids(snapshot: dict[str, Any] | None) -> set[str]:
     return client_ids
 
 
-def summary_from_hunt_flows(
-    flows: list[dict[str, Any]],
-    *,
-    baseline_client_ids: set[str] | None = None,
-) -> dict[str, Any]:
-    client_state_map: dict[str, set[str]] = {}
-    missing_client_id_rows = 0
-    states: dict[str, int] = {}
-    reported_result_row_count = 0
-    for flow in flows:
-        nested_flow = flow.get("Flow")
-        nested_flow = nested_flow if isinstance(nested_flow, dict) else {}
-        try:
-            reported_result_row_count += max(
-                0,
-                int(
-                    nested_flow.get("total_collected_rows")
-                    or nested_flow.get("TotalCollectedRows")
-                    or flow.get("total_collected_rows")
-                    or flow.get("TotalCollectedRows")
-                    or 0
-                ),
-            )
-        except (TypeError, ValueError):
-            pass
-        state = normalize_hunt_state(
-            flow.get("State")
-            or flow.get("state")
-            or nested_flow.get("State")
-            or nested_flow.get("state")
-        )
-        states[state] = states.get(state, 0) + 1
-        client_id = str(
-            flow.get("ClientId")
-            or flow.get("client_id")
-            or nested_flow.get("ClientId")
-            or nested_flow.get("client_id")
-            or ""
-        ).strip()
-        if not client_id:
-            missing_client_id_rows += 1
-            continue
-        client_state_map.setdefault(client_id, set()).add(state)
-    responded_client_ids = set(client_state_map)
-    open_client_ids = {
-        client_id
-        for client_id, client_states in client_state_map.items()
-        if any(client_state in FLOW_OPEN_STATES for client_state in client_states)
-    }
-    failed_client_ids = {
-        client_id
-        for client_id, client_states in client_state_map.items()
-        if any(any(token in client_state for token in FLOW_FAILURE_TOKENS) for client_state in client_states)
-    }
-    terminal_client_ids = responded_client_ids - open_client_ids
-    success_terminal_client_ids = terminal_client_ids - failed_client_ids
-    payload = {
-        "flow_count": len(flows),
-        "client_count": len(responded_client_ids),
-        "responded_client_count": len(responded_client_ids),
-        "open_client_count": len(open_client_ids),
-        "terminal_client_count": len(terminal_client_ids),
-        "completed_client_count": len(success_terminal_client_ids),
-        "failed_client_count": len(failed_client_ids),
-        "success_terminal_client_count": len(success_terminal_client_ids),
-        "flow_rows_missing_client_id": missing_client_id_rows,
-        "flow_states": states,
-        "reported_result_row_count": reported_result_row_count,
-    }
-    if baseline_client_ids is not None:
-        baseline_responded_client_ids = responded_client_ids & baseline_client_ids
-        baseline_open_client_ids = open_client_ids & baseline_client_ids
-        baseline_terminal_client_ids = terminal_client_ids & baseline_client_ids
-        baseline_failed_client_ids = failed_client_ids & baseline_client_ids
-        baseline_success_terminal_client_ids = success_terminal_client_ids & baseline_client_ids
-        payload.update(
-            {
-                "baseline_responded_client_count": len(baseline_responded_client_ids),
-                "baseline_open_client_count": len(baseline_open_client_ids),
-                "baseline_terminal_client_count": len(baseline_terminal_client_ids),
-                "baseline_completed_client_count": len(baseline_success_terminal_client_ids),
-                "baseline_failed_client_count": len(baseline_failed_client_ids),
-                "baseline_pending_client_count": max(len(baseline_client_ids) - len(baseline_terminal_client_ids), 0),
-            }
-        )
-    return payload
+def baseline_roster_ids(snapshot: dict[str, Any] | None) -> set[str] | None:
+    """A captured empty roster and a missing or unreadable roster have different scope."""
+    targets = (snapshot or {}).get("targets")
+    if not isinstance(targets, list):
+        return None
+    if any(
+        not isinstance(item, dict) or not isinstance(item.get("client_id"), str) or not item["client_id"].strip()
+        for item in targets
+    ):
+        return None
+    ids = baseline_client_ids(snapshot)
+    declared = snapshot.get("target_count")
+    if declared is None:
+        if len(ids) != len(targets):
+            return None
+    elif recorded_target_count(declared) != len(ids):
+        return None
+    return ids
+
+
+def recorded_target_count(value: Any) -> int | None:
+    """Older snapshots can retain a total without recording the member IDs."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdecimal():
+        return int(value)
+    return None
+
+
+def baseline_scope_matches(snapshot: dict[str, Any], hunt_id: str, investigation_id: str = "") -> bool:
+    return (
+        (not snapshot.get("hunt_id") or snapshot["hunt_id"] == hunt_id)
+        and (not investigation_id or not snapshot.get("investigation_id") or snapshot["investigation_id"] == investigation_id)
+    )
+
+
+def matches_label_rule(labels, required: set[str], excluded: set[str]) -> bool:
+    """Match any included label and veto any excluded label. Supply lowercase rule sets."""
+    effective = {label.lower() for label in labels} | {"all"}
+    return (not required or not required.isdisjoint(effective)) and excluded.isdisjoint(effective)
 
 
 def query_scope_clients(
@@ -1794,8 +2052,8 @@ def query_scope_clients(
     exclude_labels: list[str],
 ) -> list[dict[str, Any]]:
     scope = resolve_hunt_target_scope(target_os, include_labels, exclude_labels)
-    required = set(scope.include_labels)
-    excluded = set(scope.exclude_labels)
+    required = {v.lower() for v in scope.include_labels}
+    excluded = {v.lower() for v in scope.exclude_labels}
     rows = api.query(
         """
         SELECT
@@ -1805,6 +2063,7 @@ def query_scope_clients(
           labels AS Labels,
           timestamp(epoch=last_seen_at) AS LastSeen,
           os_info.system AS OSType,
+          os_info.machine AS Machine,
           os_info.release AS OS
         FROM clients()
         ORDER BY last_seen_at DESC
@@ -1817,14 +2076,14 @@ def query_scope_clients(
     matched: list[dict[str, Any]] = []
     for row in rows:
         client_id = str(row.get("client_id") or row.get("ClientId") or "").strip()
-        if not client_id or client_id in seen_client_ids:
-            continue
         if not client_matches_target_os(row, scope.server_os):
             continue
         labels = parse_label_values(row.get("Labels"))
-        if required and not required.issubset(labels):
+        if not matches_label_rule(labels, required, excluded):
             continue
-        if excluded and excluded.intersection(labels):
+        if not client_id or client_id in seen_client_ids:
+            if scope.requested_os == "linux" and scope.include_labels:
+                raise RuntimeError("Cannot verify a Linux cohort with missing or duplicate target IDs.")
             continue
         seen_client_ids.add(client_id)
         matched.append(
@@ -1835,18 +2094,59 @@ def query_scope_clients(
                 "last_seen": str(row.get("LastSeen") or ""),
                 "labels": sorted(labels),
                 "os_type": str(row.get("OSType") or ""),
+                **({"machine": str(row.get("Machine") or "")} if scope.requested_os == "linux" else {}),
                 "os_release": str(row.get("OS") or ""),
             }
         )
     return matched
 
 
+def linux_live_binding(
+    api, args, scope: HuntTargetScope, request, *, targets=None, row=None, case_root=None
+) -> dict[str, Any]:
+    """Bind live-only authority to one managed label and its current verified roster.
+
+    Velociraptor applies a label *instead of* an OS selector. Future enrolment
+    must be controlled by the label owner. Recheck at every mutation boundary.
+    """
+    from vraptor.linux_target import reject_disk_review, validate_fleet
+
+    reject_disk_review(request.expected_specs)
+    label = getattr(args, "linux_live_label", None)
+    if not label and not (has_linux_autoruns(request) or getattr(args, "linux_profile", None)
+                          or (row and LINUX_LIVE_TAG in hunt_tags(row))):
+        return {}
+    if (not label or scope.requested_os not in {"", "linux"} or scope.exclude_labels
+            or [name.casefold() for name in scope.include_labels] != [label.casefold()]):
+        raise RuntimeError("Live Linux hunts require exactly one --linux-live-label for current and future members.")
+    if any(not spec.artifact.startswith("Linux.") and spec.artifact != "Generic.Client.Info"
+           for spec in request.expected_specs):
+        raise RuntimeError("The live Linux cohort cannot include unrelated artifacts.")
+    from vraptor.artifacts.linux_inventory import validate_inventory
+
+    authority = collection.submission_authority(api)
+    if authority["org_id"] != collection.resolve_org_id(args.org_id):
+        raise RuntimeError("The live Linux cohort belongs to a different organization.")
+    if targets is None:
+        targets = query_scope_clients(api, "linux", [label], [])
+    validate_fleet(api, case_root=case_root or CASE_ROOT, investigation_id=args.investigation_id,
+                   clients=targets, specs=request.expected_specs, include_labels=[label])
+    digest = sha256_json([authority, label.casefold(), sorted(item["client_id"] for item in targets)])
+    if getattr(args, "linux_scope_sha256", digest) != digest:
+        raise RuntimeError("Live Linux roster or server changed after preflight. Check scope again.")
+    validate_inventory(api, request.expected_specs)
+    args.linux_scope_sha256 = digest
+    return {"linux_live_label": label, "linux_scope_sha256": digest, "linux_authority": authority}
+
+
 def baseline_metadata_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    roster = baseline_roster_ids(snapshot)
     return {
-        "baseline_scope_available": True,
+        "baseline_scope_available": roster is not None,
         "baseline_scope_captured_at": str(snapshot.get("captured_at") or ""),
         "baseline_scope_reason": str(snapshot.get("capture_reason") or ""),
-        "baseline_target_count": int(snapshot.get("target_count") or 0),
+        "baseline_target_count": len(roster) if roster is not None else None,
+        "baseline_recorded_target_count": recorded_target_count(snapshot.get("target_count")),
         "baseline_targets_file": str(snapshot.get("baseline_targets_file") or ""),
         "baseline_target_scope_mode": str(snapshot.get("target_scope_mode") or ""),
         "baseline_server_target_os": str(snapshot.get("server_target_os") or ""),
@@ -1857,25 +2157,26 @@ def baseline_metadata_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def load_baseline_snapshot(saved_state: dict[str, Any] | None, investigation_id: str, hunt_id: str) -> dict[str, Any] | None:
-    candidate_paths: list[Path] = []
-    if saved_state:
-        target_path = str(saved_state.get("baseline_targets_file") or "").strip()
-        if target_path:
-            candidate_paths.append(Path(target_path).expanduser())
-    candidate_paths.append(baseline_targets_path(investigation_id, hunt_id))
-    seen_paths: set[str] = set()
-    for path in candidate_paths:
-        path_key = str(path)
-        if path_key in seen_paths:
+def read_scoped_baseline(state: dict[str, Any] | None, canonical: Path, investigation_id: str, hunt_id: str) -> dict[str, Any] | None:
+    saved = str((state or {}).get("baseline_targets_file") or "").strip()
+    paths = [Path(saved).expanduser(), canonical] if saved else [canonical]
+    for path in dict.fromkeys(paths):
+        if not path.is_file():
             continue
-        seen_paths.add(path_key)
-        if path.exists() and not path.is_dir():
-            snapshot = read_json(path)
-            if isinstance(snapshot, dict):
-                snapshot.setdefault("baseline_targets_file", str(path))
-                return snapshot
+        snapshot = read_json(path)
+        if not isinstance(snapshot, dict) or not baseline_scope_matches(snapshot, hunt_id, investigation_id):
+            continue
+        local = path.resolve() == (canonical.parent.resolve() / canonical.name)
+        if not local and (snapshot.get("hunt_id"), snapshot.get("investigation_id")) != (hunt_id, investigation_id):
+            continue
+        # Count-only snapshots still have diagnostic value. Membership is validated
+        # independently by baseline_roster_ids before it can supply a denominator.
+        return {**snapshot, "baseline_targets_file": str(path)}
     return None
+
+
+def load_baseline_snapshot(saved_state: dict[str, Any] | None, investigation_id: str, hunt_id: str) -> dict[str, Any] | None:
+    return read_scoped_baseline(saved_state, baseline_targets_path(investigation_id, hunt_id), investigation_id, hunt_id)
 
 
 def capture_baseline_snapshot(
@@ -1887,9 +2188,12 @@ def capture_baseline_snapshot(
     exclude_labels: list[str],
     *,
     capture_reason: str,
+    targets: list[dict[str, Any]] | None = None,
+    case_root: Path | None = None,
 ) -> dict[str, Any]:
     scope = resolve_hunt_target_scope(target_os, include_labels, exclude_labels)
-    targets = query_scope_clients(api, target_os, include_labels, exclude_labels)
+    if targets is None:
+        targets = query_scope_clients(api, target_os, include_labels, exclude_labels)
     hostname_sample: list[str] = []
     seen_hostnames: set[str] = set()
     for item in targets:
@@ -1915,7 +2219,16 @@ def capture_baseline_snapshot(
         "hostname_sample": hostname_sample,
         "targets": targets,
     }
-    output_path = baseline_targets_path(investigation_id, hunt_id)
+    output_path = (case_layout.hunt_dir(case_root, investigation_id, hunt_id) / "baseline-targets.json"
+                   if case_root is not None else baseline_targets_path(investigation_id, hunt_id))
+    if output_path.exists():
+        previous = output_path.read_bytes()
+        history = output_path.parent / "baseline-history" / f"{hashlib.sha256(previous).hexdigest()}.json"
+        if history.exists():
+            if history.read_bytes() != previous:
+                raise RuntimeError("An archived baseline has a conflicting digest.")
+        else:
+            atomic_io.write_bytes_atomic(history, previous)
     write_json(output_path, snapshot)
     snapshot["baseline_targets_file"] = str(output_path)
     return snapshot
@@ -1982,50 +2295,41 @@ def started_datetime_from_hunt_summary(hunt_summary: dict[str, Any], baseline_sn
 
 
 def evaluate_hunt_readiness(hunt_summary: dict[str, Any], baseline_snapshot: dict[str, Any] | None) -> dict[str, Any]:
-    if baseline_snapshot is None:
+    baseline_metadata = baseline_metadata_from_snapshot(baseline_snapshot or {})
+    if not baseline_metadata["baseline_scope_available"]:
         return {
-            "baseline_scope_available": False,
+            **baseline_metadata,
             "baseline_scope_reason": "baseline_unavailable",
-            "baseline_scope_captured_at": "",
-            "baseline_target_count": 0,
-            "baseline_targets_file": "",
             "review_readiness": "baseline_unavailable",
             "strict_complete": False,
-            "completion_ratio": 0.0,
-            "response_ratio": 0.0,
-            "failed_ratio": 0.0,
+            "completion_ratio": None,
+            "response_ratio": None,
+            "failed_ratio": None,
             "retry_after": "",
-            "completion_reason": "No saved baseline target snapshot is available for this hunt.",
+            "completion_reason": "No complete baseline target roster is available for this hunt.",
         }
 
-    baseline_metadata = baseline_metadata_from_snapshot(baseline_snapshot)
     baseline_count = int(baseline_metadata["baseline_target_count"])
-    responded_raw = hunt_summary.get("baseline_responded_client_count")
-    if responded_raw is None:
-        responded_raw = hunt_summary.get("responded_client_count")
-    if responded_raw is None:
-        responded_raw = hunt_summary.get("client_count")
-    responded_count = int(responded_raw or 0)
-    completed_raw = hunt_summary.get("baseline_completed_client_count")
-    if completed_raw is None:
-        completed_raw = hunt_summary.get("completed_client_count")
-    if completed_raw is None:
-        completed_raw = hunt_summary.get("success_terminal_client_count")
-    if completed_raw is None:
-        completed_raw = hunt_summary.get("terminal_client_count")
-    completed_count = int(completed_raw or 0)
-    terminal_raw = hunt_summary.get("baseline_terminal_client_count")
-    if terminal_raw is None:
-        terminal_raw = hunt_summary.get("terminal_client_count")
-    terminal_count = int(terminal_raw or 0)
-    failed_raw = hunt_summary.get("baseline_failed_client_count")
-    if failed_raw is None:
-        failed_raw = hunt_summary.get("failed_client_count")
-    failed_count = int(failed_raw or 0)
-    responded_count = min(max(responded_count, 0), baseline_count) if baseline_count > 0 else max(responded_count, 0)
-    completed_count = min(max(completed_count, 0), baseline_count) if baseline_count > 0 else max(completed_count, 0)
-    terminal_count = min(max(terminal_count, 0), baseline_count) if baseline_count > 0 else max(terminal_count, 0)
-    failed_count = min(max(failed_count, 0), baseline_count) if baseline_count > 0 else max(failed_count, 0)
+    # Legacy summaries may count every responder, including clients outside this roster.
+    scoped_keys = (
+        "baseline_responded_client_count", "baseline_completed_client_count",
+        "baseline_terminal_client_count", "baseline_failed_client_count",
+    )
+    counts = [recorded_target_count(hunt_summary.get(key)) for key in scoped_keys]
+    if baseline_count and any(count is None or count > baseline_count for count in counts):
+        return {
+            **baseline_metadata,
+            "review_readiness": "baseline_execution_unavailable",
+            "strict_complete": False,
+            "completion_ratio": None,
+            "response_ratio": None,
+            "failed_ratio": None,
+            "retry_after": "",
+            "completion_reason": "The saved flow counts do not identify execution within this target roster.",
+        }
+    responded_count, completed_count, terminal_count, failed_count = (
+        count or 0 for count in counts
+    )
     started_at = started_datetime_from_hunt_summary(hunt_summary, baseline_snapshot)
     now = datetime.now(timezone.utc)
     age_hours = (now - started_at).total_seconds() / 3600 if started_at is not None else None
@@ -2038,9 +2342,9 @@ def evaluate_hunt_readiness(hunt_summary: dict[str, Any], baseline_snapshot: dic
             **baseline_metadata,
             "review_readiness": "stalled_or_needs_operator_attention",
             "strict_complete": False,
-            "completion_ratio": 0.0,
-            "response_ratio": 0.0,
-            "failed_ratio": 0.0,
+            "completion_ratio": None,
+            "response_ratio": None,
+            "failed_ratio": None,
             "retry_after": "",
             "completion_reason": "Baseline target scope captured zero eligible clients for this hunt.",
             "baseline_age_hours": age_hours,
@@ -2301,6 +2605,22 @@ def candidate_rank(item: dict[str, Any]) -> tuple[int, int, int, int, int]:
     )
 
 
+def hydrate_candidate_hunt(api: Any, row: dict[str, Any]) -> dict[str, Any]:
+    """Resolve ambiguous bulk metadata without permitting inferred defaults."""
+    hunt_id = str(row.get("hunt_id") or "").strip()
+    if not hunt_id:
+        raise RuntimeError("Cannot verify a hunt with no hunt id")
+    full_row = query_single_hunt(api, hunt_id)
+    if not isinstance(full_row, dict) or str(full_row.get("hunt_id") or "") != hunt_id:
+        raise RuntimeError(f"Cannot verify exact metadata for hunt {hunt_id}")
+    full_start = full_row.get("start_request")
+    if not isinstance(full_start, dict) or not isinstance(full_start.get("specs"), list):
+        raise RuntimeError(f"Cannot verify requested specs for hunt {hunt_id}")
+    if not full_start["specs"]:
+        raise RuntimeError(f"Cannot verify empty requested specs for hunt {hunt_id}")
+    return {**row, **full_row}
+
+
 def find_matching_hunts(
     api: Any,
     investigation_id: str,
@@ -2311,6 +2631,7 @@ def find_matching_hunts(
     exclude_labels: list[str],
     group: str = "",
     mismatch_sink: list[dict[str, Any]] | None = None,
+    inventory: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     expected_signature = request_signature(request, target_os, include_labels, exclude_labels)
     expected_identity = hunt_run_identity(
@@ -2323,10 +2644,41 @@ def find_matching_hunts(
     expected_scope = resolve_hunt_target_scope(target_os, include_labels, exclude_labels)
     matches: list[dict[str, Any]] = []
 
-    for row in query_hunts(api):
+    for row in query_hunts(api) if inventory is None else inventory:
         actual_specs = hunt_requested_specs(row)
+        if not actual_specs:
+            # Without an artifact identity the bulk row cannot be ruled out as
+            # an exact match. Resolve it rather than silently creating a duplicate.
+            row = hydrate_candidate_hunt(api, row)
+            actual_specs = hunt_requested_specs(row)
+            if not actual_specs:
+                raise RuntimeError(f"Cannot verify artifact identity for hunt {row.get('hunt_id')}")
         if not artifact_subset_match(actual_specs, request.expected_specs):
             continue
+        # Bulk hunts() can omit specs even when the individual hunt retains
+        # them. Never infer default parameters from that abbreviated view: it
+        # can cause either a duplicate creation or an unsafe reuse.
+        start_request = row.get("start_request")
+        raw_specs = start_request.get("specs") if isinstance(start_request, dict) else None
+        if (
+            not isinstance(raw_specs, list)
+            or not raw_specs
+            or (
+                any(expected.env for expected in request.expected_specs)
+                and any(not actual.env for actual in actual_specs)
+            )
+        ):
+            hunt_id = str(row.get("hunt_id") or "")
+            row = hydrate_candidate_hunt(api, row)
+            actual_specs = hunt_requested_specs(row)
+            if not artifact_subset_match(actual_specs, request.expected_specs):
+                raise RuntimeError(f"Artifact identity changed while verifying hunt {hunt_id}")
+        for expected in request.expected_specs:
+            if sum(
+                bool(artifact_spec_names(actual).intersection(artifact_spec_names(expected)))
+                for actual in actual_specs
+            ) > 1:
+                raise RuntimeError(f"Cannot verify duplicate requested artifact specs for hunt {row.get('hunt_id')}")
         actual_scope = hunt_target_scope(row)
         actual_identity = run_identity.build_run_identity(
             source_mode="velociraptor-hunt",
@@ -2532,6 +2884,8 @@ def create_hunt(
     exclude_labels: list[str],
     hunt_tags: list[str],
     start_paused: bool,
+    *,
+    journal=None,
 ) -> dict[str, Any]:
     from vraptor.results import require_remote_mutation
     require_remote_mutation("create_hunt")
@@ -2539,16 +2893,11 @@ def create_hunt(
     signature = request_signature(request, target_os, include_labels, exclude_labels)
     description = build_hunt_description(investigation_id, target_name, signature, scope.requested_os)
     artifacts = unique_ordered([spec.artifact for spec in request.expected_specs])
+    if FILTERED_AUTORUNS_ARTIFACT in artifacts:
+        preflight = collection.preflight_artifact_availability(api, request)
+        collection.raise_for_missing_server_artifacts(preflight)
     specs_json = canonical_json([collection.spec_to_request_dict(spec) for spec in request.expected_specs])
-    tags_json = canonical_json(
-        combined_hunt_tags(
-            investigation_id,
-            target_name,
-            signature,
-            hunt_tags,
-            scope.requested_os,
-        )
-    )
+    tags = combined_hunt_tags(investigation_id, target_name, signature, hunt_tags, scope.requested_os)
     # On current Velociraptor builds, native hunt creation is more reliable
     # when the hunt is created paused first and started in a second step.
     effective_start_paused = True
@@ -2557,15 +2906,20 @@ def create_hunt(
         "ArtifactsJson": canonical_json(artifacts),
         "SpecsJson": specs_json,
         "Description": description,
-        "TagsJson": tags_json,
     }
     if scope.server_os:
-        query_env["TargetOS"] = scope.server_os
+        query_env["TargetOS"] = "darwin" if scope.server_os == "macos" else scope.server_os
     if scope.include_labels:
         query_env["IncludeLabelsJson"] = canonical_json(list(scope.include_labels))
     if scope.exclude_labels:
         query_env["ExcludeLabelsJson"] = canonical_json(list(scope.exclude_labels))
 
+    marker = None
+    if journal:
+        from vraptor.hunt.activation import creation_identity
+        marker = journal.before(api, "create", creation_identity(request, scope))
+        tags.append(marker)
+    query_env["TagsJson"] = canonical_json(tags)
     rows = api.query(
         build_create_hunt_vql(scope),
         query_env,
@@ -2585,7 +2939,11 @@ def create_hunt(
     if not hunt_id:
         # Some Velociraptor builds create the hunt successfully but return an
         # empty scope row instead of surfacing HuntId directly from hunt().
-        created_row = find_hunt_by_description(api, description)
+        if marker:
+            tagged = journal.match_tag(api, marker)
+            created_row = {"hunt_id": next(iter(tagged))} if len(tagged) == 1 else None
+        else:
+            created_row = find_hunt_by_description(api, description)
         if created_row is not None:
             hunt_id = str(created_row.get("hunt_id") or "")
     if not hunt_id:
@@ -2638,6 +2996,11 @@ def persist_state(
         "expected_spec_arguments": collection.serialize_specs(request.expected_specs),
         **payload,
     }
+    if "host_execution" in payload:
+        # A status refresh replaces the old scoped counters when the roster is lost.
+        for key in existing_state or {}:
+            if key.startswith("baseline_") and key.endswith("_client_count") and key not in payload:
+                state.pop(key, None)
     state_path = hunt_state_path(investigation_id, hunt_id)
     state["state_file"] = str(state_path)
     current_path = current_profile_path(investigation_id, profile, target_os=target_os)
@@ -2756,7 +3119,7 @@ def load_saved_state(
     if artifact:
         selected_label = select_profile_artifact(profile, artifact)
         candidate_keys.append(f"{profile}--{selected_label}")
-        if len(profile_artifact_labels(profile)) == 1:
+        if profile_artifact_labels(profile) == [selected_label]:
             candidate_keys.append(profile)
     else:
         candidate_keys.append(profile)
@@ -3106,11 +3469,76 @@ def download_action_payload(manifest: dict[str, Any]) -> dict[str, Any]:
 def review_action_payload(manifest: dict[str, Any]) -> dict[str, Any]:
     return {
         "reviewed_after_action": True,
+        "server_hunt_stats": manifest.get("server_hunt_stats", {}),
         "review_manifest_file": manifest["manifest_file"],
         "reviewed_files": manifest["reviewed_files"],
         "latest_review_manifest_file": manifest["manifest_file"],
         "latest_reviewed_files": manifest["reviewed_files"],
     }
+
+
+def has_contradictory_flow_observation(record: dict[str, Any] | None) -> bool:
+    if not isinstance(record, dict):
+        return False
+    for field in (
+        "flow_count", "client_count", "completed_client_count", "open_client_count",
+        "failed_client_count", "unknown_client_count", "terminal_client_count",
+        "responded_client_count", "success_terminal_client_count", "flow_rows_missing_client_id",
+        "reported_result_row_count",
+    ):
+        if field in record and (type(record[field]) is not int or record[field] != 0):
+            return True
+    for field in ("flows", "flows_sample"):
+        if field in record and record[field] != []:
+            return True
+    if "flow_states" in record and record["flow_states"] != {}:
+        return True
+    execution = record.get("host_execution")
+    if "host_execution" in record and not isinstance(execution, dict):
+        return True
+    if isinstance(execution, dict):
+        for field in (
+            "responded_count", "completed_count", "failed_count", "terminal_count",
+            "open_count", "unknown_count", "observed_client_count", "unidentified_flow_count",
+        ):
+            if field in execution and (type(execution[field]) is not int or execution[field] != 0):
+                return True
+        diagnostics = execution.get("flow_diagnostics")
+        if "flow_diagnostics" in execution and (
+            not isinstance(diagnostics, dict)
+            or type(diagnostics.get("count")) is not int
+            or diagnostics["count"] != 0
+            or diagnostics.get("sample") != []
+        ):
+            return True
+    return False
+
+
+def unstarted_hunt_with_zero_counters(row: dict[str, Any] | None, hunt_id: str) -> bool:
+    """Recognize only a paused, never-started hunt with explicit zero counters."""
+    if not isinstance(row, dict) or row.get("hunt_id") != hunt_id:
+        return False
+    if normalize_hunt_state(row.get("state")) != "PAUSED":
+        return False
+    if type(row.get("start_time")) is not int or row["start_time"] != 0:
+        return False
+    if type(row.get("create_time")) is not int or row["create_time"] <= 0:
+        return False
+    if not isinstance(row.get("start_request"), dict) or not row.get("artifacts") or not row.get("artifact_sources"):
+        return False
+    stats = row.get("stats")
+    if not isinstance(stats, dict):
+        return False
+    zero_fields = (
+        "total_clients_scheduled", "total_finished_clients", "total_clients_with_results",
+        "total_clients_without_results", "total_clients_with_errors", "total_collected_rows",
+        "total_uploaded_bytes", "last_client_table_scan",
+    )
+    if any(type(stats.get(field)) is not int or stats[field] != 0 for field in zero_fields):
+        return False
+    if stats.get("stopped") is not False:
+        return False
+    return not has_contradictory_flow_observation(row)
 
 
 def refresh_hunt_status(
@@ -3120,6 +3548,8 @@ def refresh_hunt_status(
     baseline_snapshot: dict[str, Any] | None = None,
     hunt_row: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if baseline_snapshot and not baseline_scope_matches(baseline_snapshot, hunt_id):
+        raise ValueError("Supplied baseline belongs to a different hunt.")
     if hunt_row is not None:
         if str(hunt_row.get("hunt_id") or hunt_row.get("HuntId") or "") != hunt_id:
             raise ValueError("Supplied hunt metadata belongs to a different hunt.")
@@ -3129,14 +3559,54 @@ def refresh_hunt_status(
     if hunt_row is None:
         raise RuntimeError(f"Hunt {hunt_id} was not found.")
     summary = hunt_summary_from_row(hunt_row)
-    flows = query_hunt_flows(api, hunt_id)
+    inferred_empty_index = False
+    try:
+        flows = query_hunt_flows(api, hunt_id)
+    except HuntFlowsNotFoundError:
+        # Do not turn a missing index into a general absence claim. Re-read the
+        # exact hunt and accept only a stable, never-started paused hunt whose
+        # explicit counters show no activity. All other errors remain fatal.
+        if (
+            not unstarted_hunt_with_zero_counters(hunt_row, hunt_id)
+            or has_contradictory_flow_observation(baseline_snapshot)
+        ):
+            raise
+        confirmed = query_single_hunt(api, hunt_id)
+        rechecked = query_single_hunt(api, hunt_id)
+        stable_fields = (
+            "hunt_id", "state", "create_time", "start_time", "hunt_description",
+            "creator", "condition", "artifacts", "artifact_sources", "start_request", "stats",
+        )
+        if (
+            not unstarted_hunt_with_zero_counters(confirmed, hunt_id)
+            or not unstarted_hunt_with_zero_counters(rechecked, hunt_id)
+            or any(
+                hunt_row.get(field) != confirmed.get(field)
+                or confirmed.get(field) != rechecked.get(field)
+                for field in stable_fields
+            )
+        ):
+            raise
+        flows = []
+        inferred_empty_index = True
+    roster = baseline_roster_ids(baseline_snapshot)
     summary.update(
         summary_from_hunt_flows(
             flows,
-            baseline_client_ids=baseline_client_ids(baseline_snapshot) if baseline_snapshot is not None else None,
+            baseline_client_ids=roster,
         )
     )
+    if roster is None:
+        recorded = recorded_target_count((baseline_snapshot or {}).get("target_count"))
+        if recorded is not None:
+            summary["host_execution"]["recorded_target_count"] = recorded
+    if execution := summary.get("host_execution"):
+        execution["observed_at"] = now_utc()
+        if roster is not None:
+            execution["baseline_captured_at"] = (baseline_snapshot or {}).get("captured_at") or ""
     summary["flows_sample"] = flows[:20]
+    if inferred_empty_index:
+        summary["flow_inventory_status"] = "missing_index_unstarted_zero_counters"
     summary["is_open"] = summary["state"] in OPEN_HUNT_STATES
     summary["is_paused"] = summary["state"] in PAUSED_HUNT_STATES
     return summary
@@ -3275,6 +3745,7 @@ def command_profiles() -> dict[str, Any]:
                 "requested_artifacts": request.requested_artifacts,
                 "expected_spec_arguments": collection.serialize_specs(request.expected_specs),
                 "requires_explicit_artifact_selection": len(request.expected_specs) != 1,
+                **({"artifact_choices": list(config["artifact_choices"])} if "artifact_choices" in config else {}),
             }
         )
     return {"profiles": profiles}
@@ -3314,6 +3785,8 @@ def command_lookup(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_check(args: argparse.Namespace) -> dict[str, Any]:
+    from vraptor.hunt.overlap import review_evidence_overlap
+
     request = build_request_from_args(args)
     target_name = target_name_from_args(args, request)
     target_os = normalize_target_os(args.os)
@@ -3329,6 +3802,10 @@ def command_check(args: argparse.Namespace) -> dict[str, Any]:
     near_match_mismatches: list[dict[str, Any]] = []
 
     with collection.VeloApiClient(args.api_client_path, org_id=args.org_id) as api:
+        # Unlabelled discovery of an existing hunt remains read-only.
+        live_scope = (linux_live_binding(api, args, requested_scope, request)
+                      if getattr(args, "linux_live_label", None) else {})
+        inventory = query_hunts(api)
         matches = find_matching_hunts(
             api,
             args.investigation_id,
@@ -3339,10 +3816,26 @@ def command_check(args: argparse.Namespace) -> dict[str, Any]:
             exclude_labels,
             str(getattr(args, "group", "") or ""),
             mismatch_sink=near_match_mismatches,
+            inventory=inventory,
         )
+        overlap = review_evidence_overlap(api, inventory, args.investigation_id, request.expected_specs, requested_scope)
         selection = hunt_selection_decision(matches)
         best_match = selection["selected_candidate"]
-        best_status = refresh_hunt_status(api, str(best_match["hunt_id"])) if best_match else None
+        activation_info = {}
+        if getattr(args, "activate_paused", False) and best_match:
+            from vraptor.hunt import activation
+            hunt_id = str(best_match["hunt_id"])
+            try:
+                current = activation.recheck(api, args.investigation_id, hunt_id, activation.binding(best_match))
+                best_status = refresh_hunt_status(api, hunt_id, hunt_row=current)
+                activation_info = {
+                    "activation_authority": collection.submission_authority(api),
+                    "activation_binding": activation.binding(current),
+                }
+            except (ValueError, RuntimeError):
+                best_status = None
+        else:
+            best_status = refresh_hunt_status(api, str(best_match["hunt_id"])) if best_match else None
 
     best_classification = str((best_match or {}).get("reuse_classification") or "no_exact_match")
     reuse_decision = str(selection["selection_decision"])
@@ -3351,10 +3844,12 @@ def command_check(args: argparse.Namespace) -> dict[str, Any]:
 
     payload = {
         "action": "checked_existing_hunts",
+        **live_scope,
         "discovery_scope": "all_server_hunts_containing_requested_artifacts",
         "discovery_count": selection["discovery_count"],
         "candidate_classification_counts": selection["candidate_classification_counts"],
         "matching_hunt_count": len(matches),
+        "evidence_overlap": overlap,
         "matching_hunts": matches[:10],
         "best_match": best_output,
         "best_match_can_activate": bool(
@@ -3382,6 +3877,15 @@ def command_check(args: argparse.Namespace) -> dict[str, Any]:
         "target_name": target_name,
         "group": str(getattr(args, "group", "") or ""),
     }
+    if getattr(args, "activate_paused", False):
+        payload["activation_candidate_count"] = len(selection["reusable_exact_candidates"])
+        if best_output and best_output.get("reuse_allowed"):
+            payload.update(activation_info)
+    if overlap["comparisons"]:
+        count = len(overlap["comparisons"]) + overlap["omitted_comparison_count"]
+        payload["human_summary"] += (
+            f" Review {count} current-case artifact comparison(s) in evidence_overlap before scheduling."
+        )
     if best_output is None:
         payload["best_match"] = None
         payload["best_match_can_activate"] = False
@@ -3395,6 +3899,12 @@ def command_check(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_ensure(args: argparse.Namespace) -> dict[str, Any]:
+    from vraptor.hunt import activation
+    activation.reject_conflicts(args)
+    if args.activate_paused:
+        from vraptor.results import require_remote_mutation
+        require_remote_mutation("start_hunt")
+    journal = getattr(args, "submission", None)
     request = build_request_from_args(args)
     target_name = target_name_from_args(args, request)
     target_os = normalize_target_os(args.os)
@@ -3413,6 +3923,9 @@ def command_ensure(args: argparse.Namespace) -> dict[str, Any]:
     near_match_mismatches: list[dict[str, Any]] = []
 
     with collection.VeloApiClient(args.api_client_path, org_id=args.org_id) as api:
+        live_scope = linux_live_binding(api, args, requested_scope, request)
+        if live_scope:
+            hunt_tags.append(LINUX_LIVE_TAG)
         matches = find_matching_hunts(
             api,
             args.investigation_id,
@@ -3427,6 +3940,20 @@ def command_ensure(args: argparse.Namespace) -> dict[str, Any]:
         selection = hunt_selection_decision(matches)
         exact_matches = list(selection["exact_compatible_candidates"])
         reusable_matches = list(selection["reusable_exact_candidates"])
+        if activate_paused:
+            if len(reusable_matches) != 1 or requested_scope.mode == "unscoped":
+                return activation.blocked("Exactly one scoped, reusable current-case hunt is required.")
+            selected = reusable_matches[0]
+            if selected["state"] not in PAUSED_HUNT_STATES | OPEN_HUNT_STATES:
+                return activation.blocked("Only PAUSED or RUNNING hunts may be selected.")
+            if not getattr(args, "activation_binding", "") and selected["hunt_spec_count"] != len(request.expected_specs):
+                return activation.blocked("A subset cannot activate the entire hunt. Use hunt resume with the exact ID.")
+            expected_binding = getattr(args, "activation_binding", None) or activation.binding(selected)
+            if activation.binding(selected) != expected_binding:
+                return activation.blocked("Hunt identity changed after group preflight.")
+        expected_id = getattr(args, "preflight_hunt_id", "")
+        if expected_id and (not reusable_matches or reusable_matches[0]["hunt_id"] != expected_id):
+            return activation.blocked("The preflighted hunt is no longer reusable.")
         if (
             selection["selection_decision"] == "template_authorization_required"
             and not authorize_template_create
@@ -3490,8 +4017,11 @@ def command_ensure(args: argparse.Namespace) -> dict[str, Any]:
                 exclude_labels,
                 hunt_tags,
                 args.start_paused,
+                journal=journal,
             )
             hunt_id = created["hunt_id"]
+            if journal:
+                journal.returned(hunt_id)
             action = (
                 "forced_new_hunt"
                 if args.force_run
@@ -3499,9 +4029,29 @@ def command_ensure(args: argparse.Namespace) -> dict[str, Any]:
             )
             created_paused_for_validation = bool(created.get("created_paused_for_validation"))
 
-        hunt_status = refresh_hunt_status(api, hunt_id)
+        if journal and not reused_existing:
+            current = query_single_hunt(api, hunt_id)
+            activation.validate_creation(current, args.investigation_id, journal.record["requests"][-1])
+            hunt_status = refresh_hunt_status(api, hunt_id, hunt_row=current)
+        else:
+            hunt_status = refresh_hunt_status(api, hunt_id)
         raise_for_hunt_validation_errors(hunt_status, request)
         raise_for_hunt_scope_validation_errors(hunt_status, requested_scope)
+        if activate_paused:
+            authority = collection.submission_authority(api)
+            if (authority != getattr(args, "activation_authority", authority)
+                    or authority["org_id"] != collection.resolve_org_id(args.org_id)):
+                return activation.blocked("Server or organization changed after group preflight.")
+            if journal and journal.record.setdefault("authority", authority) != authority:
+                return activation.blocked("Server or organization changed during group submission.")
+            if activation.binding(hunt_status) != expected_binding:
+                return activation.blocked("Server request changed between selection and readback.")
+            if hunt_status["state"] not in PAUSED_HUNT_STATES | OPEN_HUNT_STATES:
+                return activation.blocked("Hunt state changed between selection and readback.")
+            try:
+                activation.recheck(api, args.investigation_id, hunt_id, expected_binding)
+            except (ValueError, RuntimeError):
+                return activation.blocked("The saved request and target could not be verified.")
         activated_paused_hunt = False
         baseline_action = action
         if reused_existing and activate_paused and hunt_status["state"] in PAUSED_HUNT_STATES:
@@ -3515,19 +4065,45 @@ def command_ensure(args: argparse.Namespace) -> dict[str, Any]:
             exclude_labels,
             action=baseline_action,
         )
-        if reused_existing and activate_paused and hunt_status["state"] in PAUSED_HUNT_STATES:
-            start_hunt(api, hunt_id)
-            hunt_status = refresh_hunt_status(api, hunt_id)
-            action = "activated_paused_hunt"
-            activated_paused_hunt = True
-        if action in {"created_new_hunt", "forced_new_hunt"} and created_paused_for_validation and not args.start_paused:
-            start_hunt(api, hunt_id)
-            hunt_status = refresh_hunt_status(api, hunt_id)
+        should_start = baseline_action == "activated_paused_hunt" or (
+            created_paused_for_validation and not args.start_paused
+        )
+        if should_start:
+            approved = expected_binding if activate_paused else activation.binding(hunt_status)
+            if activate_paused:
+                try:
+                    current = activation.recheck(api, args.investigation_id, hunt_id, approved)
+                except (ValueError, RuntimeError):
+                    return activation.blocked("The approved request or scope changed before activation.")
+            else:
+                current = query_single_hunt(api, hunt_id)
+                if not current or activation.binding(current) != approved:
+                    raise RuntimeError(f"New hunt {hunt_id} changed during activation.")
+                if journal:
+                    activation.validate_creation(current, args.investigation_id, journal.record["requests"][-1])
+            if normalize_hunt_state(current["state"]) == "PAUSED":
+                linux_live_binding(api, args, hunt_target_scope(current),
+                                   resolve_request_from_hunt_row(current), row=current)
+                if activate_paused and authority != collection.submission_authority(api):
+                    return activation.blocked("Server or organization changed before activation.")
+                if journal:
+                    journal.before(api, "activate", approved, hunt_id, binding_sha256=approved)
+                start_hunt(api, hunt_id)
+                if journal:
+                    journal.returned(hunt_id)
+                if activate_paused:
+                    action = "activated_paused_hunt"
+                    activated_paused_hunt = True
         hunt_status = refresh_hunt_status(api, hunt_id, baseline_snapshot=baseline_snapshot)
+        if should_start and (hunt_status["state"] != "RUNNING" or activation.binding(hunt_status) != approved):
+            raise RuntimeError(f"Cannot verify activation of {hunt_id}")
+        if journal and journal.record["requests"]:
+            journal.observed(api, hunt_id, hunt_status["state"])
         readiness_payload = baseline_and_readiness_payload(hunt_status, baseline_snapshot)
 
     payload = {
         "action": action,
+        **live_scope,
         "hunt_id": hunt_status["hunt_id"],
         "hunt_description": hunt_status["hunt_description"],
         "discovery_scope": "all_server_hunts_containing_requested_artifacts",
@@ -3676,6 +4252,7 @@ def slim_stop_output(state: dict[str, Any]) -> dict[str, Any]:
         "terminal_client_count",
         "completed_client_count",
         "failed_client_count",
+        "host_execution",
         "state_file",
         "saved_state_updated",
     )
@@ -3859,6 +4436,7 @@ def command_review_results(args: argparse.Namespace) -> dict[str, Any]:
             timeout=args.timeout,
             policy_snapshot=resolved_policy,
             stack_id=getattr(args, "stack_id", None),
+            server_hunt_stats=native_hunt_stats(hunt_row),
         )
 
     payload = {
@@ -4071,6 +4649,12 @@ def add_hunt_scope_args(
         ),
     )
     parser.add_argument(
+        "--linux-live-label", action="append", metavar="NAME",
+        help=("Target one controlled label whose current and future members are verified live Linux "
+              "clients only. Required to schedule Linux.Sysinternals.Autoruns. Implies --target linux. "
+              "Velociraptor enforces label membership alone."),
+    )
+    parser.add_argument(
         "--label",
         action="append",
         default=[],
@@ -4174,6 +4758,7 @@ def parse_args(
     subparsers.add_parser("profiles", help="List the built-in hunt profiles")
 
     lookup_cmd = subparsers.add_parser("lookup", help="List hunts that contain one or more requested artifacts")
+    status_view.add_arguments(lookup_cmd)
     lookup_cmd.add_argument("--engagement-id", "--investigation-id", "--id", dest="investigation_id", help="Case namespace. Defaults to --server-profile.")
     add_case_root_arg(lookup_cmd)
     add_target_arg(lookup_cmd, expose=expose_target)
@@ -4201,7 +4786,7 @@ def parse_args(
     ensure_cmd.add_argument(
         "--activate-paused",
         action="store_true",
-        help="When the best matching hunt is paused, start it instead of only reusing it as-is.",
+        help="Reuse only one unambiguous scoped hunt, activating it if paused. Never create.",
     )
     ensure_cmd.add_argument(
         "--authorize-template-create",
@@ -4223,6 +4808,7 @@ def parse_args(
     )
 
     status_cmd = subparsers.add_parser("status", help="Refresh status for a saved or explicit hunt")
+    status_view.add_arguments(status_cmd)
     status_cmd.add_argument("--engagement-id", "--investigation-id", "--id", dest="investigation_id", help="Case namespace. Defaults to --server-profile.")
     add_case_root_arg(status_cmd)
     add_target_arg(status_cmd, expose=expose_target)
@@ -4440,12 +5026,22 @@ def parse_args(
     search_cmd.add_argument("--limit", type=int, default=500, help="Maximum number of matching rows to return.")
 
     args = parser.parse_args(argv)
+    if args.command in {"lookup", "status"}:
+        status_view.validate_options(parser, args)
     if forced_target:
         args.target = forced_target
         args.os = forced_target
     else:
         args.target = normalize_target_os(getattr(args, "target", ""))
         args.os = normalize_target_os(getattr(args, "os", "") or args.target)
+    if labels := getattr(args, "linux_live_label", None):
+        if (len(labels) != 1 or not labels[0].strip() or labels[0] != labels[0].strip()
+                or args.os not in {"", "linux"} or args.profile or args.include_label
+                or args.label or args.host_label or args.exclude_label or args.exclude_host_label):
+            parser.error("--linux-live-label requires one Linux label without other scope selectors or Windows profiles.")
+        args.linux_live_label = labels[0]
+        args.include_label = labels
+        args.target = args.os = "linux"
     return finalize_args(args) if finalize else args
 
 
@@ -4476,7 +5072,12 @@ def main(
         elif args.command == "check":
             payload = command_check(args)
         elif args.command == "ensure":
-            payload = command_ensure(args)
+            from vraptor.hunt import activation
+            from vraptor.hunt.submission import Submission
+            submission = Submission(CASE_ROOT, investigation_id, CURRENT_HUNT_GROUP)
+            args.submission = submission
+            payload = submission.run(args.api_client_path, args.org_id,
+                                     lambda journal: activation.guarded(args, journal, lambda: command_ensure(args)))
         elif args.command == "status":
             payload = command_status(args)
         elif args.command == "stop":
@@ -4489,9 +5090,14 @@ def main(
             payload = command_review_results(args)
         else:
             payload = command_search(args)
+        if getattr(args, "view", None) == "summary":
+            payload = status_view.project(payload, args)
         payload.update(operation_log.correlation_metadata())
-        print(json.dumps(payload, indent=2, sort_keys=False))
-        return 0
+        if getattr(args, "status_format", None) == "text":
+            print(status_view.render(payload))
+        else:
+            print(json.dumps(payload, indent=2, sort_keys=False))
+        return 2 if args.command == "ensure" and payload.get("status") == "incomplete" else 0
     except (RuntimeError, ValueError, OSError, collection.grpc.RpcError) as exc:
         operation_log.record_exception(exc, stage="native_hunt")
         print(str(exc), file=sys.stderr)

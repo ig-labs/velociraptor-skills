@@ -10,6 +10,14 @@ The standalone `utils/run_analyst_agent.py` launcher uses the same lifecycle.
 Direct embedded Python use of the agent runner must provide an operation logger;
 it does not implicitly create user log files.
 
+`vraptor investigate` commands bind the command's operation to the case log of
+the engagement their parsed arguments select; without `--id` that is the
+engagement `--server-profile` names, which also owns the run. `investigate act`
+records the run ID as `scope_id` with `scope: investigation`. A failure or
+interruption before the engagement is known uses the user-level log, or keeps no
+record when that cannot be written; it never uses a case folder guessed from raw
+arguments. An in-process caller without an operation opens one per action.
+
 Case-bound commands automatically append a separate
 `<case-root>/<id>/logs/token-usage.jsonl` file. Non-case commands use
 `${XDG_STATE_HOME:-~/.local/state}/vraptor/logs/token-usage.jsonl`. Exact checkpoint
@@ -29,7 +37,7 @@ remain free of logging side effects.
 Separate commands retain separate operation IDs and summaries in the shared file.
 
 The records include UTC timestamp, operation ID, PID, command, invocation ID,
-task/request ID, attempt number, provider/model/protocol, stage, status, duration,
+task/request ID, attempt number, provider/model/protocol, stage, route, status, duration,
 and `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`.
 Prompts, model responses, credentials and raw evidence are excluded. The counts
 come from provider usage metadata; local prompt/output token estimates are not
@@ -38,10 +46,13 @@ included. Cached input is a breakdown of input, not an extra amount to add to
 
 `usage_status` distinguishes `reported`, `partial` and `unavailable` usage.
 Explicit provider-reported zero remains zero; unavailable token fields are
-`null`. Interrupted streams retain the latest known cumulative snapshot as
+`null`. A partial response may supply a total without an input/output split.
+The report retains that total and flags the operation's usage as incomplete.
+Interrupted streams retain the latest known cumulative snapshot as
 partial. Summaries contain known token totals, `reported_requests`,
 `partial_requests`, `unavailable_requests`, `attempts`, `retry_attempts`, and
-per-model `groups`. `usage_complete=false` means the totals omit unknown usage.
+per-model `groups`. The on-disk operation summary retains totals for each stage
+and route in `routing_groups`. `usage_complete=false` means the totals omit unknown usage.
 These are local observations of provider usage, not billed costs.
 If a successful response omits final usage, the result and progress log retain
 the latest streaming snapshot consistently with the ledger. When no usage was
@@ -107,6 +118,7 @@ and [Anthropic streaming](https://platform.claude.com/docs/en/build-with-claude/
 ```sh
 ./vraptor logs usage --id example-case --case-root /path/to/cases
 ./vraptor logs usage --id example-case --case-root /path/to/cases --json
+./vraptor logs usage --id example-case --case-root /path/to/cases --group-by route --group-by stage
 ./vraptor logs usage --global --json
 ```
 
@@ -115,6 +127,9 @@ the corresponding progress logs. It uses each operation summary once, or the
 request records when no summary exists. It deduplicates matching request IDs
 and can recover older completed requests absent from the ledger. It never sums
 a summary and its requests. `--ledger-only` excludes progress-log recovery.
+Use `--group-by route` or `--group-by stage` to break down request counts and
+known token totals. Supply both options for a joint breakdown. The report
+uses `unknown` for dimensions absent from retained records.
 Summary-only retained counts remain usable when detailed request rows have
 rotated out, and the report labels that coverage explicitly. Conflicting
 operations are excluded from known totals and flagged. Missing/partial usage,
@@ -245,14 +260,16 @@ raw paths, commands, signers, and model output are not added to these events.
 Publication preparation is not a successful durable checkpoint: the command's
 final outcome remains authoritative.
 
-DEBUG `api_query_timing` events report `first_batch_ms`, `consumer_pause_ms`,
-and overall duration, correlated with the existing query id. First-batch latency
-includes server work and transport/batching delay. Consumer pause measures time
-suspended at the API generator's yield, including local processing and analyst
-backpressure. These are overlapping wall-clock measurements, not server CPU
-times. Empty queries have no first-batch value. Timing summaries currently
-cover successfully exhausted streams; failed/cancelled streams retain their
-existing failure events rather than a misleading completion summary.
+DEBUG `api_query_timing` events report `api_queue_ms` before dispatch,
+`first_batch_ms`, `max_response_wait_ms`, `consumer_pause_ms` and total
+stream duration. Failed and cancelled streams carry timing fields on their
+failure event. First-batch latency covers server work and transport delay.
+An empty query has no first-batch value. Longest wait measures time spent
+waiting on the RPC response iterator, including the initial response.
+Consumer pause measures time suspended at the Python generator's yield,
+including local processing and analyst backpressure. These times can overlap.
+Correlate the query ID, timestamps, gRPC status, message sizes and backend or
+proxy logs before attributing a silent interval to the server.
 
 The review manifest and INFO `autoruns_review_timing` event separate
 `source_acquisition_seconds` from `model_execution_seconds`.
@@ -270,6 +287,47 @@ Run the focused synthetic regressions with:
 
 The VQL execution tests use the installed local Velociraptor binary and synthetic
 rows only; they skip when that binary is absent. They do not query a live case.
+
+### Bulk result reads
+
+`[api].bulk_readers` in operational TOML or `VELO_API_BULK_READERS` in the
+resolved environment accepts 1 to 8 readers. Start with the default of one.
+For a controlled pilot, record queue time, first response, longest wait,
+consumer pauses and transport failures before raising the limit one step.
+Keep model concurrency fixed during comparison. This setting is independent
+of provider throttling and prompt budgets.
+
+The client admits `hunt_results()`, `flow_results()` and `source()` streams
+across CLI processes sharing the local user, cache directory and API endpoint
+plus CA identity. It rotates waiting organizations and applies the lowest
+limit among competing clients. Metadata, status and reconciliation queries
+without a result source remain available. Close an existing bulk iterator
+before opening another on the same thread. The kernel releases its lease
+on process exit. The next reader removes abandoned tickets in
+`$XDG_CACHE_HOME/vraptor/readers` (default `~/.cache/vraptor/readers`).
+This local queue cannot coordinate different users, machines or cache roots.
+The private queue stores opaque keys, scheduling and cooldown metadata only.
+
+After a bulk transport loss or a deadline before any result rows, other bulk
+requests wait for a jittered cooldown of 2, 5, 15 or 30 seconds plus up to
+25 percent. Progress messages alone do not count as rows.
+The next ordinary bulk read tests recovery alone. Success
+restores capacity one reader at a time. A waiter has a 90-second recovery
+budget and each positive query timeout also bounds its local queue wait.
+The original wire timeout still applies after admission. A transport retry
+uses gRPC channel recovery so it does not disconnect sibling readers.
+The gate never resubmits a request. Existing read retry owners decide when
+to restart an eligible unit. Smaller-batch retries revalidate the complete
+delivered prefix and reject changed or shortened results.
+
+Only recognized, read-only queries that received no response may retry an
+organization lookup using `orgs/<id>`. A successful read establishes that
+spelling for the current connection. A mutation gets one dispatch, even
+when the error mentions a missing organization. Reconcile its native state
+before considering any further action.
+
+Run `.venv/bin/python -m pytest tests/core/test_api_admission.py`
+to test process death, outage recovery, fairness and partial reads offline.
 
 ### Optional live-analysis query deadline
 

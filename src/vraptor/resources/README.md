@@ -13,6 +13,7 @@ not generated inventory, CSV, or resolved-policy exports.
 | `model-catalog.toml` | Offline model hints for `ai setup` and analysis budgets: published context, standard-price input and output limits, Claude Code aliases, effort ladders and setup examples. Not an allowlist; loaded by `agent/model_budgets.py`. |
 | `windows-lolbins.json` | Windows LOLBin reference data used during deterministic enrichment. |
 | `windows-rmm-greyware.json` | Windows remote-management and greyware reference data used during deterministic enrichment. |
+| `artifacts/` | Reviewed optional client definitions for mapped Linux disk review. Installation is a separate authorized server operation. |
 | `autoruns/` | Read-only GoldenDB schema and VQL templates. |
 | `contracts/` | JSON contracts loaded by the runtime (DetectRaptor analysis, Linux host profile, persistence policy, detached-evidence manifest) and the host-analysis and hunting mode and ownership matrices cited by the docs and hunting skill. |
 | `golden/` | Canonical reviewed Autoruns CSV, generated runtime database and maintenance instructions, also included in standalone installations. |

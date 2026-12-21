@@ -11,8 +11,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
+
 from vraptor.agent.runtime import AgentRequest, AgentResult
-from vraptor.analyze import command, coordinator, host, prompt_debug, runtime
+from vraptor.analyze import command, coordinator, host, prompt_debug, runtime, triage_mode
 from vraptor.analyze.limits import resolve_analysis_limits
 from vraptor.hunt import command as hunt
 
@@ -224,8 +226,9 @@ class ChunkPromptDebugTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as other,
         ):
             (Path(directory) / "debug").symlink_to(other, target_is_directory=True)
+            error = prompt_debug.PromptCaptureError if triage_mode.enabled() else ValueError
             with (
-                self.assertRaisesRegex(ValueError, "symlinks"),
+                self.assertRaisesRegex(error, "symlinks"),
                 prompt_debug.session(Path(directory), 1),
             ):
                 render()
@@ -244,6 +247,7 @@ class ChunkPromptDebugTests(unittest.TestCase):
                     "row_count": 1,
                     "input_tokens": 10,
                     "rows": [{"_SourceRef": "S0001-R1", "Command": "test"}],
+                    "native_rows": [{"Command": "test"}],
                 }
             ],
             analysis_id="analysis-1",
@@ -457,6 +461,7 @@ class ChunkPromptDebugTests(unittest.TestCase):
                         attempt["response_bytes"], 0 if status == "succeeded" else None
                     )
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_streaming_identical_prompts_bind_to_selected_source_in_reverse_execution_order(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -476,6 +481,7 @@ class ChunkPromptDebugTests(unittest.TestCase):
             self.assertEqual(record["task_id"], selected_id)
             self.assertEqual((dump.directory / attempt["response_file"]).read_text(), selected_id)
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_streaming_response_disk_error_is_reported_without_retrying_or_misclassifying(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -490,6 +496,7 @@ class ChunkPromptDebugTests(unittest.TestCase):
             runner.run.assert_called_once()
             self.assertEqual(dump.summary()["response_count"], 0)
 
+    @pytest.mark.usefixtures("legacy_analysis")
     def test_streaming_retry_saves_rejected_and_accepted_outputs(self):
         sent = []
 

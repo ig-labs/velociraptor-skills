@@ -3,10 +3,14 @@ from __future__ import annotations
 import asyncio
 import threading
 import unittest
+from dataclasses import replace
 
+from vraptor.agent.config import ResolvedAgentExecution, ResolvedAgentRoute, RouteSet
+from vraptor.analyze.limits import AnalysisLimits
 from vraptor.analyze.scheduler import AnalysisLane
 from vraptor.analyze.scheduler import AsyncAnalysisScheduler
 from vraptor.analyze.scheduler import DynamicAnalysisQueue
+from vraptor.analyze.scheduler import QueueBudget
 
 
 class AsyncAnalysisSchedulerTests(unittest.IsolatedAsyncioTestCase):
@@ -231,6 +235,71 @@ class AsyncAnalysisSchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queue.status.production_credits_in_use, 0)
         self.assertEqual(queue.status.production_weight_in_use, 0)
 
+    async def test_abort_during_graceful_close_preserves_only_delivered_work(self):
+        entered = asyncio.Event()
+        interrupted = asyncio.Event()
+        executed = []
+
+        async def execute(item):
+            executed.append(item)
+            if item == "active":
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    interrupted.set()
+                    # Some providers normalize cancellation to a return value.
+                    return "cancelled by provider"
+            return item
+
+        queue = DynamicAnalysisQueue(max_concurrency=1, prefetch=1, max_inflight_weight=2)
+        saved = await queue.enqueue("first", "accepted", execute=execute)
+        self.assertEqual(await saved, "accepted")
+        active = await queue.enqueue("one", "active", execute=execute)
+        await entered.wait()
+        queued = await queue.enqueue("two", "queued", execute=execute)
+        waiting = asyncio.create_task(queue.enqueue("three", "waiting", execute=execute))
+        closing = asyncio.create_task(queue.close())
+        await asyncio.sleep(0)
+        self.assertFalse(waiting.done())
+        await asyncio.wait_for(queue.abort(), timeout=1)
+        await asyncio.wait_for(closing, timeout=1)
+        await queue.close()
+        self.assertTrue(interrupted.is_set())
+        self.assertEqual(saved.result(), "accepted")
+        self.assertTrue(active.cancelled())
+        self.assertTrue(queued.cancelled())
+        with self.assertRaisesRegex(RuntimeError, "closing"):
+            await waiting
+        self.assertEqual(executed, ["accepted", "active"])
+        status = queue.status
+        self.assertEqual((status.produced, status.completed, status.abandoned), (3, 1, 2))
+        self.assertEqual((status.active, status.queued, status.failed), (0, 0, 0))
+        self.assertEqual((status.production_weight_in_use, status.production_credits_in_use), (0, 0))
+        self.assertTrue(status.stop_requested)
+
+    async def test_abort_releases_admission_waiting_on_weight(self):
+        entered = asyncio.Event()
+
+        async def slow(_item):
+            entered.set()
+            await asyncio.Event().wait()
+
+        queue = DynamicAnalysisQueue(max_concurrency=2, max_inflight_weight=2)
+        active = await queue.enqueue("one", 1, execute=slow, weight=2)
+        await entered.wait()
+        waiting = asyncio.create_task(queue.enqueue("two", 2, execute=slow, weight=2))
+        await asyncio.sleep(0)
+        self.assertFalse(waiting.done())
+        await asyncio.wait_for(queue.abort(), timeout=1)
+        with self.assertRaisesRegex(RuntimeError, "closing"):
+            await asyncio.wait_for(waiting, timeout=1)
+        self.assertTrue(active.cancelled())
+        self.assertEqual(queue.status.produced, 1)
+        self.assertEqual(queue.status.production_weight_in_use, 0)
+        self.assertEqual(queue.status.production_credits_in_use, 0)
+        await queue.abort()
+
     async def test_dynamic_queue_bounds_inflight_weight(self):
         release = asyncio.Event()
 
@@ -258,6 +327,136 @@ class AsyncAnalysisSchedulerTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await asyncio.gather(first, second)
         await queue.close()
+        self.assertEqual(queue.status.production_weight_in_use, 0)
+
+    def test_operation_budgets_count_each_bound_profile_and_the_default_once(self):
+        def profile(name, concurrency):
+            return ResolvedAgentExecution(ResolvedAgentRoute(
+                provider="openai", model="synthetic", protocol="responses",
+                execution_profile=name, max_concurrency=concurrency,
+            ))
+
+        fallback = profile("fallback", 5)
+        triage = profile("triage", 2)
+        assessment = profile("assessment", 1)
+        routes = {"high-volume": triage, "reasoning": assessment, "synthesis": assessment, "planner": assessment}
+        spec = replace(fallback, route_set=RouteSet(fallback, routes, configured=True))
+        triage_limits = AnalysisLimits(maximum_evidence_tokens_per_item=10_000)
+        assessment_limits = AnalysisLimits(maximum_evidence_tokens_per_item=30_000)
+        limits = replace(
+            triage_limits,
+            by_route={name: triage_limits if member is triage else assessment_limits for name, member in routes.items()},
+            default_limits=AnalysisLimits(maximum_evidence_tokens_per_item=7_000),
+        )
+
+        status = DynamicAnalysisQueue.for_execution(spec, limits).status
+        self.assertEqual(status.production_credit_limit, (5 + 1) + (2 + 1) + (1 + 1))
+        self.assertEqual(status.production_weight_limit, 5 * 7_000 + 2 * 10_000 + 1 * 30_000)
+
+    async def test_weight_backpressure_isolated_by_profile(self):
+        budget = QueueBudget("analysis", max_concurrency=2, max_inflight_weight=10)
+        queue = DynamicAnalysisQueue(
+            max_concurrency=1,
+            route_limits={
+                "reasoning": budget,
+                "synthesis": budget,
+                "high-volume": QueueBudget("triage", max_concurrency=1, max_inflight_weight=4),
+            },
+        )
+        self.addAsyncCleanup(queue.abort)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def execute(item):
+            if item == "assessment":
+                entered.set()
+                await release.wait()
+            return item
+
+        assessment = await queue.enqueue("artifact", "assessment", route="reasoning", weight=8, execute=execute)
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        waiting = asyncio.create_task(
+            queue.enqueue("artifact", "summary", route="synthesis", weight=3, execute=execute)
+        )
+        # Same artifact lane, independent worker and weight budget.
+        result = await asyncio.wait_for(
+            queue.submit("artifact", "chunk", route="high-volume", weight=4, execute=execute), timeout=2
+        )
+        self.assertEqual(result, "chunk")
+        self.assertFalse(waiting.done())
+        release.set()
+        self.assertEqual(await assessment, "assessment")
+        summary = await asyncio.wait_for(waiting, timeout=2)
+        self.assertEqual(await summary, "summary")
+        await queue.close()
+        self.assertEqual(queue.status.completed, 3)
+        self.assertEqual(queue.status.production_weight_in_use, 0)
+
+    async def test_routes_with_one_profile_share_workers_and_prefetch_credits(self):
+        budget = QueueBudget("analysis", max_concurrency=1, max_inflight_weight=20)
+        queue = DynamicAnalysisQueue(
+            max_concurrency=3, prefetch=1, route_limits={"reasoning": budget, "synthesis": budget}
+        )
+        self.addAsyncCleanup(queue.abort)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        started = []
+
+        async def execute(item):
+            started.append(item)
+            if item == 1:
+                entered.set()
+                await release.wait()
+            return item
+
+        active = await queue.enqueue("a", 1, route="reasoning", execute=execute)
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        queued = await queue.enqueue("b", 2, route="synthesis", execute=execute)
+        third = asyncio.create_task(queue.enqueue("c", 3, route="synthesis", execute=execute))
+        await asyncio.sleep(0)
+        self.assertEqual(started, [1])
+        self.assertFalse(third.done())
+        self.assertEqual(queue.status.production_credits_in_use, 2)
+        release.set()
+        third_result = await asyncio.wait_for(third, timeout=2)
+        self.assertEqual(await asyncio.gather(active, queued, third_result), [1, 2, 3])
+        await queue.close()
+        self.assertEqual(queue.status.production_credits_in_use, 0)
+
+    async def test_abort_releases_each_profile_and_waiting_producers(self):
+        routes = ("high-volume", "synthesis")
+        queue = DynamicAnalysisQueue(
+            max_concurrency=1,
+            route_limits={
+                route: QueueBudget(route, max_concurrency=1, max_inflight_weight=2) for route in routes
+            },
+        )
+        self.addAsyncCleanup(queue.abort)
+        entered = {route: asyncio.Event() for route in routes}
+        never = asyncio.Event()
+
+        async def execute(route):
+            entered[route].set()
+            await never.wait()
+
+        active = [
+            await queue.enqueue("artifact", route, route=route, weight=2, execute=execute)
+            for route in routes
+        ]
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in entered.values())), timeout=2)
+        waiting = [
+            asyncio.create_task(queue.enqueue("artifact", route, route=route, weight=2, execute=execute))
+            for route in routes
+        ]
+        await asyncio.sleep(0)
+        self.assertTrue(all(not task.done() for task in waiting))
+        await asyncio.wait_for(queue.abort(), timeout=2)
+        for task in waiting:
+            with self.assertRaisesRegex(RuntimeError, "closing"):
+                await asyncio.wait_for(task, timeout=2)
+        self.assertTrue(all(future.cancelled() for future in active))
+        self.assertEqual(queue.status.abandoned, 2)
+        self.assertEqual(queue.status.production_credits_in_use, 0)
         self.assertEqual(queue.status.production_weight_in_use, 0)
 
 

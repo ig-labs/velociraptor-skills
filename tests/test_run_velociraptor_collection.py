@@ -12,6 +12,7 @@ from unittest import mock
 
 import grpc
 from vraptor import api as velociraptor_api
+from vraptor.analyze.command import build_parser as build_analysis_parser
 from vraptor.api import org_id_candidates
 
 
@@ -769,6 +770,115 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
         self.assertIn("Windows.Network.NetstatEnriched", request.requested_artifacts)
         self.assertIn("Windows.Detection.PublicIP", request.requested_artifacts)
 
+    def test_urgent_artifact_must_belong_to_the_collection_request(self):
+        args = build_analysis_parser().parse_args(
+            [
+                "--client-id", "C.1234",
+                "--artifact", "Windows.System.DNSCache",
+                "--urgent-artifact", "Windows.System.Pslist",
+            ]
+        )
+
+        with self.assertRaisesRegex(RuntimeError, r"Windows\.System\.Pslist"):
+            self.module.build_request_from_args(args)
+
+    def test_mixed_priority_request_queues_urgent_first_and_reuses_normal_flow(self):
+        normal = "Windows.Forensics.Prefetch"
+        reused = "Windows.System.DNSCache"
+        urgent = "Windows.System.Pslist"
+        argv = [
+            "--client-id", "C.1234",
+            "--artifact", normal,
+            "--artifact", reused,
+            "--artifact", urgent,
+        ]
+        parser = build_analysis_parser()
+        baseline = self.module.build_request_from_args(parser.parse_args(argv))
+        request = self.module.build_request_from_args(
+            parser.parse_args(
+                [*argv, "--urgent-artifact", urgent, "--urgent-artifact", reused]
+            )
+        )
+        client = self.module.ClientRecord("C.1234", "host01", "")
+        flow_rows = [
+            {
+                "session_id": flow_id,
+                "state": "RUNNING",
+                "RequestedArtifacts": [artifact],
+                "RequestUrgent": urgent_status,
+            }
+            for artifact, flow_id, urgent_status in [
+                (reused, "F.existing", False),
+                (urgent, "F.urgent", True),
+                (normal, "F.normal", False),
+            ]
+        ]
+        existing_flow, urgent_flow, normal_flow = map(self.module.flow_from_row, flow_rows)
+        api = mock.Mock(server_identity="test-server", org_id="root")
+        api.query_file.side_effect = [
+            [{"flow_id": "F.urgent"}],
+            [{"flow_id": "F.normal"}],
+        ]
+        requested_artifacts = [normal, reused, urgent]
+        preflight = {
+            "status": "ready",
+            "requested_artifacts": requested_artifacts,
+            "available_artifacts": requested_artifacts,
+            "missing_artifacts": [],
+        }
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(self.module, "CASE_ROOT", Path(directory)),
+            mock.patch.object(
+                self.module, "preflight_artifact_availability", return_value=preflight
+            ),
+            mock.patch.object(self.module, "get_all_flows", return_value=[existing_flow]),
+            mock.patch.object(
+                self.module, "get_flow", side_effect=[urgent_flow, normal_flow]
+            ),
+        ):
+            result = self.module.ensure_collection(
+                api, "case-123", "host01", request, 60, False, client=client
+            )
+            state = self.module.read_state(
+                self.module.get_request_state_path("case-123", "host01", result["request_id"])
+            )
+            restored = self.module.request_from_state(state, [])
+
+        # An ordinary request still resolves to its pre-feature saved request ID.
+        self.assertEqual(self.module.request_id_for_request(baseline), "artifacts-f3101182898c")
+        self.assertNotEqual(result["request_id"], self.module.request_id_for_request(baseline))
+        self.assertEqual(self.module.request_id_for_request(restored), result["request_id"])
+        self.assertCountEqual(state["urgent_artifacts"], [reused, urgent])
+        self.assertEqual(result["action"], "reused_and_queued_flows")
+        self.assertEqual(
+            [json.loads(call.args[1]["Spec"]) for call in api.query_file.call_args_list],
+            [{urgent: {}}, {normal: {}}],
+        )
+        self.assertEqual(
+            [
+                (call.args[0], json.loads(call.args[1]["Artifacts"]), call.args[1]["Urgent"])
+                for call in api.query_file.call_args_list
+            ],
+            [
+                ("queue_collect_client.vql", [urgent], "1"),
+                ("queue_collect_client.vql", [normal], "0"),
+            ],
+        )
+        self.assertEqual(
+            {
+                artifact: (item["flow_id"], item["requested_urgent"], item["flow_urgent"])
+                for artifact, item in state["artifact_flows"].items()
+            },
+            {
+                normal: ("F.normal", False, False),
+                urgent: ("F.urgent", True, True),
+                reused: ("F.existing", True, False),
+            },
+        )
+        self.assertIn("normal priority", state["artifact_flows"][reused]["reuse_reason"])
+
     def test_network_collection_type_is_in_all_and_available_individually(self):
         request = self.module.build_request("network", [], [])
 
@@ -779,6 +889,7 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
             [
                 "Windows.Network.NetstatEnriched",
                 "Windows.System.DNSCache",
+                "Windows.System.Pslist",
             ],
         )
         self.assertIn("network", self.module.COLLECTION_TYPE_CHOICES)
@@ -952,6 +1063,27 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
             self.module.ALL_COLLECTION_GROUPS,
         )
         self.assertNotIn("persistence", self.module.ALL_COLLECTION_GROUPS)
+
+    def test_legacy_groups_prefer_only_explicit_autoruns_variants(self):
+        base = "Windows.Sysinternals.Autoruns"
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        for group in ("all", "persistence", "persistence-expanded"):
+            default = self.module.build_request(group, [], [])
+            for explicit, selected in (([], [base]), ([filtered], [filtered]), ([base, filtered], [base, filtered])):
+                with self.subTest(group=group, explicit=explicit):
+                    requested = self.module.build_request(group, explicit, [])
+                    expected = [name for name in default.requested_artifacts if name != base]
+                    self.assertCountEqual(requested.requested_artifacts, expected + selected)
+                    variants = [spec.artifact for spec in requested.expected_specs if spec.artifact in (base, filtered)]
+                    self.assertEqual(variants, selected)
+
+    def test_filtered_autoruns_zero_row_fallback_preserves_upstream_coverage_caveat(self):
+        for artifact in ("Windows.Sysinternals.Autoruns.Filtered", "IG.Windows.Sysinternals.Autoruns.Filtered"):
+            with self.subTest(artifact=artifact):
+                rule = self.module.zero_row_fallback_for_artifact(artifact)
+                self.assertEqual(rule["recommended_artifacts"], ["Windows.Sysinternals.Autoruns"])
+                self.assertIn("GoldenDB errors", rule["reason"])
+                self.assertIn("CollectAll", rule["reason"])
 
     def test_flow_parses_server_compiled_collector_arguments(self):
         flow = self.module.flow_from_row(
@@ -1325,7 +1457,7 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
         expected = self.module.ArtifactSpec(
             label="Artifact.Test",
             artifact="Artifact.Test",
-            env={},
+            env={"Name": "sample", "Include": "Y"},
         )
         client = self.module.ClientRecord("C.1234", "host01", "")
         queued = self.module.FlowRecord(
@@ -1363,6 +1495,10 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
                 self.module.CASE_ROOT = original_case_root
 
         self.assertEqual(api.query_file.call_args.kwargs["timeout"], 60)
+        self.assertEqual(
+            json.loads(api.query_file.call_args.args[1]["Spec"]),
+            {"Artifact.Test": {"Name": "sample", "Include": "Y"}},
+        )
         self.assertEqual(result["flow_id"], "F.queued")
         self.assertEqual(
             [item["status"] for item in progress],
@@ -1582,6 +1718,36 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
                     )
             finally:
                 self.module.CASE_ROOT = original_case_root
+
+    def test_supersession_preserves_definition_availability_but_omits_dependency_blocked_source(self):
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        base = "Windows.Sysinternals.Autoruns"
+        services = "Windows.System.Services"
+        api = mock.Mock()
+        api.query_file.return_value = [{"name": services}, {"name": filtered}]
+        client = self.module.ClientRecord(client_id="C.1234", hostname="host01", last_seen="")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(self.module, "CASE_ROOT", Path(directory)):
+            request = self.module.build_request(None, [services, filtered], [])
+            with self.assertRaisesRegex(RuntimeError, "missing artifact dependencies"):
+                self.module.ensure_collection(api, "IR1", "host01", request, 60, False, client=client)
+            state = self.module.read_state(self.module.get_state_path("IR1", "host01"))
+            preflight = state["artifact_preflight"]
+            self.assertEqual(set(preflight["available_artifacts"]), {filtered, services})
+            self.assertEqual(preflight["missing_artifacts"], [])
+            self.assertEqual(preflight["missing_dependencies"], [base])
+            replacement = self.module.build_request(None, [services], [])
+            replacement.supersedes_request_id = state["request_id"]
+            replacement.unavailable_artifacts = [filtered]
+            self.module.validate_request_supersession("IR1", "host01", replacement, client=client)
+            self.assertEqual(preflight["dependency_blocked_artifacts"], [filtered])
+            for excluded in ([], [base], [base, filtered], [services, filtered]):
+                with self.subTest(excluded=excluded), self.assertRaisesRegex(RuntimeError, "exactly match"):
+                    replacement.unavailable_artifacts = excluded
+                    self.module.validate_request_supersession("IR1", "host01", replacement, client=client)
+            replacement.unavailable_artifacts = [filtered]
+            replacement.expected_specs = self.module.build_expected_specs([services, base])
+            with self.assertRaisesRegex(RuntimeError, "complete supported"):
+                self.module.validate_request_supersession("IR1", "host01", replacement, client=client)
 
     def test_superseded_request_rejects_prior_flow_ownership(self):
         original_case_root = self.module.CASE_ROOT
@@ -2374,9 +2540,9 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
                     ),
                     mock.patch.object(
                         self.module,
-                        "get_all_flows",
-                        return_value=[old_flow],
-                    ) as all_flows,
+                        "get_flows_by_id",
+                        return_value={"F.OLD": old_flow},
+                    ) as saved_flows,
                     mock.patch.object(self.module, "get_flow") as get_flow,
                 ):
                     payload = self.module.status_payload(
@@ -2387,7 +2553,7 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
                     )
 
                 self.assertEqual(payload["request_id"], old_request_id)
-                all_flows.assert_called_once_with(mock.sentinel.api, "C.1234")
+                saved_flows.assert_called_once_with(mock.sentinel.api, "C.1234", ["F.OLD"], deadline=None)
                 get_flow.assert_not_called()
                 old_state = json.loads(
                     self.module.get_request_state_path("case-123", "host01", old_request_id).read_text(
@@ -2626,12 +2792,13 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
             api,
             ["F.2", "F.1"],
             15,
+            client_id="C.1",
         )
 
         self.assertEqual(result["FlowId"], "F.2")
         api.query_file.assert_called_once_with(
             "watch_flow_completions.vql",
-            {"flow_id_regex": r"^(?:F\.1|F\.2)$"},
+            {"flow_id_regex": r"^(?:F\.1|F\.2)$", "client_id": "C.1"},
             timeout=15,
             max_wait=1,
             max_row=1,
@@ -2640,6 +2807,7 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
     def test_poll_reconciles_after_watcher_timeout_without_manual_status(self):
         first_payload = {
             "hostname": "host01",
+            "client_id": "C.1",
             "request_id": "execution-abc123",
             "all_artifacts_expected_complete": False,
             "artifact_flows": [
@@ -2689,7 +2857,7 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
         self.assertFalse(result["poll_timed_out"])
         self.assertEqual(result["poll_watcher_event_count"], 0)
         self.assertEqual(status.call_count, 2)
-        watch.assert_called_once_with(mock.sentinel.api, ["F.1"], 1)
+        watch.assert_called_once_with(mock.sentinel.api, ["F.1"], 1, client_id="C.1")
 
     def test_poll_collection_rejects_zero_interval(self):
         with self.assertRaisesRegex(RuntimeError, "interval-seconds"):
@@ -2700,6 +2868,132 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
                 interval_seconds=0,
                 timeout_seconds=60,
             )
+
+    def test_short_poll_waits_for_fractional_remainder_and_reconciles_at_cutoff(self):
+        pending = {
+            "request_id": "test-request",
+            "client_id": "C.1",
+            "all_artifacts_expected_complete": False,
+            "artifact_flows": [{"artifact": "Test.Pending", "flow_id": "F.1", "is_finished": False}],
+        }
+        for complete in (True, False):
+            with (
+                self.subTest(complete=complete),
+                mock.patch.object(self.module, "time") as clock,
+                mock.patch.object(self.module, "status_payload") as status,
+                mock.patch.object(self.module, "wait_for_flow_completion_event") as watch,
+            ):
+                clock.monotonic.return_value = 0.0
+                def read_status(*_args, deadline, **_kwargs):
+                    self.assertEqual(deadline, 1.0)
+                    if status.call_count == 1:
+                        clock.monotonic.return_value = 0.25
+                        return dict(pending)
+                    return {**pending, "all_artifacts_expected_complete": True}
+                def await_event(*_args, **_kwargs):
+                    clock.monotonic.return_value = 0.875 if complete else 1.0
+                    return {"FlowId": "F.1"} if complete else None
+                status.side_effect = read_status
+                watch.side_effect = await_event
+                result = self.module.poll_collection(
+                    mock.sentinel.api, "case-123", "host01", 30, 1, emit_progress=False,
+                )
+                self.assertEqual(watch.call_args.args[2], 0.75)
+                self.assertEqual(result["poll_timed_out"], not complete)
+                self.assertEqual(status.call_count, 2 if complete else 1)
+
+    def test_slow_watch_error_only_sleeps_for_remaining_interval(self):
+        pending = {
+            "request_id": "test-request",
+            "client_id": "C.1",
+            "all_artifacts_expected_complete": False,
+            "artifact_flows": [{"artifact": "Test.Pending", "flow_id": "F.1", "is_finished": False}],
+        }
+        with (
+            mock.patch.object(self.module, "time") as clock,
+            mock.patch.object(self.module, "status_payload", return_value=pending) as status,
+            mock.patch.object(self.module, "wait_for_flow_completion_event", side_effect=OSError("lost")),
+        ):
+            clock.monotonic.side_effect = [0.0, 0.0, 0.25, 0.875, 1.0]
+            result = self.module.poll_collection(
+                mock.sentinel.api, "case-123", "host01", 30, 1, emit_progress=False,
+            )
+        clock.sleep.assert_called_once_with(0.125)
+        self.assertTrue(result["poll_timed_out"])
+        self.assertEqual(result["poll_watcher_error"], "lost")
+        self.assertEqual(status.call_count, 1)
+
+    def test_poll_status_timeout_preserves_an_observation_or_reports_no_observation(self):
+        pending = {
+            "request_id": "test-request", "client_id": "C.1",
+            "all_artifacts_expected_complete": False,
+            "artifact_flows": [{"artifact": "Test.Pending", "flow_id": "F.1", "is_finished": False}],
+        }
+        with mock.patch.object(self.module, "status_payload", side_effect=TimeoutError) as status:
+            result = self.module.poll_collection(
+                mock.sentinel.api, "case-123", "host01", 30, 0, request_id="test-request",
+                initial_payload=pending, emit_progress=False,
+            )
+            status.assert_not_called()
+            self.assertTrue(result["poll_timed_out"])
+            result = self.module.poll_collection(
+                mock.sentinel.api, "case-123", "host01", 30, 1, request_id="test-request",
+                initial_payload=pending, emit_progress=False,
+            )
+            self.assertTrue(result["poll_timed_out"])
+            self.assertEqual(result["poll_status_error"], "status_read_timed_out")
+            self.assertEqual(result["artifact_flows"], pending["artifact_flows"])
+            with self.assertRaisesRegex(TimeoutError, "before the first live observation"):
+                self.module.poll_collection(mock.sentinel.api, "case-123", "host01", 30, 1)
+
+    def test_scoped_status_batches_share_a_deadline(self):
+        api = mock.Mock()
+        api.query_file.side_effect = [[{"session_id": "F.1"}], [{"session_id": "F.2"}]]
+        with (
+            mock.patch.object(self.module, "FLOW_STATUS_BATCH_SIZE", 1),
+            mock.patch.object(self.module, "time") as clock,
+        ):
+            clock.monotonic.side_effect = [0.25, 0.875, 1.0]
+            with self.assertRaises(TimeoutError):
+                self.module.get_flows_by_id(api, "C.1", ["F.1", "F.2", "F.3"], deadline=1.0)
+        self.assertEqual([c.kwargs["timeout"] for c in api.query_file.call_args_list], [0.75, 0.125])
+
+    def test_saved_client_queries_forward_the_status_budget(self):
+        api = mock.Mock()
+        row = {"client_id": "C.1", "Hostname": "host01"}
+        api.query.return_value = api.query_file.return_value = [row]
+        for state in ({"client_id": "C.1"}, {}):
+            client = self.module.get_saved_client(api, state, "host01", timeout=0.75)
+            self.assertEqual(client.client_id, "C.1")
+        self.assertEqual(api.query.call_args.kwargs["timeout"], 0.75)
+        self.assertEqual(api.query_file.call_args.kwargs["timeout"], 0.75)
+
+    def test_poll_deadline_bounds_wait_for_another_process_holding_the_state_lock(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            mock.patch.object(self.module, "CASE_ROOT", Path(root)),
+            mock.patch.object(self.module, "time") as clock,
+            mock.patch.object(self.module.fcntl, "flock", side_effect=BlockingIOError),
+        ):
+            clock.monotonic.side_effect = [0.0, 0.75, 1.0]
+            with self.assertRaisesRegex(TimeoutError, "deadline"):
+                with self.module.collection_state_lock("test", "host", deadline=1.0):
+                    self.fail("The process lock was held throughout the observation budget")
+            clock.sleep.assert_called_once_with(0.05)
+
+    def test_zero_poll_budget_reports_initial_status_without_watching(self):
+        with (
+            mock.patch.object(self.module, "status_payload", return_value={
+                "request_id": "test-request", "all_artifacts_expected_complete": False,
+            }) as status,
+            mock.patch.object(self.module, "wait_for_flow_completion_event") as watch,
+        ):
+            result = self.module.poll_collection(
+                mock.sentinel.api, "case-123", "host01", 30, 0, emit_progress=False,
+            )
+        self.assertTrue(result["poll_timed_out"])
+        status.assert_called_once()
+        watch.assert_not_called()
 
     def test_automatic_export_uses_the_polled_flow_instead_of_an_older_match(self):
         request = self.module.CollectionRequest(

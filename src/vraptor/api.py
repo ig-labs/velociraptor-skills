@@ -16,6 +16,7 @@ import grpc
 import pyvelociraptor
 from pyvelociraptor import api_pb2, api_pb2_grpc
 
+from vraptor import api_admission
 from vraptor.logging import operations as operation_log
 
 
@@ -92,6 +93,10 @@ class InventoryNotFoundError(RuntimeError):
     """A query reported only the exact missing inventory-entry diagnostic."""
 
 
+class HuntFlowsNotFoundError(RuntimeError):
+    """A zero-row query reported only the exact missing hunt-flows diagnostic."""
+
+
 @dataclass(frozen=True)
 class QueryBatch:
     """One streamed API response with transport-size observations."""
@@ -116,6 +121,25 @@ def resolve_org_id(org_id: str | None) -> str:
     return text
 
 
+def server_identity_for_config(config: dict[str, Any]) -> str:
+    """Identify a server by its API endpoint and CA, never by client credentials."""
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "api_connection_string": str(config.get("api_connection_string") or ""),
+                "ca_certificate": str(config.get("ca_certificate") or ""),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def server_identity_for_path(api_config: Path | str) -> str:
+    """The identity a connection with this API client file would report, without connecting."""
+    return server_identity_for_config(pyvelociraptor.LoadConfigFile(str(api_config)))
+
+
 def org_id_candidates(org_id: str | None) -> list[str]:
     primary = resolve_org_id(org_id)
     candidates = [primary]
@@ -132,6 +156,14 @@ def grpc_max_message_bytes() -> int:
            else os.environ.get("VELO_GRPC_MAX_MESSAGE_BYTES"))
     limit = int(raw or DEFAULT_GRPC_MAX_MESSAGE_BYTES)
     _validate_value("grpc_max_message_bytes", limit, "message_bytes")
+    return limit
+
+
+def bulk_reader_limit() -> int:
+    from .settings import active_value, current, _validate_value
+    raw = active_value("bulk_readers") if current() else os.environ.get("VELO_API_BULK_READERS")
+    limit = int(raw or 1)
+    _validate_value("bulk_readers", limit, "readers")
     return limit
 
 
@@ -159,7 +191,25 @@ def build_vql_request(
 def is_org_not_found_error(exc: Exception) -> bool:
     details = getattr(exc, "details", None)
     detail_text = details() if callable(details) else str(exc)
-    return "org not found" in detail_text.lower()
+    return "org not found" in str(detail_text or "").lower()
+
+
+_ORG_READ_CALLS = frozenset(QUERY_SOURCE_NAMES) | {
+    "count", "foreach", "help", "now", "parse_json_array", "serialize", "timestamp",
+}
+
+
+def _can_retry_org_read(vql: str) -> bool:
+    """Only retry simple, recognized reads, regardless of the query label.
+
+    Even UNAVAILABLE with 'org not found' can follow a committed mutation.
+    An unfamiliar call, quoted callable or ambiguous syntax gets one dispatch.
+    """
+    text = vql.strip().lower()
+    if not re.match(r"(?:select|let)\b", text) or any(mark in text for mark in ("`", "--", "/*", "//", "#")):
+        return False
+    calls = set(re.findall(r"([\w.]+)\s*\(|\(", text))
+    return bool(calls) and calls <= _ORG_READ_CALLS
 
 
 def is_resource_exhausted_error(exc: Exception, *, match_text: bool = False) -> bool:
@@ -470,6 +520,10 @@ class _QueryHeartbeat:
 
 
 class VeloApiClient:
+    # gRPC reconnects its channel on demand. A retry must not close the
+    # channel underneath concurrent readers in other detection partitions.
+    managed_read_recovery = True
+
     def __init__(
         self,
         api_config: Path,
@@ -482,8 +536,10 @@ class VeloApiClient:
                 or isinstance(query_timeout_seconds, bool) or query_timeout_seconds < 0):
             raise ValueError("query_timeout_seconds must be a non-negative integer.")
         self.query_timeout_seconds = query_timeout_seconds
+        self.bulk_readers = bulk_reader_limit()
         self.api_config = api_config
         self.org_id = resolve_org_id(org_id)
+        self._read_org_alias = ""
         self.reference_dir = reference_dir or (
             resource_root() / "vql"
         )
@@ -580,18 +636,7 @@ class VeloApiClient:
             self._log_secret_values = tuple(
                 dict.fromkeys((*self._log_secret_values, *config_secrets))
             )
-            self.server_identity = hashlib.sha256(
-                json.dumps(
-                    {
-                        "api_connection_string": str(
-                            config.get("api_connection_string") or ""
-                        ),
-                        "ca_certificate": str(config.get("ca_certificate") or ""),
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest()
+            self.server_identity = server_identity_for_config(config)
             creds = grpc.ssl_channel_credentials(
                 root_certificates=config["ca_certificate"].encode("utf8"),
                 private_key=config["client_private_key"].encode("utf8"),
@@ -625,6 +670,7 @@ class VeloApiClient:
     def close(self) -> None:
         """Close the current channel and make the client explicitly disconnected."""
         channel = self._channel
+        self._read_org_alias = ""
         self._channel = None
         self._stub = None
         if channel is not None:
@@ -653,12 +699,21 @@ class VeloApiClient:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
+    def read_file_buffer(self, components: list[str], offset: int, length: int) -> bytes:
+        """Read a bounded binary slice from an exact server filestore path."""
+        if self._stub is None:
+            raise RuntimeError("Velociraptor API is disconnected")
+        request = api_pb2.VFSFileBuffer(
+            components=components, offset=offset, length=length, org_id=self.org_id
+        )
+        return self._stub.VFSGetBuffer(request, timeout=self.query_timeout_seconds or 60).data
+
     def query(
         self,
         vql: str,
         env: dict[str, str] | None = None,
         *,
-        timeout: int = 0,
+        timeout: float = 0,
         max_wait: int = 1,
         max_row: int = 1000,
         query_name: str = "inline",
@@ -680,7 +735,7 @@ class VeloApiClient:
         vql: str,
         env: dict[str, str] | None = None,
         *,
-        timeout: int = 0,
+        timeout: float = 0,
         max_wait: int = 1,
         max_row: int = 1000,
         query_name: str = "inline",
@@ -700,10 +755,11 @@ class VeloApiClient:
         vql: str,
         env: dict[str, str] | None = None,
         *,
-        timeout: int = 0,
+        timeout: float = 0,
         max_wait: int = 1,
         max_row: int = 1000,
         query_name: str = "inline",
+        strict_diagnostics: bool = False,
     ) -> Iterator[QueryBatch]:
         if self._stub is None:
             raise RuntimeError("Velociraptor API client is not connected.")
@@ -716,8 +772,34 @@ class VeloApiClient:
                 if timeout > 0 else self.query_timeout_seconds
             )
         query_name = describe_query(vql, query_name)
+        bulk = api_admission.bulk_query(vql)
+        with api_admission.admit(
+            self.server_identity if bulk else "", self.org_id, self.bulk_readers,
+            timeout=timeout,
+            waiting=lambda: self._emit("api_query_queued", query_name=query_name),
+        ) as lease:
+            if lease.probe:
+                self._emit("api_query_probe", query_name=query_name, api_queue_ms=lease.queue_ms)
+            yield from self._query_stream(
+                vql, env, timeout, max_wait, max_row, query_name, lease, strict_diagnostics=strict_diagnostics,
+            )
+
+    def _query_stream(
+        self,
+        vql: str,
+        env: dict[str, str] | None,
+        timeout: float,
+        max_wait: int,
+        max_row: int,
+        query_name: str,
+        lease: api_admission.Admission,
+        *,
+        strict_diagnostics: bool = False,
+    ) -> Iterator[QueryBatch]:
 
         candidates = org_id_candidates(self.org_id)
+        if self._read_org_alias == candidates[-1]:
+            candidates = [self._read_org_alias]
         started = time.monotonic()
         logger = self._log_session()
         query_scope = {
@@ -738,6 +820,8 @@ class VeloApiClient:
         query_sha256 = hashlib.sha256(vql.encode("utf-8")).hexdigest()
         first_batch_ms = None
         consumer_pause_ms = 0.0
+        max_response_wait_ms = 0.0
+        waiting_since = started
         batch_count = 0
         row_count = 0
         payload_bytes = 0
@@ -759,6 +843,7 @@ class VeloApiClient:
             env_key_count=len(env or {}),
             org_id=resolve_org_id(self.org_id),
             timeout_seconds=timeout,
+            api_queue_ms=lease.queue_ms,
             max_wait=max_wait,
             max_row=max_row,
             server_identity=self.server_identity,
@@ -791,31 +876,46 @@ class VeloApiClient:
         )
         heartbeat.start()
         last_error: Exception | None = None
+        responses = None
         try:
             for candidate_org_id in candidates:
+                rpc_timeout = timeout
+                if last_error is not None and timeout > 0:
+                    rpc_timeout = started + timeout - time.monotonic()
+                    if rpc_timeout <= 0:
+                        raise TimeoutError(
+                            "Velociraptor query deadline expired before organization retry."
+                        ) from last_error
                 request = build_vql_request(
                     vql, env,
                     org_id=candidate_org_id,
                     max_wait=max_wait,
                     max_row=max_row,
-                    timeout=timeout,
+                    # VQL uses whole seconds. gRPC enforces the fractional deadline.
+                    timeout=math.ceil(rpc_timeout),
                 )
                 try:
                     query_errors: list[tuple[str, str]] = []
                     inventory_not_found_only = True
+                    hunt_flows_not_found_only = True
+                    reported_nonzero_rows = False
                     query_error_signatures: set[tuple[str, str]] = set()
                     responses = (
-                        self._stub.Query(request, timeout=timeout)
-                        if timeout > 0
+                        self._stub.Query(request, timeout=rpc_timeout)
+                        if rpc_timeout > 0
                         else self._stub.Query(request)
                     )
                     for response in responses:
                         last_server_activity = time.monotonic()
+                        max_response_wait_ms = max(max_response_wait_ms, (last_server_activity - waiting_since) * 1000)
                         response_count += 1
                         log_text = str(getattr(response, "log", "") or "")
                         log_text_truncated = len(log_text) > MAX_SERVER_LOG_CHARS
+                        if strict_diagnostics and log_text_truncated:
+                            raise RuntimeError("Velociraptor returned an incomplete query diagnostic.")
                         if log_text_truncated:
                             inventory_not_found_only = False
+                            hunt_flows_not_found_only = False
                         response_has_error = False
                         response_part = _safe_response_integer(response, "part")
                         server_query_id = _safe_response_integer(
@@ -826,6 +926,7 @@ class VeloApiClient:
                             response,
                             "total_rows",
                         )
+                        reported_nonzero_rows = reported_nonzero_rows or server_total_rows > 0
                         response_has_data = bool(getattr(response, "Response", ""))
                         if not response_has_data and (server_query_id or server_total_rows):
                             emit_query(
@@ -867,6 +968,11 @@ class VeloApiClient:
                             category = classify_server_log(message)
                             if category in {"query_started", "response_sent"}:
                                 continue
+                            # Exact source receipts require an unambiguous
+                            # success. VQL can report a plugin failure in a
+                            # plain log line after it has emitted data.
+                            if strict_diagnostics and category not in SERVER_ERROR_CATEGORIES:
+                                category = "server_error"
                             message_hash = hashlib.sha256(
                                 message.encode("utf-8")
                             ).hexdigest()
@@ -876,6 +982,10 @@ class VeloApiClient:
                                 inventory_not_found_only = (
                                     inventory_not_found_only
                                     and message.strip().lower() == "inventory_get: not found"
+                                )
+                                hunt_flows_not_found_only = (
+                                    hunt_flows_not_found_only
+                                    and message.strip().lower() == "hunt_flows: not found"
                                 )
                                 if (
                                     signature not in query_error_signatures
@@ -929,6 +1039,7 @@ class VeloApiClient:
                             if category not in SERVER_ERROR_CATEGORIES:
                                 category = "server_error"
                             inventory_not_found_only = False
+                            hunt_flows_not_found_only = False
                             message_hash = hashlib.sha256(
                                 log_text.encode("utf-8")
                             ).hexdigest()
@@ -1023,6 +1134,9 @@ class VeloApiClient:
                                     yield result_batch
                                 finally:
                                     consumer_pause_ms += (time.monotonic() - yielded_at) * 1000
+                        waiting_since = time.monotonic()
+                    responses = None
+                    max_response_wait_ms = max(max_response_wait_ms, (time.monotonic() - waiting_since) * 1000)
                     if query_errors:
                         detected_server_error = query_errors[0][0]
                         categories = ",".join(
@@ -1034,6 +1148,8 @@ class VeloApiClient:
                         error_type = (
                             InventoryNotFoundError
                             if inventory_not_found_only
+                            else HuntFlowsNotFoundError
+                            if hunt_flows_not_found_only and row_count == 0 and not reported_nonzero_rows
                             else RuntimeError
                         )
                         raise error_type(
@@ -1044,7 +1160,9 @@ class VeloApiClient:
                     last_error = exc
                     if (
                         is_org_not_found_error(exc)
+                        and not response_count
                         and candidate_org_id != candidates[-1]
+                        and _can_retry_org_read(vql)
                     ):
                         emit_query(
                             "api_org_retry",
@@ -1058,10 +1176,16 @@ class VeloApiClient:
                         )
                         continue
                     raise
+                if last_error is not None:
+                    # A completed read established the spelling for this
+                    # connection. Later mutations use it on their first call.
+                    self._read_org_alias = candidate_org_id
+                lease.complete = True
                 emit_query(
                     "api_query_timing", level="debug",
                     query_instance_id=query_instance_id, query_name=query_name,
                     first_batch_ms=first_batch_ms, consumer_pause_ms=consumer_pause_ms,
+                    max_response_wait_ms=max_response_wait_ms, api_queue_ms=lease.queue_ms,
                     duration_ms=(time.monotonic() - started) * 1000,
                 )
                 emit_query(
@@ -1088,16 +1212,28 @@ class VeloApiClient:
         except BaseException as exc:
             code_value = getattr(exc, "code", "")
             code = code_value() if callable(code_value) else code_value
+            grpc_code = str(getattr(code, "name", code) or "")
+            if (grpc_code == "UNAVAILABLE" and not is_org_not_found_error(exc)) or (
+                grpc_code == "DEADLINE_EXCEEDED" and row_count == 0
+            ):
+                lease.transport_failed = True
+            if isinstance(exc, grpc.RpcError):
+                max_response_wait_ms = max(max_response_wait_ms, (time.monotonic() - waiting_since) * 1000)
             self._record_exception(
                 exc,
                 stage="api_query",
-                grpc_code=str(getattr(code, "name", code) or ""),
+                grpc_code=grpc_code,
                 query_name=query_name,
                 query_instance_id=query_instance_id,
                 query_sha256=query_sha256,
                 batches=batch_count,
                 responses=response_count,
                 rows=row_count,
+                payload_bytes=payload_bytes,
+                consumer_pause_ms=consumer_pause_ms,
+                first_batch_ms=first_batch_ms,
+                max_response_wait_ms=max_response_wait_ms,
+                api_queue_ms=lease.queue_ms,
                 server_messages=server_message_count,
                 duration_ms=(time.monotonic() - started) * 1000,
                 category=detected_server_error or "runtime_error",
@@ -1106,13 +1242,17 @@ class VeloApiClient:
             raise
         finally:
             heartbeat.close()
+            if responses is not None and isinstance(responses, grpc.Call):
+                # Closing the local streaming RPC releases backpressure before
+                # the next reader is admitted. This does not stop endpoint flows.
+                responses.cancel()
 
     def query_file(
         self,
         filename: str,
         env: dict[str, str] | None = None,
         *,
-        timeout: int = 0,
+        timeout: float = 0,
         max_wait: int = 1,
         max_row: int = 1000,
     ) -> list[dict[str, Any]]:
