@@ -17,10 +17,10 @@ reduction. Export and local filtering are explicit offline fallbacks.
 
 ## Scope
 
-Supported artifacts:
-
-- `IG.Windows.Sysinternals.Autoruns`
-- `Windows.Sysinternals.Autoruns`
+Use the exact artifact and arguments recorded by the saved flow. For
+`Windows.Sysinternals.Autoruns.Filtered`, review only the entries emitted by
+the selected collection mode. For supported names and zero-row interpretation,
+see [Autoruns source selection](../../velociraptor-hunting/references/windows-persistence-autoruns.md#autoruns-source-selection).
 
 GoldenDB updates, removals, and publication belong to the reviewed
 `velociraptor-hunting` workflow. Machine analysis must not modify GoldenDB.
@@ -28,14 +28,14 @@ GoldenDB updates, removals, and publication belong to the reviewed
 Live and offline host filtering use the shared
 [Autoruns identity contract](../../velociraptor-hunting/references/goldendb-maintenance.md#accounting-and-identity-diagnostics).
 Version 4 preserves non-ASCII spelling exactly and rejects earlier GoldenDB
-versions. Use `--no-autoruns-golden` for unfiltered review while a compatible
-database is rebuilt from reviewed original rows. Host cache identities are
+versions. Use `--no-autoruns-golden` to bypass analysis-side GoldenDB
+subtraction while a compatible database is rebuilt. This reviews the rows
+already present in the flow. Host cache identities are
 versioned to invalidate results produced under the earlier contract.
 
 ## Live Workflow
 
-1. Collect or reuse the full Autoruns artifact with
-   `velociraptor-collection`.
+1. Collect or reuse the selected Autoruns artifact with `velociraptor-collection`.
 2. Run the completed saved request through the canonical analyzer:
 
    ```bash

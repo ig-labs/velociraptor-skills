@@ -104,9 +104,9 @@ reduction, filtering, or closure decisions.
 ## Autoruns and GoldenDB
 
 General Autoruns hunt AI review (`--profile autoruns`, one hunt, one exact
-Autoruns `--artifact`) needs a schema-10 GoldenDB (schema 9 remains readable);
-`hunt run --profile autoruns` selects the collector and output directories are
-created automatically. Follow the
+Autoruns `--artifact`) needs a schema-10 GoldenDB (schema 9 remains readable).
+Use `hunt run --profile autoruns --artifact Windows.Sysinternals.Autoruns.Filtered`
+for filtered collection. Output paths are automatic. See the
 [dedup AI and regex-only GoldenDB workflow](references/windows-persistence-autoruns.md#dedup-ai-review-and-regex-only-goldendb).
 The retired `autoruns_test` and `autoruns_dedup` profile names are rejected. For
 mixed hunts, select other artifacts separately. For focused stack count changes,

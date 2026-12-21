@@ -175,7 +175,8 @@ credential boundaries and the read-only, no-network Codex app-server turn are in
 - `registry`: explicit full Registry Hunter request only.
 - `--artifact`: exact server-supported artifacts.
 
-Read [collection-types.md](references/collection-types.md) for exact membership.
+Pin `--artifact Windows.Sysinternals.Autoruns.Filtered` in a live persistence group
+or bundle to change only its Autoruns source. See [collection types](references/collection-types.md).
 
 Before a new IR bundle, use the read-only resolution command when the operator
 needs to inspect capability and applicability without flow lookup or mutation:

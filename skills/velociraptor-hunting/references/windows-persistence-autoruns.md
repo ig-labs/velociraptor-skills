@@ -3,12 +3,23 @@
 `--skip-ai` retains deterministic preparation and skips model execution. See the
 [shared output and status contract](../../../docs/reference/analysis-skip-ai.md).
 
-Applies to:
+## Autoruns source selection
 
-- `IG.Windows.Sysinternals.Autoruns`
-- `Windows.Sysinternals.Autoruns`
+`hunt run --profile autoruns` defaults to `IG.Windows.Sysinternals.Autoruns`.
+Select the base collector with `--artifact Windows.Sysinternals.Autoruns` or
+the filtered collector with `--artifact Windows.Sysinternals.Autoruns.Filtered`.
+Each native hunt takes one artifact. For an existing mixed hunt, select the
+exact artifact recorded by the hunt. Historical results may carry the name
+`IG.Windows.Sysinternals.Autoruns.Filtered`.
 
-Both artifacts use the `autoruns` hunt analysis profile. For its dedup AI workflow,
+The filtered collector calls the base artifact. By default it omits disabled
+entries, missing targets, rows without an image or launch string, and matches
+for GoldenDB or configured path rules. `CollectAll` bypasses these filters for
+the selected categories. Report counts for the recorded artifact and parameters.
+For empty results, check flow status and logs. An unavailable or incompatible
+GoldenDB can produce an error with zero rows. [Exchange artifact definition](https://github.com/Velocidex/velociraptor-docs/blob/c003ed3859674beaafa9a36ccbe777d3e0d76d42/content/exchange/artifacts/Autoruns.Filtered.yaml)
+
+For the `autoruns` hunt analysis profile,
 use [Dedup AI review and regex-only GoldenDB](#dedup-ai-review-and-regex-only-goldendb).
 Focused use cases and individual-host analysis retain their separate contracts.
 Database changes, offline candidate CSV review, legacy schema-6 maintenance,
@@ -461,8 +472,8 @@ guess it when the collection response provides the manifest path. A
 request-scoped `coverage.json` containing exported-file entries is also
 accepted.
 
-The command selects only exported `IG.Windows.Sysinternals.Autoruns` or
-`Windows.Sysinternals.Autoruns` files and writes:
+The command selects exported Autoruns files by the exact artifact recorded in
+the manifest and writes each residual CSV to the following path.
 
 ```text
 autoruns-golden-filter/<source>.golden-residual.csv

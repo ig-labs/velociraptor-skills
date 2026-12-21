@@ -1,1 +1,13 @@
-"""Shared autoruns operations."""
+"""Shared Autoruns artifact identities."""
+
+DEFAULT_AUTORUNS_ARTIFACT = "IG.Windows.Sysinternals.Autoruns"
+BASE_AUTORUNS_ARTIFACT = "Windows.Sysinternals.Autoruns"
+FILTERED_AUTORUNS_ARTIFACT = "Windows.Sysinternals.Autoruns.Filtered"
+LEGACY_FILTERED_AUTORUNS_ARTIFACT = "IG.Windows.Sysinternals.Autoruns.Filtered"
+
+COLLECTABLE_AUTORUNS_ARTIFACTS = (
+    DEFAULT_AUTORUNS_ARTIFACT,
+    BASE_AUTORUNS_ARTIFACT,
+    FILTERED_AUTORUNS_ARTIFACT,
+)
+SUPPORTED_AUTORUNS_ARTIFACTS = (*COLLECTABLE_AUTORUNS_ARTIFACTS, LEGACY_FILTERED_AUTORUNS_ARTIFACT)

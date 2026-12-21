@@ -16,6 +16,11 @@ REPO_ROOT = repository_root()
 from vraptor.artifacts import policy as artifact_policy
 from vraptor.artifacts import profiles as artifact_profiles
 from vraptor import context as engagement_context
+from vraptor.autoruns import (
+    COLLECTABLE_AUTORUNS_ARTIFACTS,
+    DEFAULT_AUTORUNS_ARTIFACT,
+    FILTERED_AUTORUNS_ARTIFACT,
+)
 from vraptor.logging import operations as operation_log
 from vraptor.artifacts import persistence as persistence_policy
 from vraptor.analyze import identity as run_identity
@@ -41,7 +46,8 @@ HUNT_PROFILES: dict[str, dict[str, Any]] = {
     "autoruns": {
         "description": "Autoruns collection for complete-stack dedup AI review with regex-only GoldenDB.",
         "collection_type": None,
-        "artifacts": ["IG.Windows.Sysinternals.Autoruns"],
+        "artifacts": [DEFAULT_AUTORUNS_ARTIFACT],
+        "artifact_choices": COLLECTABLE_AUTORUNS_ARTIFACTS,
         "env": [],
     },
     "detectraptor": {
@@ -296,11 +302,14 @@ def select_profile_artifact(profile: str, artifact_selector: str) -> str:
     if not selector:
         raise RuntimeError("Artifact selector cannot be empty.")
 
+    choices = HUNT_PROFILES[profile].get("artifact_choices", ())
+    if selector in choices:
+        return selector
     for spec in request.expected_specs:
         if selector in {spec.label, spec.artifact}:
             return spec.label
 
-    available = ", ".join(spec.label for spec in request.expected_specs)
+    available = ", ".join(choices or [spec.label for spec in request.expected_specs])
     raise RuntimeError(
         f"Artifact {selector!r} is not part of profile {profile!r}. "
         f"Available profile artifacts: {available}"
@@ -543,7 +552,7 @@ def build_hunt_tags(
         )
     if CURRENT_HUNT_GROUP:
         tags.append(f"dfir-group:{safe_description_value(CURRENT_HUNT_GROUP, limit=96)}")
-    if profile == "autoruns":
+    if profile.partition("--")[0] == "autoruns":
         tags.append("dfir-analysis:autoruns")
     return tags
 
@@ -553,7 +562,11 @@ def is_autoruns_hunt(row: dict[str, Any]) -> bool:
     if {"dfir-analysis:autoruns", "dfir-analysis:autoruns_test"}.intersection(hunt_tags(row)):
         return True
     parts = str(row.get("hunt_description") or "").split()
-    return len(parts) >= 5 and parts[0] == GENERIC_HUNT_NAMESPACE and parts[3] in {"autoruns", "autoruns_test"}
+    return (
+        len(parts) >= 5
+        and parts[0] == GENERIC_HUNT_NAMESPACE
+        and parts[3].partition("--")[0] in {"autoruns", "autoruns_test"}
+    )
 
 
 def combined_hunt_tags(
@@ -573,7 +586,7 @@ def single_hunt_target_name(profile: str | None, request: Any) -> str:
     spec_label = str(request.expected_specs[0].label)
     if profile:
         profile_request = build_request_for_profile(profile)
-        if len(profile_request.expected_specs) == 1:
+        if [spec.label for spec in profile_request.expected_specs] == [spec_label]:
             return profile
         return f"{profile}--{spec_label}"
     return spec_label
@@ -2539,6 +2552,9 @@ def create_hunt(
     signature = request_signature(request, target_os, include_labels, exclude_labels)
     description = build_hunt_description(investigation_id, target_name, signature, scope.requested_os)
     artifacts = unique_ordered([spec.artifact for spec in request.expected_specs])
+    if FILTERED_AUTORUNS_ARTIFACT in artifacts:
+        preflight = collection.preflight_artifact_availability(api, request)
+        collection.raise_for_missing_server_artifacts(preflight)
     specs_json = canonical_json([collection.spec_to_request_dict(spec) for spec in request.expected_specs])
     tags_json = canonical_json(
         combined_hunt_tags(
@@ -2756,7 +2772,7 @@ def load_saved_state(
     if artifact:
         selected_label = select_profile_artifact(profile, artifact)
         candidate_keys.append(f"{profile}--{selected_label}")
-        if len(profile_artifact_labels(profile)) == 1:
+        if profile_artifact_labels(profile) == [selected_label]:
             candidate_keys.append(profile)
     else:
         candidate_keys.append(profile)
@@ -3275,6 +3291,7 @@ def command_profiles() -> dict[str, Any]:
                 "requested_artifacts": request.requested_artifacts,
                 "expected_spec_arguments": collection.serialize_specs(request.expected_specs),
                 "requires_explicit_artifact_selection": len(request.expected_specs) != 1,
+                **({"artifact_choices": list(config["artifact_choices"])} if "artifact_choices" in config else {}),
             }
         )
     return {"profiles": profiles}

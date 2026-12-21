@@ -1125,201 +1125,7 @@
       "time_bound_support": "no"
     },
     "IG.Windows.Sysinternals.Autoruns": {
-      "analysis_routes": {
-        "ambiguous": "reasoning",
-        "chunk_review": "high-volume"
-      },
-      "review": {
-        "avoid_stack_fields": [],
-        "context_fields": [
-          "EntryLocation",
-          "Entry",
-          "Category",
-          "Signer",
-          "ImagePath",
-          "LaunchString",
-          "Profile",
-          "Description",
-          "Version",
-          "SHA256"
-        ],
-        "default_stack": "category",
-        "filter_fields": {
-          "Entry": "Entry",
-          "EntryLocation": "`Entry Location`",
-          "Fqdn": "Fqdn",
-          "ImagePath": "`Image Path`",
-          "LaunchString": "`Launch String`",
-          "Profile": "Profile",
-          "SHA256": "`SHA-256`",
-          "Signer": "Signer"
-        },
-        "filter_scope_fields": {
-          "Category": "Category"
-        },
-        "host_fields": [
-          "Fqdn",
-          "ClientId"
-        ],
-        "known_bad": [],
-        "live_vql_select": [
-          "`Entry Location` AS EntryLocation",
-          "Entry",
-          "Category",
-          "Signer",
-          "`Image Path` AS ImagePath",
-          "`Launch String` AS LaunchString",
-          "Profile",
-          "Description",
-          "Version",
-          "`SHA-256` AS SHA256",
-          "Fqdn",
-          "ClientId"
-        ],
-        "normalizers": [
-          {
-            "kind": "autoruns_user_path",
-            "mode": "first_non_empty",
-            "output": "NormalizedImagePath",
-            "source_fields": [
-              "ImagePath"
-            ]
-          },
-          {
-            "kind": "autoruns_user_path",
-            "mode": "first_non_empty",
-            "output": "NormalizedLaunchString",
-            "source_fields": [
-              "LaunchString"
-            ]
-          }
-        ],
-        "recommended_filters": [
-          "EntryLocation",
-          "Entry",
-          "ImagePath",
-          "LaunchString",
-          "Signer",
-          "SHA256"
-        ],
-        "sample_fields": [
-          "EntryLocation",
-          "Entry",
-          "Category",
-          "Signer",
-          "ImagePath",
-          "LaunchString",
-          "Profile",
-          "Description",
-          "Version",
-          "SHA256",
-          "HashKey",
-          "GoldenDBStatus",
-          "Fqdn",
-          "ClientId"
-        ],
-        "stacks": {
-          "autorun_path_entry": {
-            "analysis_role": "family_signature",
-            "dimensions": [
-              "EntryLocation",
-              "Entry",
-              "NormalizedImagePath",
-              "NormalizedLaunchString",
-              "Signer"
-            ],
-            "max_groups": 10000,
-            "metrics": [
-              "count",
-              "distinct_hosts"
-            ],
-            "analysis_route": "high-volume",
-            "priority": 30,
-            "purpose": "Stack Entry Location, Entry, user-normalized Image Path and Launch String, and Signer within each Category; suspicious or multi-variant groups are requeried for original entries and machines.",
-            "server_dimensions": [
-              "if(condition=`Entry Location` =~ '''(?-i)^[\\x00-\\x7f]*$''', then=lowcase(string=regex_transform(source=`Entry Location`, map=dict(`(?-i)%[lL][oO][cC][aA][lL][aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\local\", `(?-i)%[aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\roaming\", `(?-i)%[uU][sS][eE][rR][pP][rR][oO][fF][iI][lL][eE]%`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[uU][sS][eE][rR][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[dD][oO][cC][uU][mM][eE][nN][tT][sS]\\\\ [aA][nN][dD]\\\\ [sS][eE][tT][tT][iI][nN][gG][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[sS]\\\\-1\\\\-5\\\\-21\\\\-(?:[0-9]+-){3}[0-9]+`=\"SID\", `(?-i)%[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]%`=\"c:\\\\windows\", `(?-i)%[wW][iI][nN][dD][iI][rR]%`=\"c:\\\\windows\", `(?-i)^\\\\\\\\[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]\\\\\\\\`=\"c:\\\\windows\\\\\"), key=\"autoruns-path-v4\")), else=regex_transform(source=regex_transform(source=`Entry Location`, map=dict(`(?-i)%[lL][oO][cC][aA][lL][aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\local\", `(?-i)%[aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\roaming\", `(?-i)%[uU][sS][eE][rR][pP][rR][oO][fF][iI][lL][eE]%`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[uU][sS][eE][rR][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[dD][oO][cC][uU][mM][eE][nN][tT][sS]\\\\ [aA][nN][dD]\\\\ [sS][eE][tT][tT][iI][nN][gG][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[sS]\\\\-1\\\\-5\\\\-21\\\\-(?:[0-9]+-){3}[0-9]+`=\"SID\", `(?-i)%[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]%`=\"c:\\\\windows\", `(?-i)%[wW][iI][nN][dD][iI][rR]%`=\"c:\\\\windows\", `(?-i)^\\\\\\\\[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]\\\\\\\\`=\"c:\\\\windows\\\\\"), key=\"autoruns-path-v4\"), map=dict(`(?-i)A`='a', `(?-i)B`='b', `(?-i)C`='c', `(?-i)D`='d', `(?-i)E`='e', `(?-i)F`='f', `(?-i)G`='g', `(?-i)H`='h', `(?-i)I`='i', `(?-i)J`='j', `(?-i)K`='k', `(?-i)L`='l', `(?-i)M`='m', `(?-i)N`='n', `(?-i)O`='o', `(?-i)P`='p', `(?-i)Q`='q', `(?-i)R`='r', `(?-i)S`='s', `(?-i)T`='t', `(?-i)U`='u', `(?-i)V`='v', `(?-i)W`='w', `(?-i)X`='x', `(?-i)Y`='y', `(?-i)Z`='z'), key=\"autoruns-ascii-v4\"))",
-              "if(condition=Entry =~ '''(?-i)^[\\x00-\\x7f]*$''', then=lowcase(string=Entry), else=regex_transform(source=Entry, map=dict(`(?-i)A`='a', `(?-i)B`='b', `(?-i)C`='c', `(?-i)D`='d', `(?-i)E`='e', `(?-i)F`='f', `(?-i)G`='g', `(?-i)H`='h', `(?-i)I`='i', `(?-i)J`='j', `(?-i)K`='k', `(?-i)L`='l', `(?-i)M`='m', `(?-i)N`='n', `(?-i)O`='o', `(?-i)P`='p', `(?-i)Q`='q', `(?-i)R`='r', `(?-i)S`='s', `(?-i)T`='t', `(?-i)U`='u', `(?-i)V`='v', `(?-i)W`='w', `(?-i)X`='x', `(?-i)Y`='y', `(?-i)Z`='z'), key=\"autoruns-ascii-v4\"))",
-              "if(condition=`Image Path` =~ '''(?-i)^[\\x00-\\x7f]*$''', then=lowcase(string=regex_transform(source=`Image Path`, map=dict(`(?-i)%[lL][oO][cC][aA][lL][aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\local\", `(?-i)%[aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\roaming\", `(?-i)%[uU][sS][eE][rR][pP][rR][oO][fF][iI][lL][eE]%`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[uU][sS][eE][rR][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[dD][oO][cC][uU][mM][eE][nN][tT][sS]\\\\ [aA][nN][dD]\\\\ [sS][eE][tT][tT][iI][nN][gG][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[sS]\\\\-1\\\\-5\\\\-21\\\\-(?:[0-9]+-){3}[0-9]+`=\"SID\", `(?-i)%[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]%`=\"c:\\\\windows\", `(?-i)%[wW][iI][nN][dD][iI][rR]%`=\"c:\\\\windows\", `(?-i)^\\\\\\\\[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]\\\\\\\\`=\"c:\\\\windows\\\\\"), key=\"autoruns-path-v4\")), else=regex_transform(source=regex_transform(source=`Image Path`, map=dict(`(?-i)%[lL][oO][cC][aA][lL][aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\local\", `(?-i)%[aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\roaming\", `(?-i)%[uU][sS][eE][rR][pP][rR][oO][fF][iI][lL][eE]%`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[uU][sS][eE][rR][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[dD][oO][cC][uU][mM][eE][nN][tT][sS]\\\\ [aA][nN][dD]\\\\ [sS][eE][tT][tT][iI][nN][gG][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[sS]\\\\-1\\\\-5\\\\-21\\\\-(?:[0-9]+-){3}[0-9]+`=\"SID\", `(?-i)%[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]%`=\"c:\\\\windows\", `(?-i)%[wW][iI][nN][dD][iI][rR]%`=\"c:\\\\windows\", `(?-i)^\\\\\\\\[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]\\\\\\\\`=\"c:\\\\windows\\\\\"), key=\"autoruns-path-v4\"), map=dict(`(?-i)A`='a', `(?-i)B`='b', `(?-i)C`='c', `(?-i)D`='d', `(?-i)E`='e', `(?-i)F`='f', `(?-i)G`='g', `(?-i)H`='h', `(?-i)I`='i', `(?-i)J`='j', `(?-i)K`='k', `(?-i)L`='l', `(?-i)M`='m', `(?-i)N`='n', `(?-i)O`='o', `(?-i)P`='p', `(?-i)Q`='q', `(?-i)R`='r', `(?-i)S`='s', `(?-i)T`='t', `(?-i)U`='u', `(?-i)V`='v', `(?-i)W`='w', `(?-i)X`='x', `(?-i)Y`='y', `(?-i)Z`='z'), key=\"autoruns-ascii-v4\"))",
-              "if(condition=`Launch String` =~ '''(?-i)^[\\x00-\\x7f]*$''', then=lowcase(string=regex_transform(source=`Launch String`, map=dict(`(?-i)%[lL][oO][cC][aA][lL][aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\local\", `(?-i)%[aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\roaming\", `(?-i)%[uU][sS][eE][rR][pP][rR][oO][fF][iI][lL][eE]%`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[uU][sS][eE][rR][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[dD][oO][cC][uU][mM][eE][nN][tT][sS]\\\\ [aA][nN][dD]\\\\ [sS][eE][tT][tT][iI][nN][gG][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[sS]\\\\-1\\\\-5\\\\-21\\\\-(?:[0-9]+-){3}[0-9]+`=\"SID\", `(?-i)%[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]%`=\"c:\\\\windows\", `(?-i)%[wW][iI][nN][dD][iI][rR]%`=\"c:\\\\windows\", `(?-i)^\\\\\\\\[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]\\\\\\\\`=\"c:\\\\windows\\\\\"), key=\"autoruns-path-v4\")), else=regex_transform(source=regex_transform(source=`Launch String`, map=dict(`(?-i)%[lL][oO][cC][aA][lL][aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\local\", `(?-i)%[aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\roaming\", `(?-i)%[uU][sS][eE][rR][pP][rR][oO][fF][iI][lL][eE]%`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[uU][sS][eE][rR][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[dD][oO][cC][uU][mM][eE][nN][tT][sS]\\\\ [aA][nN][dD]\\\\ [sS][eE][tT][tT][iI][nN][gG][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[sS]\\\\-1\\\\-5\\\\-21\\\\-(?:[0-9]+-){3}[0-9]+`=\"SID\", `(?-i)%[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]%`=\"c:\\\\windows\", `(?-i)%[wW][iI][nN][dD][iI][rR]%`=\"c:\\\\windows\", `(?-i)^\\\\\\\\[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]\\\\\\\\`=\"c:\\\\windows\\\\\"), key=\"autoruns-path-v4\"), map=dict(`(?-i)A`='a', `(?-i)B`='b', `(?-i)C`='c', `(?-i)D`='d', `(?-i)E`='e', `(?-i)F`='f', `(?-i)G`='g', `(?-i)H`='h', `(?-i)I`='i', `(?-i)J`='j', `(?-i)K`='k', `(?-i)L`='l', `(?-i)M`='m', `(?-i)N`='n', `(?-i)O`='o', `(?-i)P`='p', `(?-i)Q`='q', `(?-i)R`='r', `(?-i)S`='s', `(?-i)T`='t', `(?-i)U`='u', `(?-i)V`='v', `(?-i)W`='w', `(?-i)X`='x', `(?-i)Y`='y', `(?-i)Z`='z'), key=\"autoruns-ascii-v4\"))",
-              "if(condition=Signer =~ '''(?-i)^[\\x00-\\x7f]*$''', then=lowcase(string=Signer), else=regex_transform(source=Signer, map=dict(`(?-i)A`='a', `(?-i)B`='b', `(?-i)C`='c', `(?-i)D`='d', `(?-i)E`='e', `(?-i)F`='f', `(?-i)G`='g', `(?-i)H`='h', `(?-i)I`='i', `(?-i)J`='j', `(?-i)K`='k', `(?-i)L`='l', `(?-i)M`='m', `(?-i)N`='n', `(?-i)O`='o', `(?-i)P`='p', `(?-i)Q`='q', `(?-i)R`='r', `(?-i)S`='s', `(?-i)T`='t', `(?-i)U`='u', `(?-i)V`='v', `(?-i)W`='w', `(?-i)X`='x', `(?-i)Y`='y', `(?-i)Z`='z'), key=\"autoruns-ascii-v4\"))"
-            ]
-          },
-          "autorun_signature": {
-            "analysis_role": "signature",
-            "dimensions": [
-              "NormalizedImagePath",
-              "NormalizedLaunchString",
-              "Signer"
-            ],
-            "max_groups": 10000,
-            "metrics": [
-              "count",
-              "distinct_hosts"
-            ],
-            "analysis_route": "high-volume",
-            "priority": 20,
-            "purpose": "Hash normalized Image Path, Launch String, and Signer, in that order, as the reusable Autoruns GoldenDB identity; retain Category separately as informational context rather than a hash input.",
-            "server_dimensions": [
-              "hash(accessor=\"data\", hashselect=\"SHA1\", path=serialize(item=dict(ImagePath=if(condition=`Image Path` =~ '''(?-i)^[\\x00-\\x7f]*$''', then=lowcase(string=regex_transform(source=`Image Path`, map=dict(`(?-i)%[lL][oO][cC][aA][lL][aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\local\", `(?-i)%[aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\roaming\", `(?-i)%[uU][sS][eE][rR][pP][rR][oO][fF][iI][lL][eE]%`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[uU][sS][eE][rR][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[dD][oO][cC][uU][mM][eE][nN][tT][sS]\\\\ [aA][nN][dD]\\\\ [sS][eE][tT][tT][iI][nN][gG][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[sS]\\\\-1\\\\-5\\\\-21\\\\-(?:[0-9]+-){3}[0-9]+`=\"SID\", `(?-i)%[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]%`=\"c:\\\\windows\", `(?-i)%[wW][iI][nN][dD][iI][rR]%`=\"c:\\\\windows\", `(?-i)^\\\\\\\\[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]\\\\\\\\`=\"c:\\\\windows\\\\\"), key=\"autoruns-path-v4\")), else=regex_transform(source=regex_transform(source=`Image Path`, map=dict(`(?-i)%[lL][oO][cC][aA][lL][aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\local\", `(?-i)%[aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\roaming\", `(?-i)%[uU][sS][eE][rR][pP][rR][oO][fF][iI][lL][eE]%`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[uU][sS][eE][rR][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[dD][oO][cC][uU][mM][eE][nN][tT][sS]\\\\ [aA][nN][dD]\\\\ [sS][eE][tT][tT][iI][nN][gG][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[sS]\\\\-1\\\\-5\\\\-21\\\\-(?:[0-9]+-){3}[0-9]+`=\"SID\", `(?-i)%[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]%`=\"c:\\\\windows\", `(?-i)%[wW][iI][nN][dD][iI][rR]%`=\"c:\\\\windows\", `(?-i)^\\\\\\\\[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]\\\\\\\\`=\"c:\\\\windows\\\\\"), key=\"autoruns-path-v4\"), map=dict(`(?-i)A`='a', `(?-i)B`='b', `(?-i)C`='c', `(?-i)D`='d', `(?-i)E`='e', `(?-i)F`='f', `(?-i)G`='g', `(?-i)H`='h', `(?-i)I`='i', `(?-i)J`='j', `(?-i)K`='k', `(?-i)L`='l', `(?-i)M`='m', `(?-i)N`='n', `(?-i)O`='o', `(?-i)P`='p', `(?-i)Q`='q', `(?-i)R`='r', `(?-i)S`='s', `(?-i)T`='t', `(?-i)U`='u', `(?-i)V`='v', `(?-i)W`='w', `(?-i)X`='x', `(?-i)Y`='y', `(?-i)Z`='z'), key=\"autoruns-ascii-v4\")), LaunchString=if(condition=`Launch String` =~ '''(?-i)^[\\x00-\\x7f]*$''', then=lowcase(string=regex_transform(source=`Launch String`, map=dict(`(?-i)%[lL][oO][cC][aA][lL][aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\local\", `(?-i)%[aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\roaming\", `(?-i)%[uU][sS][eE][rR][pP][rR][oO][fF][iI][lL][eE]%`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[uU][sS][eE][rR][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[dD][oO][cC][uU][mM][eE][nN][tT][sS]\\\\ [aA][nN][dD]\\\\ [sS][eE][tT][tT][iI][nN][gG][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[sS]\\\\-1\\\\-5\\\\-21\\\\-(?:[0-9]+-){3}[0-9]+`=\"SID\", `(?-i)%[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]%`=\"c:\\\\windows\", `(?-i)%[wW][iI][nN][dD][iI][rR]%`=\"c:\\\\windows\", `(?-i)^\\\\\\\\[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]\\\\\\\\`=\"c:\\\\windows\\\\\"), key=\"autoruns-path-v4\")), else=regex_transform(source=regex_transform(source=`Launch String`, map=dict(`(?-i)%[lL][oO][cC][aA][lL][aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\local\", `(?-i)%[aA][pP][pP][dD][aA][tT][aA]%`=\"c:\\\\users\\\\USER\\\\appdata\\\\roaming\", `(?-i)%[uU][sS][eE][rR][pP][rR][oO][fF][iI][lL][eE]%`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[uU][sS][eE][rR][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[cC]:\\\\\\\\[dD][oO][cC][uU][mM][eE][nN][tT][sS]\\\\ [aA][nN][dD]\\\\ [sS][eE][tT][tT][iI][nN][gG][sS]\\\\\\\\[^\\\\\\\\]+`=\"c:\\\\users\\\\USER\", `(?-i)[sS]\\\\-1\\\\-5\\\\-21\\\\-(?:[0-9]+-){3}[0-9]+`=\"SID\", `(?-i)%[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]%`=\"c:\\\\windows\", `(?-i)%[wW][iI][nN][dD][iI][rR]%`=\"c:\\\\windows\", `(?-i)^\\\\\\\\[sS][yY][sS][tT][eE][mM][rR][oO][oO][tT]\\\\\\\\`=\"c:\\\\windows\\\\\"), key=\"autoruns-path-v4\"), map=dict(`(?-i)A`='a', `(?-i)B`='b', `(?-i)C`='c', `(?-i)D`='d', `(?-i)E`='e', `(?-i)F`='f', `(?-i)G`='g', `(?-i)H`='h', `(?-i)I`='i', `(?-i)J`='j', `(?-i)K`='k', `(?-i)L`='l', `(?-i)M`='m', `(?-i)N`='n', `(?-i)O`='o', `(?-i)P`='p', `(?-i)Q`='q', `(?-i)R`='r', `(?-i)S`='s', `(?-i)T`='t', `(?-i)U`='u', `(?-i)V`='v', `(?-i)W`='w', `(?-i)X`='x', `(?-i)Y`='y', `(?-i)Z`='z'), key=\"autoruns-ascii-v4\")), Signer=if(condition=Signer =~ '''(?-i)^[\\x00-\\x7f]*$''', then=lowcase(string=Signer), else=regex_transform(source=Signer, map=dict(`(?-i)A`='a', `(?-i)B`='b', `(?-i)C`='c', `(?-i)D`='d', `(?-i)E`='e', `(?-i)F`='f', `(?-i)G`='g', `(?-i)H`='h', `(?-i)I`='i', `(?-i)J`='j', `(?-i)K`='k', `(?-i)L`='l', `(?-i)M`='m', `(?-i)N`='n', `(?-i)O`='o', `(?-i)P`='p', `(?-i)Q`='q', `(?-i)R`='r', `(?-i)S`='s', `(?-i)T`='t', `(?-i)U`='u', `(?-i)V`='v', `(?-i)W`='w', `(?-i)X`='x', `(?-i)Y`='y', `(?-i)Z`='z'), key=\"autoruns-ascii-v4\"))), format=\"json\")).SHA1"
-            ]
-          },
-          "category": {
-            "analysis_role": "scope",
-            "dimensions": [
-              "Category"
-            ],
-            "max_groups": 10000,
-            "metrics": [
-              "count",
-              "distinct_hosts"
-            ],
-            "analysis_route": "high-volume",
-            "priority": 10,
-            "purpose": "Partition the large Autoruns inventory by persistence mechanism before any path or signer comparison.",
-            "server_dimensions": [
-              "Category"
-            ],
-            "server_scope_aliases": [
-              "Category"
-            ]
-          }
-        },
-        "strategy": "category_signature_stack",
-        "timestamp_fields": [],
-        "vql_select": [
-          "`Entry Location` AS EntryLocation",
-          "Entry",
-          "Category",
-          "Signer",
-          "`Image Path` AS ImagePath",
-          "`Launch String` AS LaunchString",
-          "Profile",
-          "Description",
-          "Version",
-          "`SHA-256` AS SHA256",
-          "Fqdn",
-          "ClientId"
-        ]
-      },
-      "row_volume_risk": "high",
-      "selection": {
-        "bias": "Autoruns produces broad, mostly benign persistence inventory across common Windows autorun categories.",
-        "fallback_artifacts": [
-          "Windows.Packs.Persistence",
-          "Windows.Persistence.PermanentWMIEvents"
-        ],
-        "interpretation_caveat": "Category establishes persistence mechanism context; suspiciousness requires path, signer, launch-string, and hash review.",
-        "preferred_use_case": "Cross-host autorun and persistence review grouped first by Autoruns category.",
-        "question_shapes": [
-          "cross-host",
-          "artifact-inventory"
-        ],
-        "windows_skills": [
-          "velociraptor-host-analysis"
-        ]
-      },
-      "signal_type": "persistence",
-      "time_bound_support": "no"
+      "extends": "Windows.Sysinternals.Autoruns"
     },
     "Windows.Detection.Amcache": {
       "analysis_routes": {
@@ -2606,6 +2412,7 @@
         "bias": "Usually low volume but can be empty depending on acquisition context.",
         "fallback_artifacts": [
           "Windows.Sysinternals.Autoruns",
+          "Windows.Sysinternals.Autoruns.Filtered",
           "Windows.Registry.Hunter"
         ],
         "interpretation_caveat": "Run on live systems; empty output is not universal proof of absence.",
@@ -3148,6 +2955,13 @@
       },
       "signal_type": "persistence",
       "time_bound_support": "no"
+    },
+    "Windows.Sysinternals.Autoruns.Filtered": {
+      "extends": "Windows.Sysinternals.Autoruns",
+      "selection": {
+        "bias": "The default collection omits disabled entries, missing files and entries matching configured known-good rules.",
+        "interpretation_caveat": "Counts cover returned entries in the selected categories. CollectAll bypasses source filtering. Check flow errors and GoldenDB availability before interpreting an empty filtered result."
+      }
     },
     "Windows.System.Pslist": {
       "analysis_routes": {

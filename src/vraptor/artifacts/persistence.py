@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
+from vraptor.autoruns import SUPPORTED_AUTORUNS_ARTIFACTS
 from vraptor.common.hashing import sha256_file as _file_sha256
 
 
@@ -720,7 +721,7 @@ def classify_analysis_file(
                     and provenance["source_complete"] is True
                     and provenance["content"] == ("count_filtered_residual_stacks" if expected_schema == "autoruns-review-v4" else "complete_residual_stacks")
                     and (expected_schema in {"autoruns-review-v3", "autoruns-review-v4"} or provenance["source_stats"])
-                    and provenance["artifact"] in {"IG.Windows.Sysinternals.Autoruns", "Windows.Sysinternals.Autoruns"}
+                    and provenance["artifact"] in SUPPORTED_AUTORUNS_ARTIFACTS
                     and f"hunt:{provenance['hunt_id']}" in source_ids
                     and counts["SourceRows"] == counts["EligibleRows"] + counts["ExcludedRows"]
                     and counts["EligibleRows"] == high_count_rows + counts["MatchedRows"] + counts["ResidualRows"]

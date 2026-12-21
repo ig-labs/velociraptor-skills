@@ -953,6 +953,27 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
         )
         self.assertNotIn("persistence", self.module.ALL_COLLECTION_GROUPS)
 
+    def test_legacy_groups_prefer_only_explicit_autoruns_variants(self):
+        base = "Windows.Sysinternals.Autoruns"
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        for group in ("all", "persistence", "persistence-expanded"):
+            default = self.module.build_request(group, [], [])
+            for explicit, selected in (([], [base]), ([filtered], [filtered]), ([base, filtered], [base, filtered])):
+                with self.subTest(group=group, explicit=explicit):
+                    requested = self.module.build_request(group, explicit, [])
+                    expected = [name for name in default.requested_artifacts if name != base]
+                    self.assertCountEqual(requested.requested_artifacts, expected + selected)
+                    variants = [spec.artifact for spec in requested.expected_specs if spec.artifact in (base, filtered)]
+                    self.assertEqual(variants, selected)
+
+    def test_filtered_autoruns_zero_row_fallback_preserves_upstream_coverage_caveat(self):
+        for artifact in ("Windows.Sysinternals.Autoruns.Filtered", "IG.Windows.Sysinternals.Autoruns.Filtered"):
+            with self.subTest(artifact=artifact):
+                rule = self.module.zero_row_fallback_for_artifact(artifact)
+                self.assertEqual(rule["recommended_artifacts"], ["Windows.Sysinternals.Autoruns"])
+                self.assertIn("GoldenDB errors", rule["reason"])
+                self.assertIn("CollectAll", rule["reason"])
+
     def test_flow_parses_server_compiled_collector_arguments(self):
         flow = self.module.flow_from_row(
             {
@@ -1582,6 +1603,36 @@ class RunVelociraptorCollectionTest(unittest.TestCase):
                     )
             finally:
                 self.module.CASE_ROOT = original_case_root
+
+    def test_supersession_preserves_definition_availability_but_omits_dependency_blocked_source(self):
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        base = "Windows.Sysinternals.Autoruns"
+        services = "Windows.System.Services"
+        api = mock.Mock()
+        api.query_file.return_value = [{"name": services}, {"name": filtered}]
+        client = self.module.ClientRecord(client_id="C.1234", hostname="host01", last_seen="")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(self.module, "CASE_ROOT", Path(directory)):
+            request = self.module.build_request(None, [services, filtered], [])
+            with self.assertRaisesRegex(RuntimeError, "missing artifact dependencies"):
+                self.module.ensure_collection(api, "IR1", "host01", request, 60, False, client=client)
+            state = self.module.read_state(self.module.get_state_path("IR1", "host01"))
+            preflight = state["artifact_preflight"]
+            self.assertEqual(set(preflight["available_artifacts"]), {filtered, services})
+            self.assertEqual(preflight["missing_artifacts"], [])
+            self.assertEqual(preflight["missing_dependencies"], [base])
+            replacement = self.module.build_request(None, [services], [])
+            replacement.supersedes_request_id = state["request_id"]
+            replacement.unavailable_artifacts = [filtered]
+            self.module.validate_request_supersession("IR1", "host01", replacement, client=client)
+            self.assertEqual(preflight["dependency_blocked_artifacts"], [filtered])
+            for excluded in ([], [base], [base, filtered], [services, filtered]):
+                with self.subTest(excluded=excluded), self.assertRaisesRegex(RuntimeError, "exactly match"):
+                    replacement.unavailable_artifacts = excluded
+                    self.module.validate_request_supersession("IR1", "host01", replacement, client=client)
+            replacement.unavailable_artifacts = [filtered]
+            replacement.expected_specs = self.module.build_expected_specs([services, base])
+            with self.assertRaisesRegex(RuntimeError, "complete supported"):
+                self.module.validate_request_supersession("IR1", "host01", replacement, client=client)
 
     def test_superseded_request_rejects_prior_flow_ownership(self):
         original_case_root = self.module.CASE_ROOT

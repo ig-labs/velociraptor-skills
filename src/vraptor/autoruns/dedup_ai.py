@@ -141,7 +141,7 @@ def validate_result(result, rows):
 def review_saved(stats_path, *, database, hunt_id, artifact, hunt_root,
                  execution=None, executor=None, maximum_evidence_tokens=6000, progress=None,
                  skip_ai=False, max_total_rows=None, started_at=None, fresh_review=False,
-                 capture_context=None):
+                 capture_context=None, acquisition_scope=None):
     """Run under hunt_lock, using only canonical state for completed AI reuse."""
     def emit(phase, status="running", **fields):
         if progress is not None:
@@ -166,6 +166,8 @@ def review_saved(stats_path, *, database, hunt_id, artifact, hunt_root,
         source_selection=selection, elapsed_seconds=round(time.monotonic()-started_at, 3))
     provenance = {k: stats[k] for k in ("hunt_id", "artifact", "source_contract", "max_total_rows",
         "database_sha256", "query_environment_sha256", "review_csv_sha256")}
+    if acquisition_scope is not None:
+        prepared["acquisition_scope"] = provenance["acquisition_scope"] = acquisition_scope
     provenance.update(capture_context or {}, review_contract=CONTRACT, counts=stats["counts"])
     if not fresh_review:
         published = publication.publish(hunt_root, stats_path, stats, prepared)
@@ -220,7 +222,7 @@ def review_saved(stats_path, *, database, hunt_id, artifact, hunt_root,
                 result_review="partial" if selection["excluded_group_count"] else "complete",
                 canonical_analysis_written=False, cache_hit=False, cache_status=cache_status,
                 manifest=result["manifest"], elapsed_seconds=round(time.monotonic()-started_at, 3),
-                chat_summary=f"Fresh Autoruns capture review completed for {len(rows):,} residual identities. "
+                chat_summary=f"Fresh Autoruns capture review of {artifact} completed for {len(rows):,} residual identities. "
                              f"The count cutoff excluded {selection['excluded_group_count']:,} identities "
                              f"representing {selection['excluded_row_count']:,} source records.")
         report = dict(prepared, status="complete", ai_review_status="complete", review_complete=True,

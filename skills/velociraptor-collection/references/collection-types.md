@@ -38,9 +38,21 @@ Run the same exact capability-aware request with safe reuse:
 ```
 
 Custom lane combinations use repeated `--collection-group` and require an
-explicit `--target-mode live|mapped-disk`. Do not combine policy bundles or
-groups with legacy `--collection-type`, explicit `--artifact`, or artifact
-parameter flags.
+explicit `--target-mode live|mapped-disk`. For a live request containing
+`persistence-state`, `--artifact Windows.Sysinternals.Autoruns.Filtered` pins
+only the Autoruns source. Other group members follow their usual selection rules.
+Use either form with `collect plan` or `collect ensure`:
+
+```text
+--bundle ir-standard-live --artifact Windows.Sysinternals.Autoruns.Filtered
+--collection-group persistence-state --target-mode live --artifact Windows.Sysinternals.Autoruns.Filtered
+```
+
+Preflight blocks an explicit pin if the server lacks the wrapper or its
+`Windows.Sysinternals.Autoruns` dependency. Mapped-disk requests and groups
+without Autoruns reject the pin. Other explicit artifact selectors, legacy
+`--collection-type` and artifact parameter flags remain incompatible with bundles
+and groups.
 
 ## IR evidence groups
 
@@ -137,7 +149,12 @@ This is live-only and not applicable to an offline or mapped-disk client.
 - `Windows.Persistence.PermanentWMIEvents`
 - `Windows.Sysinternals.Autoruns`
 
-Standalone `persistence` contains only Autoruns.
+Standalone `persistence` contains only Autoruns. Both legacy persistence types
+use `Windows.Sysinternals.Autoruns` by default. Add
+`--artifact Windows.Sysinternals.Autoruns.Filtered` to either type to select
+the filtered collector while retaining the other members. The filtered
+collector requires the base artifact in the server catalog. See
+[Autoruns source selection](../../velociraptor-hunting/references/windows-persistence-autoruns.md#autoruns-source-selection).
 
 ### lateral-movement
 

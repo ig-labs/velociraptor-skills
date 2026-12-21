@@ -33,6 +33,7 @@ from vraptor import paths as dfir_paths
 from vraptor.common.hashing import canonical_json
 from vraptor.common.hashing import sha256_file as file_sha256
 from vraptor import api as velociraptor_api
+from vraptor.autoruns import DEFAULT_AUTORUNS_ARTIFACT, SUPPORTED_AUTORUNS_ARTIFACTS
 from vraptor.autoruns import pipeline as autoruns
 from vraptor.autoruns import regex as autoruns_regex
 from vraptor import context as engagement_context
@@ -48,11 +49,6 @@ DEFAULT_TOOL_VERSION = "current"
 DEFAULT_TOOL_FILENAME = "autoruns-golden.sqlite"
 FILTER_STATUS_FIELD = "GoldenDBStatus"
 FILTER_HASH_FIELD = "HashKey"
-DEFAULT_AUTORUNS_ARTIFACT = "IG.Windows.Sysinternals.Autoruns"
-SUPPORTED_AUTORUNS_ARTIFACTS = (
-    DEFAULT_AUTORUNS_ARTIFACT,
-    "Windows.Sysinternals.Autoruns",
-)
 AUTORUNS_GOLDEN_DELTA_FILENAME = "autoruns-golden-delta.sqlite"
 AUTORUNS_GOLDEN_DELTA_MANIFEST_FILENAME = "autoruns-golden-delta.json"
 AUTORUNS_POTENTIAL_GOLDEN_FILENAME = "autoruns_potential_golden.csv"
@@ -1749,11 +1745,7 @@ def _manifest_autoruns_sources(
         seen.add(path)
         sources.append((artifact, path))
     if not sources:
-        raise RuntimeError(
-            "Collection manifest contains no exported "
-            "IG.Windows.Sysinternals.Autoruns or "
-            "Windows.Sysinternals.Autoruns results."
-        )
+        raise RuntimeError("Collection manifest contains no exported Sysinternals Autoruns results.")
     return sources
 
 

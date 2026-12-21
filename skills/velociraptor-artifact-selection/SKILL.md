@@ -114,8 +114,8 @@ artifact request fails server artifact preflight:
 7. Return the selected workflow owner, failed request ID, supported artifacts,
    unavailable artifacts, proposed command, and coverage limitation. The command
    must include `--supersedes-request-id FAILED_ID`, repeated
-   `--unavailable-artifact` values for the exact missing set, and repeated
-   `--artifact` values for the exact available set.
+   `--unavailable-artifact` for every missing or dependency-blocked requested artifact,
+   and repeated `--artifact` for the complete runnable remainder.
 8. Runtime validation rejects stale or incomplete partitions and requests that
    already own flows. The final report retains supersession provenance and
    cannot claim complete baseline coverage. Do not create readiness manifests,
@@ -428,8 +428,8 @@ Use these only when needed:
   Canonical built-in selection, review, stack, normalization, and analysis-route
   profiles for supported artifacts.
 - [references/artifact-field-optimization.md](references/artifact-field-optimization.md)
-  Profile schema rules plus the human review checklist for artifact fields,
-  fixed schemas, unprofiled artifacts, and projection priorities.
+  Profile schema rules, including field reuse for filtered Autoruns, and the
+  review checklist for fixed schemas, unprofiled artifacts, and projections.
 - [references/field-selection-rules.md](references/field-selection-rules.md)
   Deterministic rules and output contract for automated field-selection
   proposals.

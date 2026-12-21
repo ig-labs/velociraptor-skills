@@ -217,6 +217,8 @@ selected evidence; see [reporting policy](docs/reference/reporting-policy.md).
 Autoruns uses native deduplication and regex filtering with the schema-10
 GoldenDB; maintain its reviewed CSV and generated database together using the
 [GoldenDB workflow](src/vraptor/resources/golden/README.md).
+Use the [Autoruns source selection guide](skills/velociraptor-hunting/references/windows-persistence-autoruns.md#autoruns-source-selection)
+to request filtered results and interpret their coverage.
 
 Current workflows also support failed-stage analysis recovery with `--retry-failed`,
 opt-in evidence-bearing prompt debugging, and direct read-only mapping of supported

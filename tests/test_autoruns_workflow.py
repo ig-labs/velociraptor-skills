@@ -1,6 +1,7 @@
 """Public Autoruns profile routing, retirement and collection isolation."""
 import contextlib
 import copy
+import csv
 import io
 import json
 import tempfile
@@ -67,6 +68,56 @@ class AutorunsWorkflowTest(unittest.TestCase):
              mock.patch.object(workflow.live_hunt_analysis, "analyze_live_hunt", side_effect=AssertionError("legacy review")):
             self.assertEqual(workflow.command_analyze(args), {"action":"autoruns"})
         review.assert_called_once_with(args)
+
+    def test_mixed_saved_hunt_reviews_only_the_requested_filtered_stream(self):
+        from vraptor import cli
+        from vraptor.autoruns import dedup_ai, regex_store
+        from vraptor.resources import resource_root
+        from tests.test_autoruns_regex_review import execute, row
+
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        legacy = "IG.Windows.Sysinternals.Autoruns.Filtered"
+        streams = {
+            "Windows.Sysinternals.Autoruns": [row(image="full-only.exe")],
+            filtered: [row(image="filtered-only.exe")],
+            legacy: [],
+        }
+        database = resource_root() / "golden" / "autoruns-golden.sqlite"
+
+        def query_batches(query, env, **kwargs):
+            self.assertIn("hunt_results(hunt_id=HuntId, artifact=ArtifactName)", query)
+            self.assertEqual(env["HuntId"], "H.fixture")
+            rows = streams[env["ArtifactName"]]
+            return iter([execute(rows, config=regex_store.load(database),
+                                 vql_file=dedup_ai.template(), max_total_rows=20)])
+
+        for artifact, images in ((filtered, ["filtered-only.exe"]), (legacy, [])):
+            with (
+                self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as root,
+                mock.patch.object(workflow, "validate_live_engagement", return_value=None),
+                mock.patch.object(workflow, "resolve_api_client", return_value=Path(root) / "api.yaml"),
+                mock.patch.object(workflow, "VeloApiClient") as client,
+                mock.patch.object(workflow.generic, "query_single_hunt", return_value={"artifacts": list(streams)}),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+            ):
+                api = client.return_value.__enter__.return_value
+                api.org_id = "root"
+                api.query_batches.side_effect = query_batches
+                exit_code = cli.analyze([
+                    "--hunt-id", "H.fixture", "--id", "fixture", "--case-root", root,
+                    "--profile", "autoruns", "--artifact", artifact, "--autoruns-golden-db", str(database),
+                    "--skip-ai", "--no-progress", "--json",
+                ])
+                result = json.loads(stdout.getvalue())
+                self.assertEqual((exit_code, result["status"]), (2, "prepared"))
+                receipt = json.loads(Path(result["report_json"]).read_text())["specialized_analysis"]["autoruns_review"]
+                self.assertEqual((receipt["artifact"], receipt["counts"]["SourceRows"]), (artifact, len(images)))
+                self.assertEqual(receipt["target_execution"], "not_assessed")
+                self.assertIn(f"rows returned by `{artifact}`", result["chat_summary"])
+                if not images:
+                    self.assertIn("Check collection status and logs", result["chat_summary"])
+                with Path(result["analysis_review_csv"]).open(newline="") as handle:
+                    self.assertEqual([record["ImagePath"] for record in csv.DictReader(handle)], images)
 
     def test_general_autoruns_fails_before_any_hunt_is_processed(self):
         # Even when Autoruns occurs later in a group, no preceding hunt is retried/reviewed.

@@ -21,6 +21,7 @@ from vraptor.analyze import host as collection_analysis
 from vraptor.analyze import source as review_source
 from vraptor.hunt import command as hunt_workflow
 from vraptor.artifacts import persistence as persistence_policy
+from vraptor.common.hashing import sha256_json
 from tests import test_autoruns_regex as legacy_tests
 from tests.test_autoruns_regex import EXACT, RULE
 from tests.test_autoruns_regex_review import execute, requires_velociraptor, row
@@ -813,6 +814,51 @@ class DedupAiTest(unittest.TestCase):
             self.assertEqual(len(Path(result["potential_golden_csv"]).read_text().splitlines()), 1 if skip else 2)
             self.assertFalse(list((self.root/"live/fixture/hunts").glob(".autoruns-runtime-*")))
         executor.assert_called_once()
+
+    def test_filtered_review_refreshes_acquisition_scope_on_model_cache_hit(self):
+        filtered = "Windows.Sysinternals.Autoruns.Filtered"
+        full = "Windows.Sysinternals.Autoruns"
+        stream = execute([row("host", image="unknown.exe")], config=db.load(self.database),
+                         vql_file=dedup.template(), max_total_rows=20)
+        runner = Mock()
+        runner.run = AsyncMock(return_value=Mock(status="succeeded", output="END\n", usage={}))
+        args = hunt_workflow.parse_args([
+            "analyze", "--id", "fixture", "--case-root", str(self.root),
+            "--profile", "autoruns", "--hunt-id", "H.test", "--artifact", filtered,
+            "--autoruns-golden-db", str(self.database), "--no-autoruns-golden-sync",
+        ])
+        base_spec = {"artifact": full, "parameters": {"env": [{"key": "CollectAll", "value": "Y"}]}}
+        enabled = {"artifact": filtered, "parameters": {"env": [{"key": "CollectAll", "value": "Y"}]}}
+        disabled = {"artifact": filtered, "parameters": {"env": [{"key": "CollectAll", "value": "N"}]}}
+        omitted = {"artifact": filtered}
+        cases = [
+            ("true", [base_spec, enabled], sha256_json(enabled)),
+            ("false", [disabled, base_spec], sha256_json(disabled)),
+            ("artifact_default", [base_spec, omitted], sha256_json(omitted)),
+            ("unknown", [base_spec], None),
+        ]
+        with (
+            patch.object(hunt_workflow, "resolve_api_client", return_value=self.root / "api.yaml"),
+            patch.object(hunt_workflow, "resolve_agent_execution", return_value=_test_execution()),
+            patch.object(hunt_workflow, "VeloApiClient") as client,
+            patch.object(hunt_workflow.generic, "query_single_hunt") as get_hunt,
+            patch.object(dedup.ai, "_review_runner", return_value=runner),
+        ):
+            api = client.return_value.__enter__.return_value
+            api.org_id = "root"
+            for index, (expected, specs, expected_hash) in enumerate(cases):
+                with self.subTest(collect_all=expected):
+                    get_hunt.return_value = {"artifacts": [full, filtered], "start_request": {"specs": specs}}
+                    api.query_batches.return_value = iter([stream])
+                    result = hunt_workflow.command_autoruns(args)
+                    self.assertEqual(result["cache_hit"], index > 0)
+                    scope = result["acquisition_scope"]
+                    self.assertEqual(scope["collect_all"], expected)
+                    self.assertEqual(scope["spec_sha256"], expected_hash)
+                    saved = json.loads(Path(result["report_json"]).read_text())
+                    self.assertEqual(saved["specialized_analysis"]["autoruns_review"]["acquisition_scope"], scope)
+                    self.assertIn(f"Requested CollectAll: {expected}.", Path(result["report_markdown"]).read_text())
+        runner.run.assert_awaited_once()
 
     def test_hunt_directory_lock_excludes_another_publisher(self):
         root = self.root/"hunts/H.test"

@@ -29,6 +29,7 @@ from vraptor.agent.profiles import RESPONSE_DEPTH_NAMES
 from vraptor.agent.profiles import load_agent_profile_config
 from vraptor.agent.profiles import normalize_profile_name
 from vraptor.agent.profiles import normalize_response_depth
+from vraptor.autoruns import SUPPORTED_AUTORUNS_ARTIFACTS
 from vraptor.autoruns import pipeline as autoruns
 from vraptor.autoruns import ai_review as autoruns_ai_review
 from vraptor.autoruns import golden as autoruns_golden
@@ -136,10 +137,7 @@ FILTER_REFERENCE_ENV_VAR = "VELO_HUNT_FILTER_PATHS"
 LOLBIN_REFERENCE_PATH = (
     resource_root() / "windows-lolbins.json"
 )
-AUTORUNS_ARTIFACTS = {
-    "IG.Windows.Sysinternals.Autoruns",
-    "Windows.Sysinternals.Autoruns",
-}
+AUTORUNS_ARTIFACTS = frozenset(SUPPORTED_AUTORUNS_ARTIFACTS)
 AUTORUNS_USE_CASES = {
     "autoruns-lolbin",
     "autoruns-rmm",
