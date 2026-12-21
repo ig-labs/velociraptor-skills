@@ -77,7 +77,7 @@ def test_unsupported_confidence_is_not_inferred_or_logged(validate, value):
     assert "private-source-marker" not in json.dumps(caught.value.diagnostics)
 
 
-def test_both_prompts_separate_confidence_from_priority():
+def test_both_prompts_separate_confidence_from_priority(legacy_analysis):
     chunk = runtime.render_chunk_prompt(
         plan={"collection_type": "triage", "request_id": "test"},
         chunk={"artifact": "Artifact.Test", "task_chunk_index": 0,

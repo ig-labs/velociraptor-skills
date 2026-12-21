@@ -48,7 +48,7 @@ no site integration, Slack access or AI credentials.
 
 ## Offline mapping input use cases
 
-Both local-server and remote-server mapped-client workflows support these inputs:
+Workstation-hosted mappings connected to local or remote servers support these inputs:
 
 | Offline use case | Evidence selector | Input |
 |---|---|---|
@@ -72,6 +72,10 @@ See [ZIP mapping](../skills/velociraptor-mapped-client/SKILL.md#velociraptor-kap
 for password handling and coverage limitations, and
 [ZIP mapping performance](../skills/velociraptor-mapped-client/references/kapefiles-zip.md#zip-mapping-performance)
 for performance trade-offs.
+
+For a ZIP already on the server, test the [server-hosted workflow](../skills/velociraptor-mapped-client/references/server-hosted.md).
+Verify enrollment, advancing LastSeen after SSH disconnect, mapped file reads,
+repeated-start reuse, stop cleanup and same-client restart.
 
 ## Required DetectRaptor setup gate
 

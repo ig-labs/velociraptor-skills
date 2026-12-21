@@ -136,24 +136,17 @@ github_latest_tag() {
         | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/'
 }
 
-github_release_tag() {
-    local repo="$1"
-    local tag="${2-}"
-    github_release_json "$repo" "$tag" \
-        | grep '"tag_name"' \
-        | head -1 \
-        | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/'
+# The two helpers below read one GitHub release document on stdin, which the
+# API prints one field per line. Both read all of it and print nothing when it
+# has no match, so a caller under `set -o pipefail` can report the miss itself.
+release_json_tag() {
+    sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | sed -n '1p'
 }
 
-github_release_download_url() {
-    local repo="$1"
-    local asset_regex="$2"
-    local tag="${3-}"
-    github_release_json "$repo" "$tag" \
-        | grep '"browser_download_url"' \
-        | sed -E 's/.*"browser_download_url": "([^"]+)".*/\1/' \
-        | grep -E "/${asset_regex}$" \
-        | grep -v '\.sig$' \
+release_json_asset_url() {
+    local asset_regex="$1"
+    sed -n -E 's/.*"browser_download_url": *"([^"]+)".*/\1/p' \
+        | { grep -E "/(${asset_regex})$" || true; } \
         | tail -1
 }
 
@@ -561,8 +554,12 @@ download_velociraptor() {
         info "Fetching latest Velociraptor release tag..."
     fi
 
+    local release_json
+    release_json="$(github_release_json "Velocidex/velociraptor" "$requested_tag")" \
+        || error "Could not read Velociraptor release ${requested_tag:-latest} from the GitHub API"
+
     local tag
-    tag="$(github_release_tag "Velocidex/velociraptor" "$requested_tag")"
+    tag="$(printf '%s\n' "$release_json" | release_json_tag)"
     [ -n "$tag" ] || error "Could not resolve Velociraptor release tag: ${requested_tag:-latest}"
 
     info "Velociraptor release: $tag"
@@ -585,13 +582,53 @@ download_velociraptor() {
             ;;
     esac
 
+    # Releases up to v0.77.2 publish the bare executable. Later releases
+    # publish it gzip-compressed, under the same name plus .gz.
     local url
-    url="$(github_release_download_url "Velocidex/velociraptor" "$asset_regex" "$tag")"
-    [ -n "$url" ] || error "Could not find a Velociraptor release asset matching ${asset_regex} in tag ${tag}"
+    url="$(printf '%s\n' "$release_json" | release_json_asset_url "$asset_regex")"
+    if [ -z "$url" ]; then
+        url="$(printf '%s\n' "$release_json" | release_json_asset_url "${asset_regex}\\.gz")"
+    fi
+    [ -n "$url" ] || error "Release ${tag} has no Velociraptor download for ${OS} ${ARCH} (looked for ${asset_regex}, with or without .gz)"
+    case "$url" in
+        *.gz) require_cmd gzip ;;
+    esac
+
     mkdir -p "$dest_dir"
 
+    # Download and unpack in a temporary folder, then copy the complete
+    # executable over the destination. A failed download or unpack keeps the
+    # installed executable, and the copy keeps the destination's permissions
+    # and writes through a symlink, as a direct download did.
+    local staging
+    staging="$(mktemp -d "${TMPDIR:-/tmp}/velociraptor-download.XXXXXX")" \
+        || error "Could not create a temporary folder for the Velociraptor download"
+    local download="${staging}/${url##*/}"
+    local executable="$download"
+
     info "Downloading Velociraptor from: $url"
-    curl -fsSL --retry 3 -o "$dest" "$url"
+    if ! curl -fsSL --retry 3 -o "$download" "$url"; then
+        rm -rf "$staging"
+        error "Could not download Velociraptor from: $url"
+    fi
+    case "$download" in
+        *.gz)
+            executable="${staging}/velociraptor"
+            if ! gzip -t "$download" 2>/dev/null; then
+                rm -rf "$staging"
+                error "Velociraptor download is not a valid gzip archive: $url"
+            fi
+            if ! gzip -dc "$download" > "$executable"; then
+                rm -rf "$staging"
+                error "Could not unpack the Velociraptor download: $url"
+            fi
+            ;;
+    esac
+    if ! cat "$executable" > "$dest"; then
+        rm -rf "$staging"
+        error "Could not write Velociraptor to: $dest"
+    fi
+    rm -rf "$staging"
     chmod +x "$dest"
     success "Velociraptor saved to: $dest"
     if [ "$INITIALIZE_VELOCIRAPTOR_WORKSPACE" -eq 1 ]; then

@@ -16,6 +16,11 @@ records its task, stage, local token estimate (`actual_prompt_tokens`) and
 configured ceiling (`maximum_input_tokens`). Rejection happens before dispatch
 and contributes zero provider attempts or billed tokens.
 
+Without route bindings, validation debug records keep the historical
+`autoruns-ai-review` stage for calls through the shared Autoruns and stack
+reviewer. With route bindings, those records name the specific stage, such as
+`stack-aggregate`. Token usage identifies the specific stage in both modes.
+
 To keep raw material only for chunks that fail every attempt, use
 `--keep-failed-chunk-evidence`. See
 [failed-chunk review](analysis-recovery.md#review-chunks-that-fail-every-attempt). Prompt exports contain the exact question, instructions,
@@ -65,6 +70,9 @@ described below. Use `analyze --flow`, `--request` or `--hunt` for existing
 evidence. Capture does not change the command's collection or reuse behavior.
 
 For standard chunks, the manifest binds the task to its source aliases.
+In split review, inspect both the high-volume prompt and the reasoning prompt for
+flagged evidence. A positive capture limit can be exhausted during triage.
+An empty triage result needs no assessment prompt.
 Native stack entries identify the review stage, hunt, artifact, part number
 and first and last review IDs. Two sources can render identical prompt bytes.
 Their responses remain linked to the originating work item.

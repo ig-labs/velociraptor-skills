@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from vraptor.analyze import flagged_items
 from vraptor.common import atomic_io
 from vraptor.common.hashing import sha256_file, sha256_json
 from vraptor.collect import requests as collection
@@ -102,6 +103,9 @@ def load_or_initialize(
     request_id: str,
     analysis_identity: str,
     request_checkpoint: Path | None = None,
+    legacy_identity: str = "",
+    legacy_items: Iterable[Mapping[str, Any]] = (),
+    report_root: Path | None = None,
 ) -> dict[str, Any]:
     """Load current state or its hash-validated request checkpoint; otherwise rebuild."""
     state = new_state(
@@ -110,20 +114,55 @@ def load_or_initialize(
         request_id=request_id,
         analysis_identity=analysis_identity,
     )
+    def migrate_legacy(saved: Mapping[str, Any], entries: Mapping[str, Any]) -> dict[str, Any]:
+        if (not legacy_identity or not isinstance(entries, Mapping)
+                or saved.get("analysis_identity") != legacy_identity
+                or saved.get("client_id") != client_id or saved.get("hostname") != hostname
+                or saved.get("request_id") != request_id):
+            return state
+        for item in legacy_items:
+            name = artifact_name(item)
+            entry = entries.get(name)
+            if (not isinstance(entry, dict)
+                    or entry.get("source_fingerprint") != artifact_source_fingerprint(
+                        item, analysis_identity=legacy_identity)):
+                continue
+            attempts = entry.get("attempts", 0)
+            if type(attempts) is not int or attempts < 0:
+                continue
+            try:
+                valid_report = _report_is_valid(entry, report_root)
+            except (OSError, ValueError):
+                valid_report = False
+            if not valid_report:
+                state["artifacts"][name] = {"attempts": attempts}
+                continue
+            state["artifacts"][name] = {
+                **copy.deepcopy(entry),
+                "source_fingerprint": artifact_source_fingerprint(item, analysis_identity=analysis_identity),
+            }
+        return state
+
     def from_request() -> dict[str, Any]:
         if request_checkpoint is None or not request_checkpoint.is_file():
             return state
         try:
             saved_request = json.loads(request_checkpoint.read_text())
             if (request_checkpoint_valid(saved_request)
-                    and saved_request.get("analysis_identity") == analysis_identity
                     and saved_request.get("client_id") == client_id
                     and saved_request.get("hostname") == hostname
                     and saved_request.get("request_id") == request_id):
-                state["artifacts"] = {
+                entries = {
                     entry["artifact"]: entry for entry in saved_request.get("artifact_summaries", [])
                     if isinstance(entry, dict) and entry.get("artifact")
                 }
+                if saved_request.get("analysis_identity") == analysis_identity:
+                    state["artifacts"] = entries
+                else:
+                    migrate_legacy(saved_request, entries)
+                for key in ("group_reviews", "group_progress", "group_review_cache"):
+                    if key in saved_request:
+                        state[key] = saved_request[key]
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         return state
@@ -148,6 +187,10 @@ def load_or_initialize(
         and str(saved.get("analysis_identity") or "") == analysis_identity
     )
     if not identity:
+        if saved.get("schema_version") == SCHEMA_VERSION:
+            migrate_legacy(saved, saved.get("artifacts") or {})
+            if state["artifacts"]:
+                return state
         return from_request()
     saved.setdefault("artifacts", {})
     saved.setdefault("source_observation", {})
@@ -155,6 +198,39 @@ def load_or_initialize(
     saved.setdefault("synthesis", {"status": "pending", "input_fingerprint": ""})
     saved["evidence_persisted"] = False
     return saved
+
+
+def restore_flagged_items(state: dict[str, Any], directory: Path, question: str) -> None:
+    """Require each cached artifact to have its verified saved flags before reusing it."""
+    state["flagged_items_dir"] = str(directory)
+    for entry in state["artifacts"].values():
+        ids = entry.get("flagged_item_ids")
+        if ids is None and entry.get("analysis_status") not in REUSABLE_ANALYSIS_STATUSES:
+            continue
+        expected = {"request_id": state["request_id"], "client_id": state["client_id"],
+                    "flow_id": entry.get("flow_id"), "artifact": entry.get("artifact")}
+        try:
+            if not isinstance(ids, list):
+                raise ValueError("Cached artifact has no flagged-item inventory")
+            if any(not isinstance(item_id, str) for item_id in ids) or len(ids) != len(set(ids)):
+                raise ValueError("Invalid flagged-item inventory")
+            for item_id in ids:
+                record = flagged_items.load_item(directory, item_id)
+                if record["question"] != question or any(record["scope"].get(k) != v for k, v in expected.items()):
+                    raise ValueError("Cached flagged item belongs to a different source or question")
+        except (OSError, ValueError):
+            entry["analysis_status"] = "pending"
+            entry.pop("flagged_item_ids", None)
+
+
+def flagged_item_receipt(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Describe files committed for the current analysis, independently of compact state."""
+    if "flagged_items_dir" not in state:
+        return {}
+    return {
+        "flagged_items_dir": state["flagged_items_dir"],
+        "flagged_item_count": sum(len(entry.get("flagged_item_ids", ())) for entry in state["artifacts"].values()),
+    }
 
 
 def _source_status(item: Mapping[str, Any]) -> str:
@@ -191,6 +267,7 @@ def reconcile(
     reset_all: bool = False,
     retry_failed: bool = False,
     report_root: Path | None = None,
+    retry_diagnostics: dict[tuple[str, str], list[dict]] | None = None,
 ) -> list[dict[str, Any]]:
     """Refresh derived status from one authoritative Velociraptor observation."""
     reset_names = {str(value).strip() for value in reset_artifacts if str(value).strip()}
@@ -239,6 +316,13 @@ def reconcile(
             and prior.get("result_role") != "final_publication"
         )
         prior_status = str(prior.get("analysis_status") or "")
+        if (retry and not reset and retry_diagnostics is not None
+                and prior.get("source_fingerprint") == fingerprint
+                and _report_is_valid(prior, report_root)):
+            # These are hints for the next validation attempt, never accepted decisions.
+            retry_diagnostics[name, fingerprint] = [
+                record for record in prior.get("diagnostics") or [] if record.get("status") == "failed"
+            ]
         reusable = (
             not reset and not retry
             and str(prior.get("source_fingerprint") or "") == fingerprint
@@ -264,6 +348,8 @@ def reconcile(
             "total_rows": int(item.get("total_rows") or 0),
             "updated_at": collection.now_utc(),
         }
+        if not reset and prior.get("source_fingerprint") == fingerprint and "flagged_item_ids" in prior:
+            entry["flagged_item_ids"] = prior["flagged_item_ids"]
         if reusable:
             entry.update(
                 {
@@ -417,7 +503,8 @@ def persist(path: Path, state: Mapping[str, Any]) -> None:
             raw_entry.pop("started_at", None)
     payload["schema_version"] = SCHEMA_VERSION
     payload["updated_at"] = collection.now_utc()
-    payload["evidence_persisted"] = False
+    payload["evidence_persisted"] = False  # The checkpoint body contains references only.
+    payload.update(flagged_item_receipt(state))
     atomic_io.write_json_atomic(path, payload, sort_keys=True)
 
 
@@ -494,6 +581,16 @@ def write_request_checkpoint(
         "source_observation": copy.deepcopy(
             dict(state.get("source_observation") or {})
         ),
+        # Keep collection coverage when another request takes over the active
+        # host state. These entries have no accepted report to load or reuse.
+        "unreviewed_artifact_flows": [
+            {key: entry[key] for key in (
+                "artifact", "artifact_name", "flow_id", "velociraptor_state",
+                "source_status", "analysis_status", "total_rows", "last_active",
+            ) if key in entry}
+            for _, entry in sorted(state.get("artifacts", {}).items())
+            if entry.get("analysis_status") not in TERMINAL_ANALYSIS_STATUSES
+        ],
         "time_filter": copy.deepcopy(dict(state.get("time_filter") or {})),
         "artifact_summaries": [
             {
@@ -514,7 +611,7 @@ def write_request_checkpoint(
                     "time_filter",
                     "source_status",
                     "result", "accepted_result", "result_role", "accepted_result_role",
-                    "plan_summary", "attempts", "retry_count", "last_error", "diagnostics",
+                    "plan_summary", "attempts", "retry_count", "last_error", "diagnostics", "flagged_item_ids",
                 )
                 if key in entry
             }
@@ -524,6 +621,10 @@ def write_request_checkpoint(
         "synthesis_cache": copy.deepcopy(dict(state.get("synthesis_cache") or {})),
         "evidence_persisted": False,
     }
+    for key in ("group_progress", "group_reviews", "group_review_cache", "analysis_contract", "assessment_inputs"):
+        if key in state:
+            payload[key] = copy.deepcopy(state[key])
+    payload.update(flagged_item_receipt(state))
     payload["checkpoint_fingerprint"] = request_checkpoint_fingerprint(payload)
     atomic_io.write_json_atomic(path, payload, sort_keys=True)
     return payload

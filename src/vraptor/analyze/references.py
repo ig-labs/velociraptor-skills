@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import json
+import os
 import re
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
+from vraptor.common.atomic_io import write_json_atomic
 from vraptor.common.hashing import canonical_json
 
 
@@ -129,6 +134,67 @@ def ensure_source_aliases(
         aliases[source_id] = {**metadata, "alias": alias}
         used[alias] = source_id
     return aliases
+
+
+def reserve_collection_aliases(
+    path: Path,
+    sources: list[dict[str, Any]],
+    *,
+    request_id: str,
+    client_id: str,
+    org_id: str,
+    accepted_maps: Iterable[Mapping[str, Mapping[str, Any]]] = (),
+) -> dict[str, dict[str, Any]]:
+    """Commit alias reservations before workers can emit references to those rows."""
+    binding = {"scope_type": "collection", "scope_id": request_id, "client_id": client_id}
+    identity = {**binding, "org_id": org_id}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        # Serialise only this local read/merge/replace. The directory inode stays
+        # stable when the metadata file is atomically replaced.
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            saved = {"protocol": REFERENCE_PROTOCOL, "scope": identity, "aliases": {}}
+        if (
+            not isinstance(saved, dict) or saved.get("protocol") != REFERENCE_PROTOCOL
+            or saved.get("scope") != identity or not isinstance(saved.get("aliases"), dict)
+        ):
+            raise ValueError("Saved source aliases do not match this collection request.")
+        aliases = dict(saved["aliases"])
+        for source_map in accepted_maps:
+            for source_id, entry in source_map.items():
+                if source_id in aliases and aliases[source_id] != entry:
+                    raise ValueError("Accepted artifact disagrees with its source alias reservation.")
+                aliases[source_id] = entry
+        if any(not isinstance(entry, dict) for entry in aliases.values()):
+            raise ValueError("Saved source alias metadata must contain native source coordinates.")
+        if any(source.get(key) != value for source in sources for key, value in identity.items()):
+            raise ValueError("Observed source refers to another collection request, client, or organization.")
+        aliases = ensure_source_aliases(aliases, sources)
+        for source_id, entry in aliases.items():
+            # Older accepted plans can omit the organization value. Retain the
+            # original identifier and reserve its number when adding a bound source.
+            if not isinstance(entry, dict) or any(entry.get(k) != v for k, v in binding.items()):
+                raise ValueError("Saved alias refers to another collection request or client.")
+            original_org = str(entry.get("org_id") or "")
+            expected = evidence_source_id(
+                **binding, org_id=original_org, flow_id=str(entry.get("flow_id") or ""),
+                artifact=str(entry.get("artifact") or ""), source=str(entry.get("source") or ""),
+            )
+            if (
+                original_org not in ("", org_id) or source_id != expected
+                or entry.get("source_id") != expected
+                or entry.get("alias") != format_source_alias(parse_source_alias(entry.get("alias", "")))
+            ):
+                raise ValueError("Saved alias disagrees with its native source coordinates.")
+        if aliases != saved["aliases"]:
+            write_json_atomic(path, {"protocol": REFERENCE_PROTOCOL, "scope": identity, "aliases": aliases})
+        return aliases
+    finally:
+        os.close(directory)
 
 
 def source_provenance(

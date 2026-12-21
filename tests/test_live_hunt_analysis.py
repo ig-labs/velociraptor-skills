@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from vraptor.artifacts import policy as artifact_policy
 from vraptor.analyze import cli_arguments, prompt_debug
 from vraptor.autoruns import pipeline as autoruns
@@ -1230,6 +1232,31 @@ class LiveHuntAnalysisTest(unittest.TestCase):
             canonical["specialized_analysis"]["artifacts"][AUTORUNS_ARTIFACT]
             ["rmm_ai_review"]["runtime_files_persisted"]
         )
+
+    @pytest.mark.usefixtures("legacy_analysis")
+    def test_interrupted_focused_hunt_publication_reuses_reviewed_parts(self):
+        api = FakeAutorunsUseCaseApi()
+        runner = mock.Mock()
+        runner.run.return_value = mock.Mock(status="succeeded", output="END", usage={})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            live.autoruns_ai_review, "_review_runner", return_value=runner
+        ):
+            root = Path(tmp) / "H.focused"
+            kwargs = dict(investigation_id="fixture", hunt_row={"hunt_id": "H.focused", "state": "FINISHED"},
+                          request=request(AUTORUNS_ARTIFACT), hunt_root=root, use_case="autoruns-lolbin",
+                          autoruns_ai_review_enabled=True, finding_consolidation_spec=_test_execution(),
+                          synthesis_mode="none")
+            with mock.patch.object(live, "write_outputs", side_effect=OSError("publication interrupted")):
+                with self.assertRaisesRegex(OSError, "publication interrupted"):
+                    live.analyze_live_hunt(api, **kwargs)
+            runner.run.assert_called_once()
+            self.assertTrue(list((root / "hunt-part-recovery").rglob("*.json")))
+            with prompt_debug.session(root, 0) as capture:
+                result = live.analyze_live_hunt(api, **kwargs)
+            runner.run.assert_called_once()
+            self.assertFalse(capture.records)
+            self.assertEqual(result["result_review_coverage"], "complete")
+            self.assertFalse(list((root / "hunt-part-recovery").rglob("*.json")))
 
     def test_focused_hunts_share_capture_limit_and_pair_native_retries(self):
         exchanges = []
@@ -2736,6 +2763,7 @@ class LiveHuntAnalysisTest(unittest.TestCase):
                     "terminal_client_count": 90,
                     "failed_client_count": 3,
                     "open_client_count": 0,
+                    "server_hunt_stats": {"total_clients_scheduled": 103, "total_finished_clients": 92},
                 },
                 request=request(),
                 hunt_root=Path(temp_dir) / "H.responding-host-stats",
@@ -2756,15 +2784,34 @@ class LiveHuntAnalysisTest(unittest.TestCase):
             "responding_hosts",
         )
         self.assertIn(
-            "Successfully completed: 87/90 responding hosts (96.7%)",
+            "Successfully completed: 87 hosts",
             summary,
         )
         self.assertIn(
-            "Terminal execution: 90/90 responding hosts (100.0%)",
+            "Terminal execution: 90 hosts",
             summary,
         )
         self.assertIn("Failed: 3; open: 0", summary)
         self.assertIn("Total targeted hosts: unknown", summary)
+        self.assertNotIn("Completion rate", summary)
+        self.assertIn("87", result["chat_summary"])
+        self.assertIn("90", result["chat_summary"])
+        self.assertIn("unknown", result["chat_summary"].lower())
+        self.assertIn("103 clients scheduled", result["chat_summary"])
+        self.assertEqual(result["server_hunt_stats"], state["server_hunt_stats"])
+        self.assertEqual(result["server_hunt_stats"]["total_finished_clients"], 92)
+
+    def test_specialized_analysis_keeps_the_exact_host_inventory(self):
+        execution = {
+            "denominator_basis": "baseline_targets", "target_count": 36,
+            "responded_count": 31, "completed_count": 30, "terminal_count": 30,
+            "open_count": 1, "pending_count": 6, "failed_count": 0,
+        }
+        row = {
+            "host_execution": execution, "client_count": 40,
+            "baseline_target_hostname_sample": [f"host{i}" for i in range(20)],
+        }
+        self.assertEqual(live.host_execution_statistics(row), execution)
 
     def test_filter_validation_requires_explicit_nonzero_approval(self):
         profiles = artifact_policy.load_artifact_policy().profiles

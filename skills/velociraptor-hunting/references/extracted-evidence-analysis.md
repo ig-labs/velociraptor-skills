@@ -51,12 +51,39 @@ manifests, and summaries under the versioned `analysis-v8` directory. Cache
 reuse is valid only when the snapshot, artifact profile, analysis version, and
 canonical limit identity match.
 
-Analysis behavior uses only `high-volume`, `reasoning`, and `synthesis`.
-Artifact profiles select a route through `analysis_routes`; code derives the
-corresponding task. `--analysis-route` is the only snapshot route override.
-Operational token, row, byte, and encoding limits come from the canonical
-limit configuration: environment overrides, shared TOML `[analysis_defaults]`
-token settings, then code defaults. CLI flags do not replace these limits.
+Under the default `triage-assessment` contract, each artifact summary
+and derived artifact review manifest contains a `triage_handoff`. Pass those
+instructions and one selected CSV chunk to each triage reviewer. The reference
+is the one-based CSV data record number within that chunk. The header is
+excluded and a quoted multiline field belongs to one record. A worker flags
+each suspicious record with `SUSPICIOUS<TAB>ref<TAB>notes`. Autoruns also
+accepts `POTENTIAL_GOLDEN` for baseline review. Each response ends with `END`.
+A response containing only `END` means the worker found no flags in its chunk.
+
+Keep each response paired with the artifact, partition, immutable CSV path
+and chunk SHA-256. Save the returned flags before the reasoning pass. The command checks the
+chunk digest and record count and writes each flagged projected CSV record
+with its source scope into the hunt's `analysis/flagged-items/` directory.
+
+```bash
+vraptor hunt save-flags --snapshot "$snapshot" --artifact "$artifact" \
+  --chunk "$chunk_sha256" --flags "$response_file" --question "$question"
+vraptor reassess --from "$flagged_items_dir" --item "$item_id"
+```
+
+Use the returned `flagged_items_dir` and `item_id` values. For a detached
+snapshot, supply `--output-dir` outside its immutable directory. If the
+same digest occurs twice for one artifact, use `--chunk-path` to select the
+manifest-relative CSV file assigned to the reviewer. The saved item contains
+the selected record's complete CSV fields, including empty columns. Report selected and omitted
+coverage from the plan. A chunk that has no worker response is still pending.
+The P2 derived cache also binds the handoff instructions, source path and
+analysis route.
+
+Snapshot preparation takes the chunk-review route from the artifact profile
+unless `--analysis-route` selects one explicitly. The route selects the
+profile used for planning budgets. See
+[analysis route profiles](../../../docs/model-execution.md#analysis-route-profiles).
 Lower the effective ceiling before re-snapshotting when needed; never split one
 CSV row across chunks.
 

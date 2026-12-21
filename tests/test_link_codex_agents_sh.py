@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,6 +39,7 @@ class LinkCodexAgentsShellTest(unittest.TestCase):
                 **os.environ,
                 "AI_SKILLS_AGENTS_DIR": str(source),
                 "CODEX_HOME": str(codex_home),
+                "PYTHON_BIN": sys.executable,
             },
             text=True,
             capture_output=True,
@@ -53,6 +55,59 @@ class LinkCodexAgentsShellTest(unittest.TestCase):
         self.assertIn("Would link:", result.stdout)
         self.assertIn("(dry run)", result.stdout)
         self.assertFalse(codex_home.exists())
+
+    def test_check_preflights_only_requested_roles_without_installing_or_pruning(self):
+        _temp, script, source, codex_home = self.make_workspace()
+        role = source / "audit-agent.toml"
+        role.write_text('name="audit-agent"\ndescription="Audit"\ndeveloper_instructions="Read only"\n')
+        missing = self.run_script(script, source, codex_home, "--check", "audit-agent", "unknown")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("audit-agent: missing link", missing.stdout)
+        self.assertIn("unknown: missing definition", missing.stdout)
+        self.assertFalse(codex_home.exists())
+
+        destination = codex_home / "agents"
+        destination.mkdir(parents=True)
+        (destination / role.name).symlink_to(os.path.relpath(role, destination))
+        retired = destination / "scribe-agent.toml"
+        retired.symlink_to(source / retired.name)
+        result = self.run_script(script, source, codex_home, "--check", "audit-agent")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("checked=1 failed=0 runtime=unverified", result.stdout)
+        self.assertTrue(retired.is_symlink())
+        self.assertFalse((destination / "case-manager.toml").exists())
+
+    def test_check_diagnoses_wrong_or_unreadable_definitions_and_links_without_repair(self):
+        _temp, script, source, codex_home = self.make_workspace()
+        destination = codex_home / "agents"
+        destination.mkdir(parents=True)
+        (source / "case-manager.toml").unlink()
+        for role in ("broken", "foreign", "owned", "mismatch", "malformed"):
+            (source / f"{role}.toml").write_text(
+                f'name="{role}"\ndescription="Role"\ndeveloper_instructions="Read only"\n'
+            )
+        (destination / "broken.toml").symlink_to(source / "absent.toml")
+        (destination / "foreign.toml").symlink_to(source / "owned.toml")
+        (destination / "owned.toml").write_text("operator data")
+        (source / "mismatch.toml").write_text('name="other"\n')
+        (source / "malformed.toml").write_text('name="private malformed value')
+        result = self.run_script(script, source, codex_home, "--check")
+        self.assertEqual(result.returncode, 1)
+        for diagnostic in ("broken link", "different source", "operator-managed path",
+                           "role name mismatch", "invalid TOML", "checked=5 failed=5"):
+            self.assertIn(diagnostic, result.stdout)
+        self.assertNotIn("private malformed value", result.stdout + result.stderr)
+        self.assertEqual((destination / "owned.toml").read_text(), "operator data")
+        self.assertEqual((destination / "broken.toml").readlink(), source / "absent.toml")
+        self.assertEqual((destination / "foreign.toml").readlink(), source / "owned.toml")
+
+    def test_check_rejects_paths_and_mixed_modes(self):
+        _temp, script, source, codex_home = self.make_workspace()
+        for args in (("--check", "../outside"), ("--check", "--dry-run"), ("--dry-run", "--check")):
+            with self.subTest(args=args):
+                result = self.run_script(script, source, codex_home, *args)
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(codex_home.exists())
 
     def test_links_only_toml_and_is_idempotent(self):
         _temp, script, source, codex_home = self.make_workspace()

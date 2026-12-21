@@ -2,8 +2,8 @@
 
 Use `vraptor`; `dfir` remains a legacy alias of the same entry point, kept for
 compatibility. The CLI exposes `query`, `clients`, `artifacts`, `collect`, `analyze`,
-`summarize`, `analysis-results`, `hunt`, `export`, `reports`, `ai`, and
-`tools prep`. `agent` remains a compatible alias for `ai`. The advanced
+`summarize`, `analysis-results`, `hunt`, `export`, `reports`, `investigate`,
+`ai`, and `tools prep`. `agent` remains a compatible alias for `ai`. The advanced
 `setup`, `config`, `mapped`, `autoruns` and `logs` groups retain their existing
 lower-level commands.
 `setup` also provides shared configuration and three managed startup journeys.
@@ -31,7 +31,95 @@ vraptor analyze --id IR1234 --server "<SERVER REFERENCE>" --client C.1234abcd --
 vraptor analyze --id IR1234 --server "<SERVER REFERENCE>" --hunt H.EXAMPLE --artifact Windows.Forensics.Prefetch --skip-ai --json
 vraptor analyze --from /exports/hunt-snapshot.json --skip-ai --json
 vraptor export --id IR1234 --server "<SERVER REFERENCE>" --client C.1234abcd --request-id REQUEST_ID
+vraptor investigate start --id IR1234 --server "<SERVER REFERENCE>" --goal "Triage host01" --client C.1234abcd
+vraptor investigate act --id IR1234 --run RUN_ID --action check_collection --key check-1 --input '{"client_id": "C.1234abcd", "collection_type": "triage"}'
+vraptor investigate run --id IR1234 --run RUN_ID --max-steps 4 --json
 ```
+
+### Linux investigations
+
+For a [Linux host](../../skills/velociraptor-host-analysis/references/linux-host-analysis.md#inventory-and-plan),
+pass the same `--id` and `--client-id` to `artifacts linux-plan` and `collect`.
+Choose `--target-mode live` or `--target-mode mapped-disk` at planning time.
+For [mapped Linux disks](../../skills/velociraptor-host-analysis/references/linux-host-analysis.md#mapped-linux-disks)
+regenerate any plan that includes helper identity or running processes.
+The collection resolution records `mapped_evidence` and `mapped_definitions`.
+Request IDs include the verified binding. The runtime checks the mapping
+and the artifact with its dependencies before each new submission.
+Use `collect plan` or `collect check` with `--linux-plan PATH` to preview.
+For a live host with incompatible tool prerequisites, pass `--skip-autoruns`
+to `artifacts linux-plan`. This records a gap in the saved review scope.
+After authorisation, `collect analyze --linux-plan PATH` uses one monitored
+request. Use the saved request ID for continuation. The existing-evidence
+`analyze` command cannot start a Linux plan.
+
+For a [mapped Linux disk timeline](../../skills/velociraptor-host-analysis/references/linux-timeline-filesystem.md#mapped-disk-timeline)
+use `artifacts linux-plan --mode disk-timeline --target-mode mapped-disk`.
+Require one `--path-glob` below a literal directory, `--date-after` and
+`--date-before`. Optional sources are `journal` and `recent_logins`.
+Dates belong to the saved request. A new interval can reuse the same
+FileFinder metadata and WTMP flows. The journal flow includes both dates.
+The `linux_disk_timeline` result reports per-source coverage, matching
+clock counts and the first 20 UTC events with native row references.
+
+For [additional mapped evidence](../../skills/velociraptor-host-analysis/references/linux-host-analysis.md#additional-disk-evidence)
+select `--mode disk-review --target-mode mapped-disk` and repeat `--focus`
+for `monitoring`, `persistence` or `package-history`. Each focus selects one
+reviewed definition. Direct collection, live targets and hunts are excluded.
+Inventory discovery alone cannot authorize a changed definition.
+
+On a verified mapped Linux request, the server may encode an explicit `N`
+as a present parameter with an empty value. Equivalence applies only to
+`AlsoUpload` on AuthorizedKeys and Journal and to `Calculate_Hash` and
+`Upload_File` on FileFinder, for a single artifact with the reviewed hash.
+For the same verified Journal definition, compare `DateAfter` and `DateBefore`
+with the collector's lossless UTC rendering, including fractional seconds.
+An empty result still describes only the recorded search window.
+Keep the original expected and effective values. Missing keys, duplicate
+parameters, conflicting compiled booleans and scope changes fail validation.
+Use `collect status --request-id ID` to recheck a saved request. Use
+`analyze --request-id ID --expected-flow-set SHA256` with the original client
+and connection to resume existing evidence without queuing flows.
+
+For a separately authorized FileFinder upload, `export uploads --inventory-only`
+accepts Linux rows without `IsDir`. It checks numeric Go file modes as well
+as directory flags and textual modes. An inventory digest identifies the
+server upload. Verify retrieved bytes separately before analysis.
+
+For [Linux hunt groups](../reference/velociraptor-hunt-flow-analysis.md#linux-hunt-groups),
+use `hunt run --profile linux-triage|linux-authentication|linux-persistence`
+with `--linux-live-label NAME`. Use `hunt monitor --group GROUP --initial-review`
+to request a first streaming review as well as eligible later updates.
+
+### FileFinder uploads
+
+Inspect exact source paths in an existing flow with a UTF-8 JSON array such as
+`["/var/tmp/example.txt", "/var/tmp/example.gz"]`.
+
+```sh
+vraptor export uploads --id IR1234 --client-id C.1234abcd --flow-id F.EXAMPLE \
+  --artifact Linux.Search.FileFinder --paths-file paths.json --output-dir evidence --inventory-only
+```
+
+Omit `--inventory-only` to fetch the selected bytes. The command joins FileFinder
+result paths, sizes and SHA-256 values to the flow upload inventory. The receipt
+records missing or conflicting evidence, duplicate and unexpected metadata paths,
+validated blob names, and transfer outcomes. A size-only match remains unverified.
+The reviewed count records content review performed by this export, which is zero.
+Use the receipt's source path and blob name for subsequent local content review.
+
+Root-org downloads use bounded VFSGetBuffer reads. Other orgs use the scoped query
+transport with server-side base64 encoding of bounded file slices. Sparse reads
+expand holes before verification. For sparse uploads the receipt retains the
+compact upload SHA-256 separately and verifies logical bytes against the source
+SHA-256 when available. Both transports require access to the selected upload.
+Repeating the command against the same output directory rechecks verified blobs
+locally and fetches missing or invalid copies. Private per-file verification
+checkpoints preserve that behavior if the batch stops before its final receipt.
+Receipts and blobs use private file permissions. `--prior-receipt FILE` adds a
+digest link to an operator-supplied earlier receipt. Standard output includes
+counts and the receipt location. Exit code 2 signals incomplete verification or
+an incomplete inventory in inventory-only mode.
 
 Configuration inspection uses `vraptor config` for operational settings and
 `vraptor ai config` for analyst settings. Both output JSON and accept
@@ -60,7 +148,8 @@ already owning the calculated request identity fails closed. Accepted artifact
 checkpoints, source fingerprints and report hashes remain the resume authority.
 Resume by repeating `analyze --request-id`; failed resets remain explicit.
 
-Analysis supports run-only `--execution-profile`, `--ai-config-file`, `--model`,
+Analysis supports run-only `--execution-profile`, repeatable
+`--route-profile ROUTE=PROFILE`, `--ai-config-file`, `--model`,
 `--reasoning-effort`, `--max-input-tokens TOKENS|max` and
 `--max-output-tokens TOKENS|max`. `max` respects the standard-price input ceiling,
 reserves output space, and honors smaller declared deployment limits. Advanced
@@ -77,8 +166,61 @@ work, 1 for runtime/transport failure, and 2 for incomplete review, including
 `--skip-ai` host or hunt preparation and `--from` snapshot replay, which never
 runs AI (`review_complete=false`; host status is `planned`, hunt and snapshot
 status `prepared`). Argparse also uses 2 for invalid arguments. Inspect the
-result status, not the exit code alone. Legacy routes keep their exit codes;
-legacy `hunt analyze --snapshot` still exits 0 and reports `status: prepared`.
+result status, not the exit code alone. Every analysis route, legacy
+`collect analyze` and `hunt analyze` included, exits 2 when the result or any
+analysis it lists is `failed`, `partial`, `complete_with_failures`, `provisional`
+or `incomplete`. Legacy routes otherwise keep their exit codes: `--skip-ai`
+preparation and legacy `hunt analyze --snapshot` still exit 0 and report
+`status: planned` or `prepared`.
+
+`vraptor investigate` normally prints one JSON document on stdout for each
+result or failure. A valid `run --chat` invocation displays readable replies.
+`--help` prints usage text. `act` exits 0 for
+`completed` or `dry_run`, 2 for a receipt that did not run (authorization,
+scope, budget, reconciliation, or the same key still running), and 1 with
+`{status: error, error_class, message}` for a failure or invalid arguments,
+invalid invocation options included. Spell out options after the command words.
+Only `run` allows its subcommand name to be omitted. Before `investigate`, only the
+invocation-wide logging, settings and transport options and the known
+`--report-<field>` options are accepted; any other option or `--` there, with
+or without a value, is refused with exit 1 and the same JSON. `investigate
+grant` and `investigate revoke` must be the first command words, so prefix
+approval rules see them; otherwise `vraptor` refuses with exit 1. See the
+[investigation run contract](investigation-run.md#driver-surfaces).
+
+`vraptor investigate --id CASE --client C.1234abcd --goal "Review persistence"`
+is shorthand for `vraptor investigate run` with those options. The optional
+[Deep Agents CLI](investigation-run.md#deep-agents-cli) accepts exact client or
+hunt IDs for a new goal, or `--run RUN_ID` to resume. It uses the same action
+checks, receipts and grant ledger as `act`. The operator controls closure.
+
+For [automated host investigations](investigation-run.md#automated-host-investigations),
+use `vraptor investigate run --auto` with a new goal and exact client IDs.
+Starting an automated run authorizes standard work within the packaged
+collection limits, including one automatic selective retry per eligible
+client baseline. Use `--no-auto-retry` to disable that retry for a new run
+or the current resume. Use `--baseline existing` for existing evidence only.
+Resume with `--run RUN_ID` and the original case and connection selectors.
+Inspect `status` and `report` for remaining questions, grants and coverage.
+
+By default, when stdin and stdout are terminals, stderr carries live progress
+and clarification prompts. Stdout retains the single JSON result.
+Automated runs show collection and analysis counts by client, provisional
+findings, automatic retries and planning progress.
+`--chat` opens the [investigation console](investigation-run.md#investigation-console)
+with readable results. Use `/ask QUESTION` for an immediate read-only answer
+from saved work or `/lead TEXT` to queue a planner follow-up. In chat,
+`/ask` at `Answer >` leaves the clarification open. Use the full command words
+`vraptor investigate run` for [selective baseline recovery](investigation-run.md#selective-baseline-recovery)
+through the console's `/retry` prompt or the `--retry-failed-flow` option.
+`--interactive` explicitly enables prompts and `--json` forces noninteractive
+execution. Choose at most one mode. At a clarification prompt, a blank reply
+pauses the invocation. A nonblank text reply records `answer_question` as
+`operator` and continues the run.
+`vraptor investigate answer --id CASE --run RUN_ID --question-id QUESTION_ID`
+reads one line from standard input for an open clarification. Continue separately
+with `investigate run --id CASE --run RUN_ID`. Neither path grants authority.
+Requests outside existing authority require a separate operator grant.
 
 Operational commands own one logger from dispatch to termination. Nested legacy
 routes reuse it; `summarize` and `ai test` use the same accounting as analysis.
@@ -87,6 +229,10 @@ Case-bound operations use case logs; other operations use
 the destination. Help and log inspection do not write logs.
 `setup init` uses the user-level destination to preserve workspace initialization
 semantics; an explicit `--log-file` still overrides it.
+`investigate` binds its record to the case log of the engagement its parsed
+arguments select; a failure or interruption before the engagement is known
+uses the user-level destination, or keeps no record when that cannot be
+written, and never a case folder guessed from raw arguments.
 
 Final structured analysis, saved-synthesis and AI-management results include
 `token_usage`: command-scoped known counters, attempts/retries, provider/model
@@ -104,13 +250,36 @@ Use `--global` instead of `--id` to inspect the user-level ledger. Operation
 summaries include zero-call runs; incomplete operation lifecycles and unavailable
 provider telemetry remain explicit coverage gaps.
 
+`vraptor reports hunts --id CASE --case-root PATH [--format text|json]` previews
+saved hunt coverage and replay estimates offline. Use `--check` to validate the
+report and `--check --require-audit` to require an independent review of its
+current version. Use `--update` only for an intended report change. See the
+[reporting policy](../reference/reporting-policy.md) for inputs and scope.
+
+For an offline preview, use repeatable `--hunt-id H.ID` with optional
+`--compare-to H.BASELINE` or `--client-id C.ID`. Filtered views cannot certify
+or update a case report. `analysis-results --id CASE --case-root PATH
+--hunt H.ID --flagged --client C.ID` pages saved triage flags for an exact client.
+The hunt selector can be repeated for this mode. Neither command needs API
+credentials or a model. Saved readiness is a historical observation.
+
 Report-producing commands accept `--report-*` overrides for the shared
 `[reporting]` policy. These affect presentation without changing analysis-cache
 identity. `vraptor reports render --checkpoint PATH [--output-dir PATH]` renders
 retained host/hunt results offline and preserves original checkpoints and hashed
-artifact reports. See [reporting policy](../reference/reporting-policy.md) for
+artifact reports. To render the latest saved results of an exact host request, use
+`vraptor reports render --case-root PATH --id CASE --host HOST --request-id REQUEST`.
+Add `--client-id ID` to enforce the saved endpoint identity. The command works while
+collection is open. See [reporting policy](../reference/reporting-policy.md) for
 priority ordering, configuration precedence, pagination and unavailable legacy
 examples. Caller-written assessments remain separate publications.
+
+`vraptor reports recovery --case-root PATH --id CASE [--host HOST] [--client-id ID] [--request-id REQUEST] [--format text|json]`
+reads saved host request checkpoints without loading credentials, writing case logs,
+starting a model or contacting a server. Text is the default. JSON reports
+per-request flow and review counts, failed stages, final review and proposed
+argument lists. Exit 2 indicates skipped invalid checkpoints. An empty selection
+returns an error. See [offline recovery](../reference/analysis-recovery.md#inspect-saved-host-reviews-offline).
 
 Use `vraptor setup init --id ir1234` once to create/reuse a standalone workspace.
 `--case-root` selects its parent; `--investigation-dir` accepts an exact folder
@@ -286,6 +455,16 @@ the lifecycle and older setup commands.
 Setup lifecycle/configuration commands emit JSON; runtime failures return 1 and
 argument errors return 2.
 
+`hunt status`, `hunt native status` and `hunt native lookup` support
+`--view summary` for compact JSON and `--format text` for human review.
+The default full JSON contract is unchanged. Lookup reports native metadata
+without separately enumerating endpoint flows.
+
+`vraptor hunt resume --id CASE --case-root PATH --server-profile PROFILE --hunt-id H.ID`
+previews an exact paused bundle. An operator may apply the approved preview with
+`--approve-sha256 DIGEST` on the same command. Reconcile uncertain submissions
+before any retry. Legacy `--activate-paused` never permits creation.
+
 `dfir case` and the `dfir-case` executable have been removed. Installed
 entrypoints use the flat commands above. Hunt engine commands such as `check`,
 `ensure`, `stop` and `review-results` run only as `hunt native <command>`; the
@@ -316,7 +495,8 @@ No case migration is required. These paths and their existing filenames remain:
 
 `--id`, `--engagement-id`, `--investigation-id`, `--case-root`, server-profile
 fallback, configuration locations and existing environment precedence remain.
-There is no `workspace.json`, new case-level `vraptor` directory, or run hierarchy.
+There is no `workspace.json` or new case-level `vraptor` directory. Investigation
+runs add `<case-root>/<id>/runs/<run-id>/` and change none of the paths above.
 ## Optional synthesis and saved candidates
 
 Host/collection and live-hunt analysis accept `--synthesis none|full` (standalone
@@ -326,3 +506,15 @@ calls. `analysis-results` retrieves bounded saved candidates without model
 calls; `summarize` reviews a saved host request or streaming-hunt checkpoint only.
 See [analysis synthesis](../reference/analysis-synthesis.md) for source selectors,
 cache invalidation, persistence and coverage semantics.
+
+`reassess failed-chunks --id CASE --case-root PATH --checkpoint ARCHIVE --chunk ID`
+validates an archived streaming hunt locally. Repeat `--chunk` for each outstanding
+assessment. Only `--execute` sends those flags for assessment and writes a separate
+candidate file. Run `summarize` on that file for the combined review. See
+[eligibility and provenance](../reference/analysis-synthesis.md#recover-failed-hunt-assessments).
+
+## Server-hosted offline mapping
+
+Optional `--hostname` sets the mapped client name to a DNS hostname and contributes to a separate stable mapping identity.
+
+`vraptor mapped server start|status|stop` operates on a server-resident KapeFiles ZIP through the SSH connection of a saved live-remote case. Start returns a stable mapping ID. Start and status accept `--wait SECONDS` to wait for native online health across fresh SSH connections. Timeout, transport uncertainty and terminal failure return nonzero with the mapping ID and receipt. Status and stop select that ID with `--mapping-id`. Use `vraptor mapped server start --help` for the server evidence, credential and executable path options.

@@ -22,6 +22,7 @@
     "authentication-lateral": "authentication-lateral",
     "script-execution": "script-execution",
     "defense-evasion": "defense-evasion",
+    "ir-fast-live": "ir-standard-host",
     "ir-standard-live": "ir-standard-host",
     "ir-standard-disk": "ir-standard-host"
   },

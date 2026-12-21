@@ -110,8 +110,10 @@ def prepare_zip(source, remap, binary, hostname):
                         '--add_windows_directory', tmp, str(base)], check=True, capture_output=True, timeout=60)
         config = yaml.safe_load(base.read_text())
     with tempfile.TemporaryDirectory(dir=remap.parent) as tmp:
-        records_file, base_file = Path(tmp) / 'records.json', Path(tmp) / 'base.yaml'
-        records_file.write_text(json.dumps(records))
+        records_file, base_file = Path(tmp) / 'records.jsonl', Path(tmp) / 'base.yaml'
+        with records_file.open("w", encoding="utf-8") as stream:
+            for record in records:
+                stream.write(json.dumps(record) + "\n")
         base_file.write_text(yaml.safe_dump(config))
         generator = Path(__file__).parent / 'resources/vql/kapefiles_zip_remapping.vql'
         result = subprocess.run([binary, 'query', '--nobanner', '--from_files',
@@ -121,6 +123,8 @@ def prepare_zip(source, remap, binary, hostname):
         generated = json.loads(result.stdout)
         if len(generated) != 1 or not generated[0].get('Remapping'):
             raise ValueError('VQL remapping generation failed')
+        if generated[0].get("RecordCount") != len(records):
+            raise ValueError("ZIP remapping generator did not read the complete validated inventory")
         data = generated[0]['Remapping']
     # Probe before publishing the remap so failed preparation is retryable.
     with tempfile.TemporaryDirectory(dir=remap.parent) as tmp:
@@ -134,9 +138,13 @@ def prepare_zip(source, remap, binary, hostname):
                 '--env', 'Probe=' + row['target'], '--env', 'Accessor=' + row['accessor'],
                 'SELECT Size, len(list=read_file(filename=Probe, accessor=Accessor, length=1)) AS ReadBytes FROM stat(filename=Probe, accessor=Accessor)'],
                 check=True, capture_output=True, text=True, timeout=60)
-            rows = json.loads(result.stdout)
+            try:
+                rows = json.loads(result.stdout)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"ZIP mapped read verification returned no valid JSON for "
+                                 f"{row['accessor']}:{row['target']}") from error
             if len(rows) != 1 or rows[0]['Size'] != row['size'] or rows[0]['ReadBytes'] != min(1, row['size']):
-                raise ValueError('ZIP mapped read verification failed: ' + row['target'])
+                raise ValueError(f"ZIP mapped read verification failed for {row['accessor']}:{row['target']}")
     if sha256_file(source) != identity:
         raise ValueError('ZIP changed during preparation')
     saved = dict(version=1, evidence_type='velociraptor-kapefiles-zip', source=str(source), hostname=hostname,

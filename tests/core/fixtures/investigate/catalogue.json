@@ -1,0 +1,865 @@
+{
+  "actions": [
+    {
+      "description": "Analyze one existing flow for an in-scope client. Uses models; no collection.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifacts": {
+            "items": {
+              "pattern": "^[A-Za-z0-9_.]+(/[A-Za-z0-9_. -]+)?$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "client_id": {
+            "pattern": "^C\\.[0-9A-Fa-f]+$",
+            "type": "string"
+          },
+          "flow_id": {
+            "pattern": "^F\\.[A-Za-z0-9]+(?:\\.H)?$",
+            "type": "string"
+          },
+          "plan_only": {
+            "type": "boolean"
+          },
+          "poll_timeout_seconds": {
+            "maximum": 3600,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "question": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "response_depth": {
+            "enum": [
+              "rapid",
+              "standard",
+              "deep"
+            ]
+          },
+          "task_mode": {
+            "enum": [
+              "incident-response",
+              "targeted-hunt",
+              "host-forensics",
+              "compromise-assessment"
+            ]
+          },
+          "time_after": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "time_before": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "time_fields": {
+            "items": {
+              "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "client_id",
+          "flow_id"
+        ],
+        "type": "object"
+      },
+      "name": "analyze_flow",
+      "tier": "read_only"
+    },
+    {
+      "description": "Analyze an in-scope hunt from existing results only. Uses models; no collection or retry. For an Autoruns artifact pass profile autoruns; artifact selects one stream of a mixed hunt.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact": {
+            "pattern": "^[A-Za-z0-9_.]+(/[A-Za-z0-9_. -]+)?$",
+            "type": "string"
+          },
+          "hunt_id": {
+            "pattern": "^H\\.[A-Za-z0-9]+$",
+            "type": "string"
+          },
+          "profile": {
+            "enum": [
+              "autoruns"
+            ]
+          },
+          "response_depth": {
+            "enum": [
+              "rapid",
+              "standard",
+              "deep"
+            ]
+          },
+          "task_mode": {
+            "enum": [
+              "incident-response",
+              "targeted-hunt",
+              "host-forensics",
+              "compromise-assessment"
+            ]
+          }
+        },
+        "required": [
+          "hunt_id"
+        ],
+        "type": "object"
+      },
+      "name": "analyze_hunt",
+      "tier": "read_only"
+    },
+    {
+      "description": "Analyze a saved collection request from existing evidence only. Uses models; no collection.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "pattern": "^C\\.[0-9A-Fa-f]+$",
+            "type": "string"
+          },
+          "expected_flow_set": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "group_review": {
+            "enum": [
+              "off",
+              "progress",
+              "specialist"
+            ]
+          },
+          "plan_only": {
+            "type": "boolean"
+          },
+          "poll_timeout_seconds": {
+            "maximum": 3600,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "question": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "request_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "type": "string"
+          },
+          "response_depth": {
+            "enum": [
+              "rapid",
+              "standard",
+              "deep"
+            ]
+          },
+          "retry_failed": {
+            "type": "boolean"
+          },
+          "review_ready": {
+            "type": "boolean"
+          },
+          "task_mode": {
+            "enum": [
+              "incident-response",
+              "targeted-hunt",
+              "host-forensics",
+              "compromise-assessment"
+            ]
+          },
+          "time_after": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "time_before": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "time_fields": {
+            "items": {
+              "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "client_id",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "name": "analyze_request",
+      "tier": "read_only"
+    },
+    {
+      "description": "Record an answer. Answers are data and never create or widen a grant.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "question_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question_id",
+          "answer"
+        ],
+        "type": "object"
+      },
+      "name": "answer_question",
+      "tier": "local"
+    },
+    {
+      "description": "Preview reusable, failed, missing and unresolved flows for an in-scope client. No submission.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifacts": {
+            "items": {
+              "pattern": "^[A-Za-z0-9_.]+(/[A-Za-z0-9_. -]+)?$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "client_id": {
+            "pattern": "^C\\.[0-9A-Fa-f]+$",
+            "type": "string"
+          },
+          "collection_type": {
+            "enum": [
+              "all",
+              "detectraptor",
+              "evtx",
+              "execution",
+              "lateral-movement",
+              "mft",
+              "network",
+              "persistence",
+              "persistence-expanded",
+              "registry",
+              "triage"
+            ]
+          },
+          "env": {
+            "items": {
+              "pattern": "^[^=\\s]+=.*$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "name": "check_collection",
+      "tier": "read_only"
+    },
+    {
+      "description": "Close the run under a declared closure criterion once no lead is open.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "criterion": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "criterion",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "name": "close_run",
+      "tier": "local"
+    },
+    {
+      "description": "Read a saved collection request for an in-scope client.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "pattern": "^C\\.[0-9A-Fa-f]+$",
+            "type": "string"
+          },
+          "request_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "name": "collection_status",
+      "tier": "read_only"
+    },
+    {
+      "description": "Queue or exactly reuse a collection on an in-scope client.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifacts": {
+            "items": {
+              "pattern": "^[A-Za-z0-9_.]+(/[A-Za-z0-9_. -]+)?$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "client_id": {
+            "pattern": "^C\\.[0-9A-Fa-f]+$",
+            "type": "string"
+          },
+          "collection_type": {
+            "enum": [
+              "all",
+              "detectraptor",
+              "evtx",
+              "execution",
+              "lateral-movement",
+              "mft",
+              "network",
+              "persistence",
+              "persistence-expanded",
+              "registry",
+              "triage"
+            ]
+          },
+          "env": {
+            "items": {
+              "pattern": "^[^=\\s]+=.*$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "retry_failed_flows": {
+            "type": "boolean"
+          },
+          "timeout_seconds": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "name": "ensure_collection",
+      "tier": "bounded_remote"
+    },
+    {
+      "description": "Run the shared host workflow for one approved selection. Reuse or collect and analyze.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifacts": {
+            "items": {
+              "pattern": "^[A-Za-z0-9_.]+(/[A-Za-z0-9_. -]+)?$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "bundle": {
+            "enum": [
+              "ir-fast-live",
+              "ir-standard-live",
+              "ir-standard-disk"
+            ]
+          },
+          "client_id": {
+            "pattern": "^C\\.[0-9A-Fa-f]+$",
+            "type": "string"
+          },
+          "collection_groups": {
+            "items": {
+              "enum": [
+                "signal-triage",
+                "volatile-state",
+                "execution-history",
+                "identity-state",
+                "persistence-state",
+                "authentication-lateral",
+                "script-execution",
+                "defense-evasion"
+              ]
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "collection_type": {
+            "enum": [
+              "all",
+              "triage",
+              "detectraptor",
+              "evtx",
+              "mft",
+              "network",
+              "execution",
+              "persistence",
+              "persistence-expanded",
+              "lateral-movement",
+              "exfiltration",
+              "timeline",
+              "registry"
+            ]
+          },
+          "date_after": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "date_before": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "env": {
+            "items": {
+              "pattern": "^[^=\\s]+=.*$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "evtx_ioc_regex": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "flow_timeout_seconds": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "group_review": {
+            "enum": [
+              "off",
+              "progress",
+              "specialist"
+            ]
+          },
+          "mft_file_regex": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "mft_path_regex": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "poll_timeout_seconds": {
+            "maximum": 3600,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "question": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "response_depth": {
+            "enum": [
+              "rapid",
+              "standard",
+              "deep"
+            ]
+          },
+          "selection_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "target_mode": {
+            "enum": [
+              "live",
+              "mapped-disk"
+            ]
+          },
+          "task_mode": {
+            "enum": [
+              "incident-response",
+              "targeted-hunt",
+              "host-forensics",
+              "compromise-assessment"
+            ]
+          },
+          "time_after": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "time_before": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "time_fields": {
+            "items": {
+              "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "urgent_artifacts": {
+            "items": {
+              "pattern": "^[A-Za-z0-9_.]+(/[A-Za-z0-9_. -]+)?$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "name": "host_analysis",
+      "tier": "bounded_remote"
+    },
+    {
+      "description": "Create or exactly reuse a hunt for one artifact or profile on Windows or Linux, or on include labels, which replace the OS condition. A created or reused hunt joins the run scope. Never forces a run, creates from a template or starts a paused hunt.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact": {
+            "pattern": "^[A-Za-z0-9_.]+(/[A-Za-z0-9_. -]+)?$",
+            "type": "string"
+          },
+          "exclude_labels": {
+            "items": {
+              "pattern": "^[A-Za-z0-9_.:-]+$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "include_labels": {
+            "items": {
+              "pattern": "^[A-Za-z0-9_.:-]+$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "profile": {
+            "enum": [
+              "autoruns",
+              "detectraptor",
+              "lateral-movement"
+            ]
+          },
+          "target_os": {
+            "enum": [
+              "windows",
+              "linux",
+              "macos"
+            ]
+          }
+        },
+        "required": [
+          "target_os"
+        ],
+        "type": "object"
+      },
+      "name": "hunt_create",
+      "tier": "expanding"
+    },
+    {
+      "description": "Find server hunts by artifact name or pattern, across all engagements. No submission.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_regex": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "artifacts": {
+            "items": {
+              "pattern": "^[A-Za-z0-9_.]+(/[A-Za-z0-9_. -]+)?$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "limit": {
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "target_os": {
+            "enum": [
+              "windows",
+              "linux",
+              "macos"
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "hunt_lookup",
+      "tier": "read_only"
+    },
+    {
+      "description": "Reschedule an in-scope hunt on baseline clients that have no flow yet, once the retry delay after the baseline capture has passed.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "after_hours": {
+            "maximum": 720,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "batch_size": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "hunt_id": {
+            "pattern": "^H\\.[A-Za-z0-9]+$",
+            "type": "string"
+          },
+          "max_attempts": {
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hunt_id",
+          "after_hours"
+        ],
+        "type": "object"
+      },
+      "name": "hunt_retry_missing",
+      "tier": "bounded_remote"
+    },
+    {
+      "description": "Refresh an in-scope hunt: state, client counts and the verified target baseline.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "hunt_id": {
+            "pattern": "^H\\.[A-Za-z0-9]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "hunt_id"
+        ],
+        "type": "object"
+      },
+      "name": "hunt_status",
+      "tier": "read_only"
+    },
+    {
+      "description": "Open a clarification question for the operator, linked to leads.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "lead_ids": {
+            "items": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "text": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "open_question",
+      "tier": "local"
+    },
+    {
+      "description": "Record a lead: a question the investigation must answer, with scope and evidence references.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence_refs": {
+            "items": {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "question": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "scope": {
+            "type": "object"
+          },
+          "title": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "question"
+        ],
+        "type": "object"
+      },
+      "name": "record_lead",
+      "tier": "local"
+    },
+    {
+      "description": "Render the saved request report (findings, sources, status, coverage) with no live calls.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "pattern": "^C\\.[0-9A-Fa-f]+$",
+            "type": "string"
+          },
+          "output_dir": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "request_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "name": "render_report",
+      "tier": "read_only"
+    },
+    {
+      "description": "Page scoped saved requests with report readiness. Supply client_id and request_id together to page artifact details. Use next_offset as offset.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "pattern": "^C\\.[0-9A-Fa-f]+$",
+            "type": "string"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "request_inventory",
+      "tier": "read_only"
+    },
+    {
+      "description": "Append a goal revision; the last revision is the current goal.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "revise_goal",
+      "tier": "local"
+    },
+    {
+      "description": "Change a lead's status or add evidence references; closing needs a disposition.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "add_evidence_refs": {
+            "items": {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "disposition": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "lead_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "open",
+              "closed"
+            ]
+          }
+        },
+        "required": [
+          "lead_id"
+        ],
+        "type": "object"
+      },
+      "name": "update_lead",
+      "tier": "local"
+    }
+  ]
+}

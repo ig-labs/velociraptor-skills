@@ -32,8 +32,77 @@ class VelociraptorCollectionCatalogTest(unittest.TestCase):
         self.assertEqual(policy["schema_version"], 1)
         self.assertEqual(
             collection_catalog.IR_COLLECTION_BUNDLES,
-            ("ir-standard-live", "ir-standard-disk"),
+            ("ir-fast-live", "ir-standard-live", "ir-standard-disk"),
         )
+
+    def test_named_profiles_resolve_urgent_and_normal_artifacts_together(self):
+        process = "Windows.System.Pslist"
+        fallback = "DetectRaptor.Windows.Detection.Amcache"
+        deeper = "Windows.Forensics.SRUM"
+        request = collection.build_request(None, [], [], collection_bundle="ir-fast-live")
+        api = mock.Mock()
+        api.query_file.return_value = [
+            {"name": artifact} for artifact in [process, fallback, deeper]
+        ]
+
+        collection.resolve_policy_request_for_api(api, request)
+
+        self.assertEqual(set(request.urgent_artifacts), {process, fallback})
+        self.assertEqual(
+            {spec.artifact: spec.urgent for spec in request.expected_specs},
+            {process: True, fallback: True, deeper: False},
+        )
+        self.assertIn(process, collection.build_request("all", [], []).urgent_artifacts)
+        self.assertNotIn(deeper, collection.build_request("all", [], []).urgent_artifacts)
+        self.assertEqual(
+            collection.build_request("network", [], []).urgent_artifacts,
+            ["Windows.Network.NetstatEnriched", "Windows.System.DNSCache", process],
+        )
+        self.assertEqual(collection.build_request(None, [process], []).urgent_artifacts, [])
+
+    def test_fast_live_excludes_targeted_followups_even_when_available(self):
+        excluded = {
+            "DetectRaptor.Windows.Detection.LolDriversMalicious",
+            "DetectRaptor.Windows.Detection.LolDriversVulnerable",
+            "DetectRaptor.Windows.Detection.HijackLibsEnv",
+            "DetectRaptor.Windows.Detection.HijackLibsMFT",
+            "DetectRaptor.Windows.Detection.ZoneIdentifier",
+        }
+        standard = collection_catalog.resolve_collection_policy(bundle="ir-standard-live")
+        available = standard["candidate_artifacts"]
+        fast = collection_catalog.resolve_collection_policy(
+            bundle="ir-fast-live", available_artifacts=available
+        )
+
+        self.assertTrue(excluded <= set(standard["selected_artifacts"]))
+        self.assertFalse(excluded & set(fast["candidate_artifacts"]))
+        self.assertEqual(
+            set(fast["selected_artifacts"]),
+            set(standard["selected_artifacts"]) - excluded,
+        )
+        self.assertEqual(
+            {row["alternatives"][0] for row in fast["logical_sources"]
+             if row["status"] == "excluded_by_bundle"},
+            excluded,
+        )
+        self.assertEqual(fast["status"], "ready")
+
+    def test_custom_parameters_require_explicit_urgency(self):
+        artifact = "Windows.System.TaskScheduler"
+        argv = [
+            "plan", "--id", "IR1", "--client-id", "C.1234",
+            "--collection-type", "persistence-expanded",
+            "--artifact", artifact, "--env", "UploadCommands=Y",
+        ]
+        request = collection.build_request_from_args(collection.parse_args(argv))
+        spec = next(spec for spec in request.expected_specs if spec.artifact == artifact)
+        self.assertEqual(spec.env["UploadCommands"], "Y")
+        self.assertFalse(spec.urgent)
+        self.assertNotIn(artifact, request.urgent_artifacts)
+
+        args = collection.parse_args([*argv, "--urgent-artifact", artifact])
+        explicit = collection.build_request_from_args(args)
+        self.assertIn(artifact, explicit.urgent_artifacts)
 
     def test_policy_targets_cannot_be_silently_mixed_with_legacy_scope(self):
         with self.assertRaisesRegex(RuntimeError, "cannot be combined"):

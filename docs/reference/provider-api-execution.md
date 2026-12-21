@@ -154,9 +154,8 @@ limits, `vraptor ai setup|doctor|models|test|login`, and qualification steps.
 
 The collector records source presence rather than comparing values with
 defaults, so an explicit value equal to an application default remains
-explicit. It then resolves and hydrates one immutable execution route. Every
-worker in that operation receives the same object; downstream code does not
-read analyst environment variables again.
+explicit. Each operation resolves its default execution profile and optional
+route bindings once. Workers use those bindings throughout the operation.
 
 Velociraptor analysis and `run_analyst_agent.py` do not expose provider,
 transport, provider timeout, provider retry, or concurrency CLI overrides.
@@ -164,8 +163,8 @@ Analysis commands accept run-only configuration-file, profile, model,
 reasoning-effort and token-limit overrides, listed in
 [analysis model overrides](../model-execution.md#analysis-model-overrides);
 `run_analyst_agent.py` accepts none of them. Execution
-manifests record the actual resolved provider/model route. Behavioral analysis
-routing is separate and never selects a provider model.
+manifests record provider and model identity. Bind an analysis stage to a named
+profile through its [analysis route](../model-execution.md#analysis-route-profiles).
 
 The root `.env` loader never overwrites an existing process variable. Empty
 variables do not mask lower-precedence values. To use automatic harness
@@ -200,11 +199,11 @@ Provider variables:
 - Any API connection can specify `AI_SKILLS_ANALYST_AGENT_API_KEY_ENV` or TOML
   `api_key_env` to bind exactly one credential variable without copying its value.
 
-`AI_SKILLS_ANALYST_AGENT_MAX_CONCURRENCY` is the only concurrency setting. Each
-host or hunt scope owns one dynamic `asyncio` scheduler, one shared runner/client,
-and artifact-named lanes. Every transport installs the same value as the
-provider/endpoint gate on the current event loop, and DetectRaptor EVTX derives
-its active partition ceiling from it.
+Each host or hunt operation owns a dynamic `asyncio` scheduler with
+artifact-named lanes. Without route bindings, all stages share one runner
+and one concurrency limit. With bindings, each distinct profile uses its
+own runner, `max_concurrency` and in-flight token budget. An explicit
+`AI_SKILLS_ANALYST_AGENT_MAX_CONCURRENCY` overrides profile concurrency.
 
 ### Codex app-server lifecycle and concurrency
 
@@ -221,12 +220,10 @@ Closing the last runner closes the proxy or direct app-server process. A shared
 daemon, when available, remains available to Codex itself and other harness
 processes.
 
-Each analyst request creates one ephemeral Codex thread and one turn. Therefore,
-`AI_SKILLS_ANALYST_AGENT_MAX_CONCURRENCY=5` means up to five active turns, not five
-Codex processes or persistent desktop tasks. Separate Python commands can each
-own one connection/process, so this is not an operating-system-wide gate. This differs from direct API mode:
-direct mode shares one `AsyncOpenAI` client per host/hunt scope and uses the
-same endpoint gate. Both modes
+Each analyst request creates one ephemeral Codex thread and one turn. A single
+profile with `max_concurrency = 5` can run up to five turns at once. Separate
+Python commands can each own a connection or process. Direct OpenAI API mode
+shares one `AsyncOpenAI` client per active profile in the operation. Both modes
 retain the existing bounded scheduler, production credits, token backpressure,
 retry accounting, and deterministic output validation.
 
@@ -261,11 +258,9 @@ The config report should show
 boolean means authentication remains delegated to Codex; it does not prove
 quota availability until a turn is attempted.
 
-The scheduler uses async workers and a global production-credit limit of
-`max_concurrency + 1`. Each artifact lane has a one-item queue, while the shared
-work queue also has one prefetched item. A producer must acquire credit before
-constructing and enqueuing the next scheduled request, so adding artifact lanes
-does not multiply the scope-wide backlog. Deterministic validation and its one
+Each profile pool admits `max_concurrency + 1` in-flight and prefetched
+items across its artifact lanes. Producers acquire credit before constructing
+the next request. Routes that select the same profile draw from the same pool. Deterministic validation and its one
 bounded correction retry execute inside the same worker item. The collector
 releases transient prompts and evidence maps as results complete and reports
 value-free `submitted`, `queued`, `active`, `completed`, `failed`, `abandoned`,

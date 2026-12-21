@@ -4,19 +4,17 @@ from __future__ import annotations
 
 import copy
 import csv
-import fcntl
 import hashlib
 import io
 import json
-import os
 import re
-from contextlib import contextmanager
 from pathlib import Path
 
 from vraptor.autoruns import FILTERED_AUTORUNS_ARTIFACT, LEGACY_FILTERED_AUTORUNS_ARTIFACT
 from vraptor.common import atomic_io
 
 from vraptor.analyze import flow as flow_analysis
+from vraptor.hunt.checkpoint_lock import hunt_lock as hunt_lock
 from vraptor.hunt import live as live_hunt_analysis
 from vraptor.artifacts import persistence as persistence_policy
 from vraptor.analyze import coordinator
@@ -33,24 +31,6 @@ CANDIDATE_FIELDS = (
     "Reason",
     "IdentityId",
 )
-
-
-@contextmanager
-def hunt_lock(hunt_root):
-    """Serialize Autoruns writers using the directory inode, without a lock file."""
-    hunt_root = Path(hunt_root)
-    hunt_root.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(hunt_root, os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError(
-                "Another Autoruns publisher is using this hunt."
-            ) from exc
-        yield
-    finally:
-        os.close(descriptor)
 
 
 def load_state(hunt_root):
@@ -299,6 +279,8 @@ def publish(hunt_root, stats_path, stats, report, *, cache_key=None):
         elapsed_seconds=report.get("elapsed_seconds"),
         cache_hit=bool(report.get("cache_hit")),
     )
+    if "flagged_items_dir" in report:
+        record["flagged_items_dir"] = report["flagged_items_dir"]
     if "acquisition_scope" in report:
         record["acquisition_scope"] = report["acquisition_scope"]
     if "source_selection" in report:

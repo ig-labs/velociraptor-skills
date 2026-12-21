@@ -757,6 +757,8 @@ class VelociraptorOperationLogTest(unittest.TestCase):
                     "error_classification": "rate_limit",
                     "provider_status": 429,
                     "delay_seconds": 3.5,
+                    "provider_effective_concurrency": 3,
+                    "provider_cooldown_seconds": 5.5,
                     "input_tokens": 1200,
                     "output_tokens": 100,
                     "total_tokens": 1300,
@@ -783,6 +785,8 @@ class VelociraptorOperationLogTest(unittest.TestCase):
             self.assertIn("error_classification=rate_limit", text)
             self.assertIn("provider_status=429", text)
             self.assertIn("retry_delay_seconds=3.5", text)
+            self.assertIn("provider_effective_concurrency=3", text)
+            self.assertIn("provider_cooldown_seconds=5.5", text)
             self.assertIn("total_tokens=1300", text)
             self.assertNotIn(secret, text)
 
@@ -877,6 +881,23 @@ class VelociraptorOperationLogTest(unittest.TestCase):
             self.assertIn("active=1", heartbeat)
             self.assertIn("completed=1", heartbeat)
             self.assertIn("total=2", heartbeat)
+            self.assertIn("work_unit=provider_tasks", heartbeat)
+
+    def test_progress_log_preserves_chunk_accounting_during_hunt_synthesis(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / operation_log.LOG_FILENAME
+            with operation_log.OperationLogger(
+                "hunt.analyze", options=operation_log.LogOptions(explicit_path=path)
+            ) as logger:
+                reporter = analysis_cli_output.ProgressReporter(scope="hunt", enabled=False)
+                reporter.emit(
+                    phase="cumulative_synthesis", work_unit="chunks",
+                    submitted=30, completed=30, accepted=30,
+                )
+                logger.finalize(status="complete", exit_code=0)
+            line = next(line for line in path.read_text().splitlines() if "cumulative synthesis" in line)
+            for field in ("work_unit=chunks", "submitted=30", "completed=30", "accepted=30"):
+                self.assertIn(field, line.split())
 
     def test_operation_summary_separates_queries_tasks_and_failures(self):
         with tempfile.TemporaryDirectory() as directory:

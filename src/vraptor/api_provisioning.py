@@ -325,11 +325,11 @@ def prepare_account(args, snapshot):
         request["expected_ca_sha256"] = metadata["ca_sha256"]
     # No local bootstrap YAML, API client, discovery, query retries or sudo fallback.
     command = ["ssh", "-vvv", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-               "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15", "-i", key,
+               "-o", "UpdateHostKeys=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-i", key,
                ]
     known_hosts = Path(values["config_root"]) / (args.server_profile + "_known_hosts")
-    if known_hosts.is_file():
-        command += ["-o", "UserKnownHostsFile=" + str(known_hosts), "-o", "GlobalKnownHostsFile=/dev/null"]
+    known_hosts.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    command += ["-o", "UserKnownHostsFile=" + str(known_hosts), "-o", "GlobalKnownHostsFile=/dev/null"]
     command.append(f"{ssh_user}@{host}")
     runner = "python3 -c " + shlex.quote(Path(__file__).read_text())
     try:

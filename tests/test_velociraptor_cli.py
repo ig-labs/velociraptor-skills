@@ -30,9 +30,12 @@ class VelociraptorCliTest(unittest.TestCase):
             {
                 "analyze",
                 "analyze-saved",
+                "monitor",
                 "native",
+                "resume",
                 "retry-missing",
                 "run",
+                "save-flags",
                 "snapshot",
                 "status",
             },

@@ -100,6 +100,7 @@ Permitted durable raw outputs are:
 - content-addressed detached evidence supplied by the caller
 - complete reduced aggregates required for repeatable review
 - exact original rows for reviewed suspicious or ambiguous groups
+- private [P2 flagged item JSON](analysis-synthesis.md#reassess-selected-flagged-items) containing the row or group selected for assessment, with its source reference and scope
 
 Explicit hunt and collection exports record an executable persistence
 authorization. Immutable evidence and interoperability classes require an
@@ -127,9 +128,12 @@ Rank exact matches in this order:
 3. failed, cancelled, stopped, timed out, or unknown
 4. no exact match
 
-Reuse terminal-success and in-flight matches. Do not silently reuse or replace
-a failed/cancelled exact match; require `--force-run`. A forced run must still
-record the prior-match check, the bypass decision, and the new source ID.
+Reuse terminal-success and in-flight matches. Preview collection decisions with
+`vraptor collect check`. With operator authorization, `--retry-failed-flows`
+on `collect ensure` or `collect analyze` replaces terminal failed exact flows,
+queues missing flows and reuses eligible exact matches. An unresolved exact
+state blocks selective retry. Full `--force-run` recollection records the
+prior-match check, bypass decision and new source ID.
 
 Similar runs with different parameters, timeout, or scope are not exact matches.
 For hunt selection only, an exact current-case multi-artifact run may satisfy a

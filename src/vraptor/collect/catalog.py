@@ -84,6 +84,7 @@ ARTIFACT_GROUPS = {
     "network": (
         "Windows.Network.NetstatEnriched",
         "Windows.System.DNSCache",
+        "Windows.System.Pslist",
     ),
     "execution": (
         "Windows.Detection.Amcache",
@@ -231,6 +232,23 @@ def validate_collection_policy(policy: dict[str, Any]) -> None:
                     "map non-empty names to string values."
                 )
 
+    if "urgent_sources" in policy:
+        urgent_sources = _require_string_list(
+            policy["urgent_sources"], "urgent_sources"
+        )
+        eligible_sources = {
+            f"{group_name}:{item['id']}"
+            for group_name, group in groups.items()
+            for item in group["artifacts"]
+            if item["cost"] == "low" and item.get("scope_gate", "none") == "none"
+        }
+        ineligible = sorted(set(urgent_sources) - eligible_sources)
+        if ineligible:
+            raise RuntimeError(
+                "Urgent collection sources must be low-cost and have no scope gate: "
+                + ", ".join(ineligible)
+            )
+
     bundles = policy.get("bundles")
     if not isinstance(bundles, dict) or not bundles:
         raise RuntimeError("Collection policy bundles must be a non-empty object.")
@@ -251,6 +269,23 @@ def validate_collection_policy(policy: dict[str, Any]) -> None:
                 f"Collection policy bundle {bundle_name!r} references unknown group(s): "
                 + ", ".join(unknown_groups)
             )
+        if "excluded_sources" in bundle:
+            excluded_sources = _require_string_list(
+                bundle["excluded_sources"], f"bundles.{bundle_name}.excluded_sources"
+            )
+            excludable_sources = {
+                f"{group_name}:{item['id']}"
+                for group_name in bundle_groups
+                for item in groups[group_name]["artifacts"]
+                if item["requirement"] != "core"
+            }
+            invalid_exclusions = sorted(set(excluded_sources) - excludable_sources)
+            if invalid_exclusions:
+                raise RuntimeError(
+                    f"Collection policy bundle {bundle_name!r} excludes unknown "
+                    "or core sources: "
+                    + ", ".join(invalid_exclusions)
+                )
         selected_names = {
             alternative
             for group_name in bundle_groups
@@ -320,6 +355,20 @@ def collection_policy_followups() -> dict[str, Any]:
     return json.loads(canonical_json(load_collection_policy().get("followups") or {}, default=None))
 
 
+def named_profile_urgent_artifacts(artifacts: Iterable[str]) -> list[str]:
+    """Select urgent physical names from the membership of a legacy profile."""
+    policy = load_collection_policy()
+    source_keys = set(policy.get("urgent_sources") or [])
+    eligible = {
+        artifact
+        for group_name, group in policy["groups"].items()
+        for source in group["artifacts"]
+        if f"{group_name}:{source['id']}" in source_keys
+        for artifact in source["alternatives"]
+    }
+    return [artifact for artifact in artifacts if artifact in eligible]
+
+
 def resolve_collection_policy(
     *,
     bundle: str | None = None,
@@ -334,12 +383,15 @@ def resolve_collection_policy(
     requested_groups = unique_ordered(str(item).strip() for item in groups if str(item).strip())
 
     bundle_name = str(bundle or "").strip()
+    urgent_sources = set(policy.get("urgent_sources") or [])
+    excluded_sources: set[str] = set()
     if bundle_name:
         if bundle_name not in policy_bundles:
             raise RuntimeError(f"Unknown IR collection bundle {bundle_name!r}.")
         if requested_groups:
             raise RuntimeError("--bundle cannot be combined with --collection-group.")
         bundle_definition = policy_bundles[bundle_name]
+        excluded_sources = set(bundle_definition.get("excluded_sources") or [])
         requested_groups = list(bundle_definition["groups"])
         inferred_mode = str(bundle_definition["target_mode"])
         if target_mode and str(target_mode) != inferred_mode:
@@ -381,11 +433,12 @@ def resolve_collection_policy(
         for item in policy_groups[group_name]["artifacts"]:
             logical_id = str(item["id"])
             source_key = f"{group_name}:{logical_id}"
+            excluded = source_key in excluded_sources
             alternatives = [str(value) for value in item["alternatives"]]
             applicable = resolved_target_mode in set(item["applicability"])
             pin_filtered = filtered_autoruns and applicable and FILTERED_AUTORUNS_ARTIFACT in alternatives
             selected = ""
-            if applicable:
+            if applicable and not excluded:
                 candidate_artifacts.extend(alternatives)
                 if pin_filtered:
                     selected = FILTERED_AUTORUNS_ARTIFACT
@@ -397,7 +450,9 @@ def resolve_collection_policy(
                 else:
                     selected = alternatives[0]
 
-            if not applicable:
+            if excluded:
+                status = "excluded_by_bundle"
+            elif not applicable:
                 status = "not_applicable"
                 not_applicable.append(source_key)
             elif selected:
@@ -508,6 +563,14 @@ def resolve_collection_policy(
         "candidate_artifacts": candidate_artifacts,
         "available_artifacts": sorted(available & set(candidate_artifacts)) if availability_checked else [],
         "selected_artifacts": selected_artifacts,
+        **(
+            {"urgent_artifacts": unique_ordered(
+                item["selected_artifact"]
+                for item in logical_sources
+                if item["source_key"] in urgent_sources and item["selected_artifact"]
+            )}
+            if urgent_sources else {}
+        ),
         "logical_sources": logical_sources,
         "physical_sources": physical_sources,
         "group_statuses": group_statuses,

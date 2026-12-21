@@ -15,7 +15,7 @@ from vraptor.agent.model_budgets import (
     claude_code_1m_disabled,
     claude_code_window,
 )
-from vraptor.agent.runtime import AgentRuntimeLimits
+from vraptor.agent.runtime import AgentRuntimeLimits, request_analysis_route
 from vraptor.common import token_budget
 from vraptor.paths import RepositoryEnvironment, repository_environment
 
@@ -41,12 +41,26 @@ ANALYSIS_TASK_BY_ROUTE = MappingProxyType(
         "high-volume": "extraction",
         "reasoning": "correlation",
         "synthesis": "investigation_synthesis",
+        "planner": "planner",
     }
 )
 ANALYSIS_ROUTES = tuple(ANALYSIS_TASK_BY_ROUTE)
+SPLIT_STAGE_ROUTES = MappingProxyType({
+    "triage": "high-volume",
+    "assessment": "reasoning",
+    "autoruns-assessment": "reasoning",
+})
 ANALYSIS_ROUTE_BY_STAGE = MappingProxyType(
     {
         "chunk": "high-volume",
+        **SPLIT_STAGE_ROUTES,
+        "autoruns-classification": "high-volume",
+        "stack-aggregate": "high-volume",
+        "synthetic-check": "high-volume",
+        "autoruns-focused-review": "reasoning",
+        "stack-field-recommendation": "reasoning",
+        "stack-followup": "reasoning",
+        "group-specialist": "reasoning",
         "artifact-synthesis": "reasoning",
         "specialized-finding-consolidation": "reasoning",
         "host-synthesis": "synthesis",
@@ -242,6 +256,46 @@ class AnalysisLimits:
         repr=False,
         compare=False,
     )
+    by_route: Mapping[str, AnalysisLimits] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False, compare=False
+    )
+    default_limits: AnalysisLimits | None = field(default=None, repr=False, compare=False)
+
+    def with_routes(self, execution) -> AnalysisLimits:
+        """Capture the profile budgets once. The primary limits always size chunks."""
+        route_set = getattr(execution, "route_set", None)
+        if route_set is None or self.by_route:
+            return self
+        return route_set.analysis_limits
+
+    @staticmethod
+    def from_route_set(route_set) -> AnalysisLimits:
+        """Bound each distinct profile using the operation's captured budget settings."""
+        layers = route_set.budget_environment
+        # Directly constructed sets use profile values and application defaults.
+        environment = {} if layers is None else None
+        resolved: dict[int, AnalysisLimits] = {}
+
+        def profile_limits(member) -> AnalysisLimits:
+            # The RouteSet shares one immutable execution per distinct profile.
+            key = id(member)
+            if key not in resolved:
+                resolved[key] = resolve_analysis_limits(
+                    environment, environment_layers=layers, execution=member
+                ).for_execution(member)
+            return resolved[key]
+
+        routes = {name: profile_limits(member) for name, member in route_set.routes.items()}
+        return replace(
+            routes[DEFAULT_ANALYSIS_ROUTE],
+            by_route=MappingProxyType(routes),
+            default_limits=profile_limits(route_set.default),
+        )
+
+    def for_route(self, name: str) -> AnalysisLimits:
+        if not self.by_route:
+            return self
+        return self.by_route.get(name) or self.default_limits or self
 
     def validate(self) -> None:
         correction_attempts(self.validation_correction_attempts)
@@ -341,6 +395,9 @@ class AnalysisLimits:
             maximum_output_tokens=self.maximum_output_tokens,
             token_encoding=self.token_encoding,
         )
+
+    def runtime_limits_by_route(self) -> dict[str, AgentRuntimeLimits]:
+        return {name: limits.runtime_limits() for name, limits in self.by_route.items()}
 
     def _fit_claude_code_window(self, route) -> AnalysisLimits:
         if getattr(route, "claude_code_1m_context", True):
@@ -690,6 +747,34 @@ def _claude_code_1m_disabled_hint(
     return claude_code_1m_disabled((environment or {}).get(CLAUDE_CODE_DISABLE_1M))
 
 
+def resolve_planning_limits(legacy: AnalysisLimits | None = None) -> AnalysisLimits:
+    """Size offline plans without requiring a credential or model for legacy settings."""
+    from vraptor.agent.config import resolve_agent_execution, routing_configured
+
+    if routing_configured():
+        execution = resolve_agent_execution(allow_missing_credentials=True)
+        return AnalysisLimits().with_routes(execution)
+    return legacy if legacy is not None else resolve_analysis_limits()
+
+
+def execution_for_stage(execution, stage: str):
+    from vraptor.agent.config import execution_for_route
+
+    if execution is None:
+        return None
+    return execution_for_route(execution, stage_routing(stage)["route"])
+
+
+def check_shared_runtime_limits(
+    observed: dict[str, AgentRuntimeLimits], task, supplied: AgentRuntimeLimits,
+    *, routed: bool, scope: str,
+) -> None:
+    route = (request_analysis_route(task) or "") if routed else ""
+    if observed.setdefault(route, supplied) != supplied:
+        suffix = f" for route {route!r}" if route else ""
+        raise RuntimeError(f"{scope} artifact groups resolved incompatible analyst runtime limits{suffix}.")
+
+
 def analysis_route(value: str | None = None) -> str:
     route = str(value or DEFAULT_ANALYSIS_ROUTE).strip()
     if route not in ANALYSIS_TASK_BY_ROUTE:
@@ -717,10 +802,18 @@ def stage_routing(stage: str) -> dict[str, str]:
     return analysis_routing(route)
 
 
-def routing_catalog() -> dict[str, dict[str, str]]:
+def stage_metadata(stage: str, fields: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Stamp a model request with its operation stage and corresponding route."""
+    return {**(fields or {}), "stage": stage, "analysis_routing": stage_routing(stage)}
+
+
+def routing_catalog(*, split: bool = False) -> dict[str, dict[str, str]]:
     """Return the code-owned route and stage mappings for safe reporting."""
 
     return {
         "routes": dict(ANALYSIS_TASK_BY_ROUTE),
-        "stage_defaults": dict(ANALYSIS_ROUTE_BY_STAGE),
+        "stage_defaults": {
+            stage: route for stage, route in ANALYSIS_ROUTE_BY_STAGE.items()
+            if split or stage not in SPLIT_STAGE_ROUTES
+        },
     }

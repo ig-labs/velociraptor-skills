@@ -21,6 +21,13 @@ API-user creation follows [API-user provisioning](#api-user-provisioning).
 Keep ordinary evidence server-side and avoid unnecessary exports, but do not ask for a
 second approval after selecting an explicit export action.
 
+For [automated host investigations](../contracts/investigation-run.md#automated-host-investigations),
+creating a run with `investigate run` or `investigate start` and `--auto` or
+`--baseline` records the permitted standard work on the selected clients.
+Use `--baseline existing` for existing evidence only. Inspect any high-cost,
+large or otherwise exceptional selection in `investigate status`. Only the
+operator may grant additional authority. Resuming never widens the scope.
+
 ## API-user provisioning
 
 This is the one rule for `--provision-api`; skills link here instead of
@@ -82,30 +89,19 @@ change provider settings, or force recollection merely to make progress.
 
 ### Continue through collection and review
 
-- Keep the canonical coordinator running: it analyzes each terminal artifact
-  while polling unfinished flows. Do not wait for the slowest collection before
-  analyzing available results or start competing coordinators for one request.
-- For ordinary waits, continue the active task with progress updates. For
-  long-running collections, independent work may proceed while monitoring remains
-  active. A polling timeout does not cancel the server flows or finish the task.
-- After a polling timeout, resume `collect analyze` with the exact saved
-  `--request-id`, client, investigation ID, case root, and connection. Omit fresh
-  collection selectors such as `--collection-type`, `--collection-group`,
-  `--bundle`, and `--artifact` when resuming. Verify every required flow ID is
-  recorded; missing IDs need queue-failure recovery, not a blind poll or replacement.
-- Before ending a turn with unfinished work, establish and verify a supported
-  continuation mechanism if available and authorized (for example, a scheduled
-  task wakeup). Record its identifier and carry the exact case/client/request,
-  connection, original question, and checkpoint paths. On wakeup, check existing
-  runner ownership and state first; monitor an active runner or resume the saved
-  request, never launch a duplicate. Continue into analysis when results become
-  available. Notify only on meaningful change, completion, failure, or required
-  action; retire the monitor on completion or an explicit stop.
-- A detached process or a promise to check later is not verified continuation.
-  If no continuation mechanism is available, keep monitoring in the active task;
-  if a concrete limit prevents that, report incomplete work, the blocker, and the
-  exact resume command. Honor explicit stop/pause requests and do not retry
-  unchanged failures indefinitely.
+- Use one coordinator per saved request. It analyzes each newly ready artifact
+  while other flows run. Keep any existing runner as the owner of the request.
+- At the foreground deadline, return available findings, unresolved coverage,
+  pending native flow IDs and their recommended next checks. The monitor stops.
+  The endpoint continues under each flow's configured collection timeout.
+- On the next pass, use the [one-shot status check](analysis-recovery.md#host-flow-monitoring-and-handoff)
+  for the same case, connection, client and request. Continue the saved analysis
+  when new sources are ready, including terminal errors requiring coverage review.
+  Keep a collection-only request collection-only.
+- For analysis, use the printed resume command with the original question and
+  checkpoint. Collection selectors such as `--bundle` and `--artifact` belong
+  on the original command. Missing flow IDs require queue-failure recovery.
+  Honor explicit stop and pause requests.
 
 Before reporting analysis complete, inspect the saved request checkpoint,
 final-review outcome, and row/artifact coverage; collection status or exit code
@@ -115,6 +111,43 @@ failed final review is not a clean assessment. Reuse an already validated analys
 checkpoint when it still matches the requested scope and source identity.
 
 ## Approval gates
+
+Standard approval for a new [automated baseline](../contracts/investigation-run.md#selective-baseline-recovery)
+includes one automatic selective retry per client for confirmed terminal
+failures. It stays within the same grant, verified selection and run budgets.
+Use `--no-auto-retry` at creation for the whole run or on resume for that
+invocation. Earlier runs, exceptional grants and targeted follow-ups retain
+their existing permissions. Reconcile uncertain submissions first.
+
+For an eligible baseline confirmed unsubmitted, the operator can also
+review the original selection with
+`/retry` in `investigate run --chat`. Only `RETRY` at the terminal's
+`Approval >` prompt approves the displayed plan, including missing artifacts.
+Alternatively, after `collect check`, use
+`investigate run --run RUN_ID --retry-failed-flow F.ID` for the exact failed IDs.
+Each decision covers one attempt. The console binds it to the original
+grant. The command-line option requires an active grant covering the same
+baseline.
+
+For standalone collection, preview decisions using `collect check` with the
+original collection arguments.
+When authorized, pass `--retry-failed-flows` to `collect ensure` or
+`collect analyze` with those arguments. Accepted and running exact flows are
+reused. Analysis-only `--retry-failed --request-id ID` retries analysis of
+existing evidence.
+
+If a submission is interrupted before its flow ID is saved, repeat the same
+`collect ensure` selection without `--force-run`. The pending intent records
+the connected server identity, organization, client, specification and pre-submission inventory. Ensure
+recovers the acknowledged flow ID, or reports when a single new exact match
+is reusable with unconfirmed ownership. When attribution remains ambiguous,
+inspect the pending intent and server flow history before further submission.
+
+Approval to activate an existing hunt covers only the exact verified hunt and
+target scope. Preview `hunt resume` with the saved ID and review the roster and
+artifact bundle before approving the digest. A missing match, changed scope or
+uncertain result requires reconciliation. Do not create a replacement hunt,
+retry missing clients or cancel a separate operation on that authority.
 
 Require user approval before adding `--force-run` to a collection or hunt command
 that will bypass an exact prior flow or exact current-case hunt.

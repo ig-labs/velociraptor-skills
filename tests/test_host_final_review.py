@@ -102,14 +102,14 @@ class HostFinalReviewTest(unittest.TestCase):
         stages = []
         def execute(task):
             stages.append(task.metadata["stage"])
-            output = "RESULT\tno_reportable_findings\nEND" if task.metadata["stage"] == "chunk" else (
+            output = "END" if task.metadata["stage"] == "triage" else (
                 "ANSWER\nNo supported findings in accepted evidence.\nFINDINGS\nNone.\nRELEVANT_CONTEXT\nNone.\n"
                 "LIMITATIONS\nNo execution telemetry.\nFOLLOW_UP\nNone.\nDISPOSITIONS\nNone.\nEND")
             return successful(task, output)
         result = asyncio.run(runtime.execute_analysis_workload_async(
             plan=plan, chunk_csv=chunks, question="What executed?", spec=spec(),
             workdir=Path("/synthetic"), output_dir=Path("/synthetic"), execute=execute))
-        self.assertEqual(stages, ["chunk", "host-synthesis"])
+        self.assertEqual(stages, ["triage", "host-synthesis"])
         self.assertEqual(result["host_result"]["final_review"]["status"], "complete")
         self.assertEqual(result["host_result"]["finding_count"], 0)
 

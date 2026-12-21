@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-from dataclasses import dataclass
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Generator, Iterable, Iterator, Mapping, Sequence
 
 from vraptor.analyze import flow as flow_analysis
+from vraptor.hunt import diagnostics as hunt_diagnostics
 from vraptor.api import is_resource_exhausted_error
 
 
@@ -165,19 +167,16 @@ ORDER BY EventTime
 DETECTRAPTOR_CONTEXT_REQUEST_MAX_CHARS = 256_000
 
 BATCHED_FLOW_SOURCE_VQL = """
-SELECT *
-FROM foreach(
+SELECT * FROM foreach(
   row=parse_json_array(data=SourcesJson),
-  query={
-    SELECT *,
-           ClientId AS _SourceClientId,
-           FlowId AS _SourceFlowId,
-           ArtifactName AS _SourceArtifact
-    FROM source(
-      client_id=ClientId,
-      flow_id=FlowId,
-      artifact=ArtifactName)
-  })
+  query={{
+    SELECT _value AS _AnalysisPayload,
+           ClientId AS _SourceClientId, FlowId AS _SourceFlowId
+    FROM items(item={{
+      SELECT {fields}
+      FROM source(client_id=ClientId, flow_id=FlowId, artifact=ArtifactName){where}
+    }})
+  }})
 """.strip()
 
 SERVER_CUTOFF_VQL = """
@@ -197,13 +196,46 @@ def _projected_query(base_vql: str, expressions: Sequence[str] | None) -> str:
     return base_vql.replace(marker, f"SELECT {select_clause}", 1)
 
 
+def _native_review_query(
+    source_vql: str,
+    fields: Sequence[str],
+    where: str = "",
+    *,
+    envelope_fields: Sequence[str] = (),
+) -> str:
+    """Bind one complete native row to its projected view from the same read."""
+    source = f"foreach(row={{ SELECT * FROM _value WHERE {where} }})" if where else "_value"
+    projection = ", ".join(fields) or "*"
+    # items() retains a one-column projection as a dict (also when its
+    # only value is false, zero or null). The provenance expressions run
+    # outside the native row so a source column cannot override a flow ID.
+    columns = [
+        *envelope_fields,
+        "_value AS _AnalysisNativeRow",
+        "{ SELECT _value FROM items(item={\n"
+        f"           SELECT {projection} FROM {source}\n"
+        "       }) } AS _AnalysisReviewRow",
+    ]
+    query = "SELECT " + ",\n       ".join(columns) + f"\nFROM items(item={{ {source_vql} }})"
+    return f"{query}\nWHERE _AnalysisReviewRow" if where else query
+
+
 def _exact_flow_query(
     expressions: Sequence[str] | None,
     predicate: str = "",
+    *,
+    native_envelope: bool = False,
 ) -> str:
     """Build one exact-source query, preserving source ordinals when filtered."""
     selected = [str(value).strip() for value in expressions or () if str(value).strip()]
     where = str(predicate or "").strip()
+    if native_envelope:
+        # Enumerate the full source before applying the time bound. A row
+        # keeps its original source() ordinal when earlier rows are excluded.
+        return _native_review_query(
+            EXACT_FLOW_SOURCE_VQL, selected, where,
+            envelope_fields=("_key + 1 AS _AnalysisSourceRowNumber",),
+        )
     if not where:
         return _projected_query(EXACT_FLOW_SOURCE_VQL, selected)
     if selected:
@@ -222,9 +254,14 @@ def _exact_flow_query(
 def _hunt_result_query(
     expressions: Sequence[str] | None,
     predicate: str = "",
+    *,
+    native_envelope: bool = False,
 ) -> str:
     selected = [str(value).strip() for value in expressions or () if str(value).strip()]
     where = str(predicate or "").strip()
+    if native_envelope:
+        source = f"{HUNT_RESULTS_VQL}\nWHERE {where}" if where else HUNT_RESULTS_VQL
+        return _native_review_query(source, selected)
     if selected and where:
         # VQL SELECT aliases are visible to WHERE. Apply the predicate while
         # source fields are still intact, then project aliases in the outer
@@ -244,23 +281,23 @@ def _hunt_result_query(
 def _batched_projected_query(
     expressions: Sequence[str] | None,
     predicate: str = "",
+    *,
+    native_envelope: bool = False,
 ) -> str:
     selected = [str(value).strip() for value in expressions or () if str(value).strip()]
-    query = BATCHED_FLOW_SOURCE_VQL
-    if selected:
-        select_clause = ",\n           ".join(selected)
-        query = query.replace(
-            "SELECT *,\n           ClientId AS _SourceClientId,",
-            f"SELECT {select_clause},\n           ClientId AS _SourceClientId,",
-            1,
-        )
     where = str(predicate or "").strip()
-    if where:
-        marker = "\n  })"
-        if marker not in query:
-            raise ValueError("time predicate requires a batched source query template")
-        query = query.replace(marker, f"\n    WHERE {where}{marker}", 1)
-    return query
+    if native_envelope:
+        source = f"{EXACT_FLOW_SOURCE_VQL}\nWHERE {where}" if where else EXACT_FLOW_SOURCE_VQL
+        inner = _native_review_query(
+            source,
+            selected,
+            envelope_fields=("ClientId AS _SourceClientId", "FlowId AS _SourceFlowId"),
+        )
+        return f"SELECT * FROM foreach(row=parse_json_array(data=SourcesJson), query={{\n{inner}\n}})"
+    return BATCHED_FLOW_SOURCE_VQL.format(
+        fields=", ".join(selected) or "*",
+        where=f"\n      WHERE {where}" if where else "",
+    )
 
 
 @dataclass(frozen=True)
@@ -272,6 +309,8 @@ class AcquiredSegment:
     rows: list[dict[str, Any]]
     flow_state: str
     provisional: bool = False
+    # Original typed source rows paired positionally with the review projection.
+    native_rows: list[dict[str, Any]] | None = None
 
     @property
     def row_count(self) -> int:
@@ -369,63 +408,72 @@ def discover_detectraptor_evtx_partitions(
                 "detection_regex": requested_regex,
             }
         )
+    def read():
+        if stats is not None:
+            stats["response_rows"] = 0
+        for batch in api.query_batches_with_metadata(
+            query, environment, timeout=query_timeout_seconds, max_wait=30,
+            max_row=flow_analysis.DEFAULT_TRANSPORT_ROWS,
+        ):
+            if stats is not None:
+                stats["response_rows"] += len(batch.rows)
+            yield from batch.rows
+
+    return merge_detection_metrics(read())
+
+
+def merge_detection_metrics(rows: Iterable[Mapping[str, Any]]) -> list[DetectionPartition]:
+    """Combine disjoint page counts and lengths, never page-local distinct payload counts."""
     counts: dict[str | None, dict[str, int]] = {}
-    for batch in api.query_batches_with_metadata(
-        query,
-        environment,
-        timeout=query_timeout_seconds,
-        max_wait=30,
-        max_row=flow_analysis.DEFAULT_TRANSPORT_ROWS,
-    ):
-        for raw in batch.rows:
-            row = dict(raw)
-            detection_value = row.get("Detection")
-            detection = (
-                str(detection_value)
-                if detection_value is not None and str(detection_value)
-                else None
+    for raw in rows:
+        row = dict(raw)
+        detection_value = row.get("Detection")
+        detection = (
+            str(detection_value)
+            if detection_value is not None and str(detection_value)
+            else None
+        )
+        try:
+            row_count = int(row.get("RowCount") or 0)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "DetectRaptor EVTX detection discovery returned an invalid row count."
+            ) from exc
+        if row_count <= 0:
+            raise RuntimeError(
+                "DetectRaptor EVTX detection discovery returned a non-positive row count."
             )
+        metrics = counts.setdefault(
+            detection,
+            {
+                "row_count": 0,
+                "total_evidence_chars": 0,
+                "max_evidence_chars": 0,
+                "rows_over_preview": 0,
+            },
+        )
+        metrics["row_count"] += row_count
+        for source_key, target_key in (
+            ("TotalEvidenceChars", "total_evidence_chars"),
+            ("RowsOverPreview", "rows_over_preview"),
+        ):
             try:
-                row_count = int(row.get("RowCount") or 0)
-            except (TypeError, ValueError) as exc:
-                raise RuntimeError(
-                    "DetectRaptor EVTX detection discovery returned an invalid row count."
-                ) from exc
-            if row_count <= 0:
-                raise RuntimeError(
-                    "DetectRaptor EVTX detection discovery returned a non-positive row count."
-                )
-            metrics = counts.setdefault(
-                detection,
-                {
-                    "row_count": 0,
-                    "total_evidence_chars": 0,
-                    "max_evidence_chars": 0,
-                    "rows_over_preview": 0,
-                },
-            )
-            metrics["row_count"] += row_count
-            for source_key, target_key in (
-                ("TotalEvidenceChars", "total_evidence_chars"),
-                ("RowsOverPreview", "rows_over_preview"),
-            ):
-                try:
-                    metrics[target_key] += max(0, int(row.get(source_key) or 0))
-                except (TypeError, ValueError) as exc:
-                    raise RuntimeError(
-                        "DetectRaptor EVTX detection discovery returned invalid "
-                        "evidence-size metadata."
-                    ) from exc
-            try:
-                metrics["max_evidence_chars"] = max(
-                    metrics["max_evidence_chars"],
-                    max(0, int(row.get("MaxEvidenceChars") or 0)),
-                )
+                metrics[target_key] += max(0, int(row.get(source_key) or 0))
             except (TypeError, ValueError) as exc:
                 raise RuntimeError(
                     "DetectRaptor EVTX detection discovery returned invalid "
-                    "maximum evidence-size metadata."
+                    "evidence-size metadata."
                 ) from exc
+        try:
+            metrics["max_evidence_chars"] = max(
+                metrics["max_evidence_chars"],
+                max(0, int(row.get("MaxEvidenceChars") or 0)),
+            )
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "DetectRaptor EVTX detection discovery returned invalid "
+                "maximum evidence-size metadata."
+            ) from exc
     return [
         DetectionPartition(
             detection=detection,
@@ -738,6 +786,20 @@ def query_detectraptor_evtx_stack_context(
     return rows_by_group, query_hashes
 
 
+DIRECT_PARTITION_ENVELOPE = "detectraptor-direct-native-envelope-v1"
+
+
+def direct_partition_query(
+    projection: Sequence[str], predicate: str, environment: Mapping[str, str], *, native_envelope: bool,
+) -> tuple[str, str]:
+    """Render and bind a partition's selected evidence, including its query arguments."""
+    query = _hunt_result_query(projection, predicate, native_envelope=native_envelope)
+    identity = flow_analysis.sha256_identity(
+        "detectraptor-evtx-direct-partition-query", {"vql": query, "environment": environment},
+    )
+    return query, identity
+
+
 def iter_detectraptor_evtx_detection_segments(
     api: Any,
     *,
@@ -746,6 +808,7 @@ def iter_detectraptor_evtx_detection_segments(
     cutoff: str,
     partitions: Sequence[DetectionPartition],
     projection: Sequence[str] | None = None,
+    native_envelope: bool = False,
     time_predicate: str = "",
     time_environment: Mapping[str, str] | None = None,
     segment_rows: int = flow_analysis.DEFAULT_SEGMENT_ROWS,
@@ -754,7 +817,7 @@ def iter_detectraptor_evtx_detection_segments(
     detection_regex: str = "",
     query_timeout_seconds: int = DEFAULT_DETECTRAPTOR_QUERY_TIMEOUT_SECONDS,
 ) -> Iterator[AcquiredSegment]:
-    """Stream full EVTX rows once per discovered Detection.Name value."""
+    """Stream EVTX detections once per partition, optionally retaining the source view."""
     summary = stats if stats is not None else {}
     summary.clear()
     summary.update(
@@ -799,13 +862,17 @@ def iter_detectraptor_evtx_detection_segments(
         )
         reviewed = 0
         summary["partition_query_count"] += 1
-        query = _hunt_result_query(projection, predicate)
-        partition_stats[partition.partition_id]["query_sha256"] = (
-            flow_analysis.sha256_identity(
-                "detectraptor-evtx-direct-partition-query",
-                {"vql": query, "environment": environment},
-            )
-        )
+        paired = bool(native_envelope and projection)
+        fields = list(projection or ())
+        query, query_id = direct_partition_query(fields, predicate, environment, native_envelope=paired)
+        stats_for_partition = partition_stats[partition.partition_id]
+        stats_for_partition["query_sha256"] = query_id
+        if paired:
+            _, review_id = direct_partition_query(fields, predicate, environment, native_envelope=False)
+            stats_for_partition["review_query_proof"] = {
+                "contract": DIRECT_PARTITION_ENVELOPE, "projection": fields, "predicate": predicate,
+                "environment": dict(environment), "review_query_sha256": review_id,
+            }
         for segment in _iter_query_segments(
             api,
             vql=query,
@@ -818,19 +885,13 @@ def iter_detectraptor_evtx_detection_segments(
             reviewed += segment.row_count
             summary["reviewed_row_count"] += segment.row_count
             partition_stats[partition.partition_id]["reviewed_row_count"] = reviewed
-            yield segment
+            yield _unpack_hunt_segment(segment, paired=paired) if native_envelope else segment
         if reviewed < partition.row_count:
             raise RuntimeError(
                 "DetectRaptor EVTX detection partition returned fewer rows than "
                 f"its discovery baseline for {partition.detection!r}: "
                 f"discovered {partition.row_count}, reviewed {reviewed}."
             )
-
-
-def _serialized_row_bytes(row: Mapping[str, Any]) -> int:
-    return len(
-        json.dumps(row, ensure_ascii=False, default=str).encode("utf-8")
-    )
 
 
 def query_server_cutoff(api: Any) -> str:
@@ -868,88 +929,105 @@ def _iter_query_segments(
     segment_rows: int,
     segment_bytes: int = flow_analysis.DEFAULT_SEGMENT_BYTES,
     query_timeout_seconds: int = 0,
-) -> Iterator[AcquiredSegment]:
-    """Stream one logical query result with bounded transport recovery."""
+    preferred_rows: int = flow_analysis.DEFAULT_TRANSPORT_ROWS,
+    observations: list[dict[str, int]] | None = None,
+) -> Generator[AcquiredSegment, None, int]:
+    """Stream a source and return the final transport size.
+
+    A smaller transport restarts the query. Check the entire emitted prefix
+    before returning any more rows. Unpublished buffers can be discarded.
+    """
     if segment_rows <= 0 or segment_bytes <= 0:
         raise ValueError("segment row and byte limits must be positive")
-    completed_rows = 0
-    for candidate_index, max_row in enumerate(
-        _transport_candidates(flow_analysis.DEFAULT_TRANSPORT_ROWS)
-    ):
+    delivered = 0
+    committed = None
+
+    def emit() -> AcquiredSegment:
+        nonlocal delivered, committed, buffered, buffered_bytes
+        start = delivered
+        delivered += len(buffered)
+        committed = digest.digest()
+        rows, buffered, buffered_bytes = buffered, [], 0
+        return AcquiredSegment(
+            source=source,
+            segment_id=flow_analysis.segment_identifier(source.source_id, start, delivered),
+            row_start=start, row_end=delivered, rows=rows, flow_state=source.state,
+        )
+
+    for max_row in _transport_candidates(preferred_rows):
         buffered: list[dict[str, Any]] = []
         buffered_bytes = 0
-        observed_rows = 0
+        remaining = delivered
+        digest = hashlib.sha256()
+        batches = None
         try:
-            for batch in api.query_batches_with_metadata(
-                vql,
-                env,
-                timeout=query_timeout_seconds,
-                max_wait=30,
-                max_row=max_row,
-            ):
+            batches = api.query_batches_with_metadata(
+                vql, env, timeout=query_timeout_seconds, max_wait=30, max_row=max_row,
+            )
+            for batch in batches:
+                if observations is not None:
+                    observations.append({
+                        "row_count": int(batch.row_count),
+                        "payload_bytes": int(batch.payload_bytes),
+                        "max_row_bytes": int(batch.max_row_bytes),
+                    })
                 for raw in batch.rows:
-                    if observed_rows < completed_rows:
-                        observed_rows += 1
-                        continue
-                    observed_rows += 1
                     row = dict(raw)
-                    row_bytes = _serialized_row_bytes(row)
-                    if buffered and buffered_bytes + row_bytes > segment_bytes:
-                        start = completed_rows
-                        completed_rows += len(buffered)
-                        yield AcquiredSegment(
-                            source=source,
-                            segment_id=flow_analysis.segment_identifier(
-                                source.source_id, start, completed_rows
-                            ),
-                            row_start=start,
-                            row_end=completed_rows,
-                            rows=buffered,
-                            flow_state=source.state,
-                        )
-                        buffered = []
-                        buffered_bytes = 0
+                    encoded = json.dumps(row, ensure_ascii=False, default=str, sort_keys=True).encode("utf-8")
+                    if remaining:
+                        digest.update(encoded)
+                        remaining -= 1
+                        if not remaining and digest.digest() != committed:
+                            raise RuntimeError("Result prefix changed during transport retry")
+                        continue
+                    if buffered and buffered_bytes + len(encoded) > segment_bytes:
+                        yield emit()
+                    digest.update(encoded)
                     buffered.append(row)
-                    buffered_bytes += row_bytes
+                    buffered_bytes += len(encoded)
                     if len(buffered) == segment_rows:
-                        start = completed_rows
-                        completed_rows += len(buffered)
-                        yield AcquiredSegment(
-                            source=source,
-                            segment_id=flow_analysis.segment_identifier(
-                                source.source_id, start, completed_rows
-                            ),
-                            row_start=start,
-                            row_end=completed_rows,
-                            rows=buffered,
-                            flow_state=source.state,
-                        )
-                        buffered = []
-                        buffered_bytes = 0
+                        yield emit()
+            if remaining:
+                raise RuntimeError("Result prefix shrank during transport retry")
             if buffered:
-                start = completed_rows
-                completed_rows += len(buffered)
-                yield AcquiredSegment(
-                    source=source,
-                    segment_id=flow_analysis.segment_identifier(
-                        source.source_id, start, completed_rows
-                    ),
-                    row_start=start,
-                    row_end=completed_rows,
-                    rows=buffered,
-                    flow_state=source.state,
-                )
-            return
+                yield emit()
+            return max_row
         except Exception as exc:
             if not is_resource_exhausted_error(exc, match_text=True):
                 raise
-            if candidate_index == len(
-                _transport_candidates(flow_analysis.DEFAULT_TRANSPORT_ROWS)
-            ) - 1:
+            if max_row == 1:
                 raise RuntimeError(
                     "A single Velociraptor result row exceeds the configured "
-                    "gRPC message limit."
+                    f"gRPC message limit for source {source.source_id}."
                 ) from exc
+        finally:
+            close = getattr(batches, "close", None)
+            if callable(close):
+                close()
+
+
+def _unpack_hunt_segment(
+    segment: AcquiredSegment, *, paired: bool, batch_artifact: str = "", retain_native: bool = True,
+) -> AcquiredSegment:
+    """Keep native JSON separate from model fields and from exact-source transport metadata."""
+    if not paired and not batch_artifact:
+        return replace(segment, native_rows=segment.rows)
+    reviews = []
+    native_rows = [] if retain_native else None
+    for envelope in segment.rows:
+        review = envelope.get("_AnalysisReviewRow" if paired else "_AnalysisPayload")
+        native = envelope.get("_AnalysisNativeRow") if paired else review
+        if not isinstance(review, dict) or not isinstance(native, dict):
+            raise RuntimeError("Expected a result row bound to the exact hunt source.")
+        if native_rows is not None:
+            native_rows.append(native)
+        if batch_artifact:
+            review = {
+                **review, "_SourceClientId": envelope.get("_SourceClientId"),
+                "_SourceFlowId": envelope.get("_SourceFlowId"), "_SourceArtifact": batch_artifact,
+            }
+        reviews.append(review)
+    return replace(segment, rows=reviews, native_rows=native_rows)
 
 
 def iter_hunt_result_segments(
@@ -962,6 +1040,7 @@ def iter_hunt_result_segments(
     segment_rows: int = flow_analysis.DEFAULT_SEGMENT_ROWS,
     segment_bytes: int = flow_analysis.DEFAULT_SEGMENT_BYTES,
     projections: Mapping[str, Sequence[str]] | None = None,
+    native_envelope: bool = False,
     time_predicates: Mapping[str, str] | None = None,
     time_environment: Mapping[str, str] | None = None,
 ) -> Iterator[AcquiredSegment]:
@@ -971,17 +1050,22 @@ def iter_hunt_result_segments(
     shared_time_environment = dict(time_environment or {})
     for artifact in sorted({str(value) for value in artifacts if str(value)}):
         time_predicate = selected_predicates.get(artifact, "")
+        projection = selected_projections.get(artifact)
+        if projection:
+            projection = list(dict.fromkeys([*projection, "ClientId", "FlowId"]))
         source = aggregate_hunt_source(
             org_id=org_id,
             hunt_id=hunt_id,
             artifact=artifact,
             watermark=cutoff,
         )
-        yield from _iter_query_segments(
+        paired = bool(native_envelope and projection)
+        segments = _iter_query_segments(
             api,
             vql=_hunt_result_query(
-                selected_projections.get(artifact),
+                projection,
                 time_predicate,
+                native_envelope=paired,
             ),
             env={
                 **(shared_time_environment if time_predicate else {}),
@@ -992,6 +1076,8 @@ def iter_hunt_result_segments(
             segment_rows=segment_rows,
             segment_bytes=segment_bytes,
         )
+        for segment in segments:
+            yield _unpack_hunt_segment(segment, paired=paired) if native_envelope else segment
 
 
 def iter_batched_flow_segments(
@@ -1002,6 +1088,7 @@ def iter_batched_flow_segments(
     segment_rows: int = flow_analysis.DEFAULT_SEGMENT_ROWS,
     segment_bytes: int = flow_analysis.DEFAULT_SEGMENT_BYTES,
     projections: Mapping[str, Sequence[str]] | None = None,
+    native_envelope: bool = False,
     time_predicates: Mapping[str, str] | None = None,
     time_environment: Mapping[str, str] | None = None,
 ) -> Iterator[AcquiredSegment]:
@@ -1023,11 +1110,12 @@ def iter_batched_flow_segments(
             }
             for source in batch
         ]
-        yield from _iter_query_segments(
+        projection = selected_projections.get(batch[0].artifact)
+        paired = bool(native_envelope and projection)
+        batches = _iter_query_segments(
             api,
             vql=_batched_projected_query(
-                selected_projections.get(batch[0].artifact),
-                time_predicate,
+                projection, time_predicate, native_envelope=paired,
             ),
             env={
                 **(shared_time_environment if time_predicate else {}),
@@ -1039,6 +1127,11 @@ def iter_batched_flow_segments(
             segment_rows=segment_rows,
             segment_bytes=segment_bytes,
         )
+
+        for segment in batches:
+            yield _unpack_hunt_segment(
+                segment, paired=paired, batch_artifact=batch[0].artifact, retain_native=native_envelope
+            )
 
 
 def batched_source_groups(
@@ -1059,7 +1152,7 @@ def batched_source_groups(
         for start in range(0, len(values), batch_size):
             batch = values[start : start + batch_size]
             identity = [
-                (source.client_id, source.flow_id, source.artifact)
+                (source.client_id, source.flow_id, source.artifact, source.watermark)
                 for source in batch
             ]
             groups.append(
@@ -1118,6 +1211,10 @@ def is_retryable_read_only_transport_error(
 
 def reconnect_query_client(api: Any) -> bool:
     """Reopen a query client's channel when it exposes the supported hook."""
+    if getattr(api, "managed_read_recovery", False) is True:
+        # The next admitted read probes the gRPC channel. Replacing it here
+        # would cancel unrelated partitions sharing the client.
+        return True
     reconnect = getattr(api, "reconnect", None)
     if not callable(reconnect):
         return False
@@ -1135,6 +1232,8 @@ def enumerate_hunt_flows(
     hunt_id: str,
     *,
     page_rows: int = HUNT_FLOW_PAGE_ROWS,
+    include_unidentified: bool = False,
+    diagnostic_cache: hunt_diagnostics.LogCache | None = None,
 ) -> list[dict[str, Any]]:
     """Enumerate the complete server inventory with nested flow metadata."""
     if page_rows <= 0:
@@ -1166,13 +1265,18 @@ def enumerate_hunt_flows(
         for raw in page:
             row = dict(raw)
             identity = flow_analysis.flow_identifiers(row)
-            if not all(identity) or identity in seen:
+            if not all(identity):
+                if include_unidentified:
+                    rows.append(row)
+                continue
+            if identity in seen:
                 continue
             seen.add(identity)
             rows.append(row)
         if len(page) < page_rows:
             break
         start_row += len(page)
+    hunt_diagnostics.attach_flow_logs(api, rows, hunt_id=hunt_id, cache=diagnostic_cache)
     return rows
 
 
@@ -1237,6 +1341,7 @@ def iter_flow_segments(
     variable_large_artifacts: Iterable[str] = (),
     segment_bytes: int = flow_analysis.DEFAULT_SEGMENT_BYTES,
     projections: Mapping[str, Sequence[str]] | None = None,
+    native_envelope: bool = False,
     time_predicates: Mapping[str, str] | None = None,
     time_environment: Mapping[str, str] | None = None,
 ) -> Iterator[AcquiredSegment]:
@@ -1272,105 +1377,22 @@ def iter_flow_segments(
             100 if source.artifact in variable_large else transport_rows,
         )
         time_predicate = selected_predicates.get(source.artifact, "")
-        completed_rows = 0
-        candidate_rows = _transport_candidates(preferred_rows)
-        for candidate_index, max_row in enumerate(candidate_rows):
-            buffered: list[dict[str, Any]] = []
-            buffered_bytes = 0
-            observed_rows = 0
-            try:
-                batches = api.query_batches_with_metadata(
-                    _exact_flow_query(
-                        dict(projections or {}).get(source.artifact),
-                        time_predicate,
-                    ),
-                    {
-                        **(shared_time_environment if time_predicate else {}),
-                        "ClientId": source.client_id,
-                        "FlowId": source.flow_id,
-                        "ArtifactName": source.artifact,
-                    },
-                    max_wait=30,
-                    max_row=max_row,
-                )
-                for batch in batches:
-                    observations.append(
-                        {
-                            "row_count": int(batch.row_count),
-                            "payload_bytes": int(batch.payload_bytes),
-                            "max_row_bytes": int(batch.max_row_bytes),
-                        }
-                    )
-                    for raw in batch.rows:
-                        if observed_rows < completed_rows:
-                            observed_rows += 1
-                            continue
-                        observed_rows += 1
-                        row = dict(raw)
-                        row_bytes = _serialized_row_bytes(row)
-                        if buffered and buffered_bytes + row_bytes > segment_bytes:
-                            segment_start = completed_rows
-                            completed_rows += len(buffered)
-                            yield AcquiredSegment(
-                                source=source,
-                                segment_id=flow_analysis.segment_identifier(
-                                    source.source_id,
-                                    segment_start,
-                                    completed_rows,
-                                ),
-                                row_start=segment_start,
-                                row_end=completed_rows,
-                                rows=buffered,
-                                flow_state=source.state,
-                            )
-                            buffered = []
-                            buffered_bytes = 0
-                        buffered.append(row)
-                        buffered_bytes += row_bytes
-                        if len(buffered) == segment_rows:
-                            segment_start = completed_rows
-                            completed_rows += len(buffered)
-                            yield AcquiredSegment(
-                                source=source,
-                                segment_id=flow_analysis.segment_identifier(
-                                    source.source_id,
-                                    segment_start,
-                                    completed_rows,
-                                ),
-                                row_start=segment_start,
-                                row_end=completed_rows,
-                                rows=buffered,
-                                flow_state=source.state,
-                            )
-                            buffered = []
-                            buffered_bytes = 0
-                if buffered:
-                    segment_start = completed_rows
-                    completed_rows += len(buffered)
-                    yield AcquiredSegment(
-                        source=source,
-                        segment_id=flow_analysis.segment_identifier(
-                            source.source_id,
-                            segment_start,
-                            completed_rows,
-                        ),
-                        row_start=segment_start,
-                        row_end=completed_rows,
-                        rows=buffered,
-                        flow_state=source.state,
-                    )
-                transport_rows = flow_analysis.transport_rows_after_observations(
-                    observations,
-                    current_rows=max_row,
-                    variable_large_rows=source.artifact in variable_large,
-                )
-                break
-            except Exception as exc:
-                if not is_resource_exhausted_error(exc, match_text=True):
-                    raise
-                if candidate_index == len(candidate_rows) - 1:
-                    raise RuntimeError(
-                        "A single Velociraptor result row exceeds the configured "
-                        "gRPC message limit; exact-source streaming cannot recover "
-                        f"{source.source_id}."
-                    ) from exc
+        max_row = yield from _iter_query_segments(
+            api, source=source, segment_rows=segment_rows, segment_bytes=segment_bytes,
+            preferred_rows=preferred_rows, observations=observations,
+            vql=_exact_flow_query(
+                dict(projections or {}).get(source.artifact), time_predicate,
+                native_envelope=native_envelope,
+            ),
+            env={
+                **(shared_time_environment if time_predicate else {}),
+                "ClientId": source.client_id,
+                "FlowId": source.flow_id,
+                "ArtifactName": source.artifact,
+            },
+        )
+        transport_rows = flow_analysis.transport_rows_after_observations(
+            observations,
+            current_rows=max_row,
+            variable_large_rows=source.artifact in variable_large,
+        )

@@ -18,6 +18,70 @@ def finding(number, priority="low", confidence="high"):
     }
 
 
+def test_utc_timeline_retains_native_psreadline_timestamp_across_checkpoint_compaction():
+    record = finding(1)
+    evidence, = record["evidence"]
+    evidence.update(artifact="PSReadLine", fields={"Line": "Get-Help", "Username": "analyst", "ClientId": "C.1"},
+                    source={"native_scope_fields": {"Fqdn": "ws.example", "TimeCreated": "2026-03-01T12:00:00+02:00"}})
+    record["summary"] = "The history recorded command text. Execution is unresolved."
+    context = {"artifact": "Inventory", "ref": "S0001-R2", "summary": "Inventory record for the same file.",
+               "fields": {}, "source": {"native_scope_fields": {"KeyMTime": "2026-03-01T09:00:00Z",
+                                                                "CompileTime": "2026-02-20T12:00:00"}}}
+    compact = summary.compact_result({"findings": [record], "relevant_context": [context]})
+    lines = summary.render_utc_timeline(compact)
+    assert any("2026-03-01T10:00:00Z | ws.example | Username=analyst | Source field: TimeCreated | PSReadLine:S0001-R1" in line
+               for line in lines)
+    assert any("09:00:00Z" in line and "Source field: KeyMTime | Inventory / S0001-R2" in line for line in lines)
+    assert all("CompileTime" not in line for line in lines)
+    assert summary.render_utc_timeline(summary.compact_result(compact)) == lines
+
+
+def test_same_projection_with_distinct_native_times_remains_distinct():
+    first = finding(1)
+    row, = first["evidence"]
+    row["fields"] = {"Name": "inventory.exe"}
+    row["source"] = {"native_scope_fields": {"KeyMTime": "2026-03-02T00:00:00Z", "CompileTime": "2026-02-01T00:00:00Z"}}
+    other = copy.deepcopy(row)
+    other["ref"] = "S0001-R2"
+    other["source"]["native_scope_fields"]["KeyMTime"] = "2026-03-14T00:00:00Z"
+    first["evidence"].append(other)
+    compact = summary.compact_result({"findings": [first]})
+    assert compact["findings"][0]["available_example_count"] == len(compact["findings"][0]["examples"]) == 2
+    table = summary.render_utc_timeline(compact)
+    assert len([line for line in table if "Source field: KeyMTime" in line]) == 2
+    assert len([line for line in table if "Source field: CompileTime" in line]) == 2
+
+
+def test_native_timeline_skips_null_hostname_before_a_supplied_fqdn():
+    result = finding(1)
+    row, = result["evidence"]
+    native = {"Hostname": None, "Fqdn": "event.example", "TimeCreated": "2026-04-03T10:00:00Z"}
+    row.update(fields={}, source={"native_scope_fields": native})
+    timeline = summary.render_utc_timeline({"findings": [result]}, default_host="collector.example")
+    assert any("2026-04-03T10:00:00Z | event.example |" in line for line in timeline)
+    native["Fqdn"] = None
+    timeline = summary.render_utc_timeline({"findings": [result]}, default_host="collector.example")
+    assert any("2026-04-03T10:00:00Z | collector.example |" in line for line in timeline)
+
+
+def test_native_timeline_keeps_time_fields_with_the_same_normalized_name():
+    result = finding(1)
+    row, = result["evidence"]
+    row.update(fields={}, source={"native_scope_fields": {
+        "Timestamp": "2026-04-03T10:00:00Z", "@timestamp": "2026-04-03T11:00:00Z",
+    }})
+    timeline = summary.render_utc_timeline({"findings": [result]})
+    assert any("2026-04-03T10:00:00Z" in line and "Source field: Timestamp" in line for line in timeline)
+    assert any("2026-04-03T11:00:00Z" in line and "Source field: @timestamp" in line for line in timeline)
+
+
+def test_legacy_timeline_keeps_its_original_field_selection_and_wording():
+    result = {"findings": [finding(1)]}
+    assert summary.render_utc_timeline(result)[-1] == "| 2026-01-01T12:00:00Z | - | - | Finding 1 | S0001-R1 | Finding 1 | high |"
+    result["findings"][0]["evidence"][0]["fields"] = {"TimeCreated": "2026-01-01T12:00:00Z"}
+    assert summary.render_utc_timeline(result)[0].startswith("No unambiguous")
+
+
 def test_high_finding_last_displaces_low_and_keeps_all_evidence():
     result = {"findings": [finding(i) for i in range(1, 21)] + [finding(21, "high", "low")]}
     before = copy.deepcopy(result)

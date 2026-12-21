@@ -62,8 +62,16 @@ and follow-up artifacts.
    shortlist by `--workflow`, `--question-shape`, or `--windows-skill` before
    choosing between `velociraptor-hunting` and `velociraptor-host-analysis`.
 8. For a one-host Linux workflow, pass the saved JSON inventory to
-   `vraptor artifacts linux-plan`. It validates the requested mode,
-   focus, artifact names, and required parameters without starting collection.
+   [`vraptor artifacts linux-plan`](../velociraptor-host-analysis/references/linux-host-analysis.md#inventory-and-plan).
+   Set `--target-mode live` or `--target-mode mapped-disk` and the exact case
+   and client IDs to prepare a reusable plan without starting collection.
+   For [mapped Linux disks](../velociraptor-host-analysis/references/linux-host-analysis.md#mapped-linux-disks)
+   use the reviewed file parsers and retain each LogHunter scope separately.
+   Choose [`disk-timeline`](../velociraptor-host-analysis/references/linux-timeline-filesystem.md#mapped-disk-timeline)
+   when access or inode changes matter. An mtime filter would discard some matches.
+   Select [disk-review](../velociraptor-host-analysis/references/linux-host-analysis.md#additional-disk-evidence)
+   only for explicitly requested configuration or package history sources.
+   Include `Linux.Sysinternals.Autoruns` in the inventory for live hosts.
 9. Reuse one case-level disposable cache at
    `<case_root>/<id>/.cache/velociraptor/artifacts`. Refresh or replace it
    instead of creating per-question directories or durable subdirectories for
@@ -154,7 +162,10 @@ before editing a profile or site overlay, and the rest of
 [artifact field optimization](references/artifact-field-optimization.md) when
 reviewing the artifact list, deciding which fields to retain, normalize, stack,
 or project, or finding unprofiled artifacts and remaining generic `SELECT *`
-exports. Read [field-selection rules](references/field-selection-rules.md)
+exports. For a producer that classifies an identified object as known-good or
+known-bad, [map its recorded verdict](references/artifact-field-optimization.md#source-verdicts-for-independent-review)
+to make contradictions visible during assessment review.
+Read [field-selection rules](references/field-selection-rules.md)
 before implementing automated field selection. Apply existing profiles first,
 and use automation only to propose missing fields, aliases, normalizers, and
 independent stack views for analyst approval.
@@ -287,16 +298,16 @@ Resolve a Linux standard-mode plan from the saved authoritative inventory:
 ```bash
 vraptor artifacts linux-plan \
   --inventory <case_root>/IR9001/.cache/velociraptor/artifacts/artifact_definitions_inventory.json \
-  --mode standard \
+  --mode standard --target-mode live \
   --distro debian \
   --include-optional packages \
   --investigation-id IR9001 \
   --client-id C.1234abcd
 ```
 
-The command emits independent `collect check` and `collect ensure` commands
-for available validated artifacts. It fails closed when a required capability
-or parameter is unavailable and never emits `--force-run` or export actions.
+Pass the resulting file to `collect check --linux-plan PATH`. The planner
+rejects missing mandatory capabilities and parameters. Mapped plans omit
+standalone commands to keep provenance and validation together.
 
 Validate the built-in reference plus configured site overlays, show one
 effective profile, and export the resolved machine-readable reference and

@@ -10,6 +10,8 @@ import hashlib
 import io
 import json
 import re
+import tempfile
+from threading import Lock
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -20,16 +22,20 @@ from vraptor.analyze import time_scope as analysis_time_scope
 from vraptor.analyze import line_protocol as analyst_line_protocol
 from vraptor.artifacts import profiles as artifact_profiles
 from vraptor.autoruns import golden as autoruns_golden
+from vraptor.autoruns import linux as linux_autoruns
 from vraptor.autoruns import regex as autoruns_regex
 from vraptor.collect import requests as collection
+from vraptor.hunt import diagnostics as hunt_diagnostics
 from vraptor.analyze import profiles as collection_analysis_profiles
 from vraptor.analyze import references as evidence_references
 from vraptor.analyze import planning as review_planning
-from vraptor.analyze import report_priority
+from vraptor.analyze import linux_timeline, recovery, report_priority, triage_mode
 
 
 ANALYSIS_PLAN_SCHEMA_VERSION = 6
 CONTEXT_WORKER_PROTOCOL = "reference-line-v3"
+TRIAGE_PROJECTION_VERSION = "source-fields-v2"
+ANALYSIS_STORY_PROTOCOL = "analysis-story-v2"
 UPLIFT_SCOPES = {"global", "site"}
 CONTEXT_TYPES = {
     "identity",
@@ -55,6 +61,39 @@ _SYNTHESIS_TRAILING_TEXT_FIELDS = {
     "PRIORITY": 3,
 }
 SOURCE_ROW_NUMBER_FIELD = "_AnalysisSourceRowNumber"
+
+
+class NativeRowBuffer:
+    """Transient typed source rows, with only the offset index kept in memory."""
+
+    def __init__(self):
+        self._rows = tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024)
+        self._offsets: dict[str, tuple[int, int]] = {}
+        self._lock = Lock()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self._rows.close()
+
+    def __setitem__(self, ref: str, row: dict[str, Any]) -> None:
+        data = json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        with self._lock:
+            if ref in self._offsets:
+                raise ValueError(f"Duplicate native flow row reference {ref}")
+            self._rows.seek(0, io.SEEK_END)
+            offset = self._rows.tell()
+            self._rows.write(data)
+            self._offsets[ref] = (offset, len(data))
+
+    def __getitem__(self, ref: str) -> dict[str, Any]:
+        with self._lock:
+            offset, size = self._offsets[ref]
+            self._rows.seek(offset)
+            return json.loads(self._rows.read(size))
+
+
 CONFIDENCE_VALUES = {"low", "medium", "high"}
 CONFIDENCE_INSTRUCTION = (
     "Use FINDING<TAB>id<TAB>low|medium|high<TAB>tactics<TAB>text. "
@@ -247,6 +286,39 @@ def profile_field_sources(
     return sources
 
 
+def triage_projection_rows(
+    rows: list[dict[str, Any]], preferred_fields: Iterable[str], live_vql_select: Iterable[str],
+) -> list[dict[str, Any]]:
+    """Recover configured field names from the VQL view used for split triage."""
+    aliases = {}
+    for expression in live_vql_select:
+        pair = _simple_projection_field(expression)
+        if pair and pair[0] != pair[1]:
+            aliases[pair[0]] = pair[1]
+    fields = [(field, field.split(".")) for field in preferred_fields if "." in field or field in aliases]
+    if not fields:
+        return rows
+    result = []
+    for row in rows:
+        projected = dict(row)
+        for field, path in fields:
+            if field in row:
+                continue
+            alias = aliases.get(field)
+            if alias in row:
+                projected[field] = row[alias]
+                continue
+            value = row
+            for part in path:
+                if not isinstance(value, dict) or part not in value:
+                    break
+                value = value[part]
+            else:
+                projected[field] = value
+        result.append(projected)
+    return result
+
+
 def _projected_value(
     row: dict[str, Any],
     field: str,
@@ -427,12 +499,8 @@ def artifact_state(item: dict[str, Any], *, timed_out: bool = False) -> str:
 
 
 def _profile_projection(
-    artifact: str,
-    profiles: dict[str, dict[str, Any]],
-    *,
-    strategy: str = "",
+    profile: dict[str, Any] | None, *, strategy: str = "",
 ) -> tuple[list[str], dict[str, list[str]]]:
-    profile = artifact_profiles.resolve_profile(artifact, profiles)
     preferred = artifact_profiles.analysis_fields(profile)
     if strategy == "autoruns-goldendb":
         preferred = list(
@@ -562,12 +630,33 @@ def ensure_collection_source_aliases(
     )
 
 
+def _reported_row_count_scope(item: dict[str, Any]) -> str:
+    """A native total belongs to the entire flow, even in a one-artifact plan."""
+    specs = item.get("matched_flow_requested_specs")
+    name = item.get("artifact_name")
+    components = item.get("available_result_components")
+    if (
+        not isinstance(specs, list) or not isinstance(name, str) or not name
+        or item.get("matching_flow_matches_expected_arguments") is not True
+        or not isinstance(components, list) or not components
+    ):
+        return "unverified"
+    names = [spec.get("artifact") for spec in specs if isinstance(spec, dict)]
+    if (
+        len(names) != len(specs) or names.count(name) != 1 or not all(isinstance(n, str) and n for n in names)
+        or not all(isinstance(c, str) and (c == name or c.startswith(f"{name}/")) for c in components)
+    ):
+        return "unverified"
+    return "shared_flow" if len(specs) > 1 else "artifact"
+
+
 def query_preferred_evidence(
     api: Any,
     payload: dict[str, Any],
     *,
     profiles: dict[str, dict[str, Any]],
     source_aliases: Mapping[str, Mapping[str, Any]] | None = None,
+    native_rows: NativeRowBuffer | dict[str, dict[str, Any]] | None = None,
     artifact_strategies: dict[str, str] | None = None,
     autoruns_golden_db: Path | None = None,
     time_scopes: Mapping[str, analysis_time_scope.ResolvedTimeScope] | None = None,
@@ -580,6 +669,11 @@ def query_preferred_evidence(
     scope_id = str(payload.get("request_id") or "")
     org_id = str(payload.get("org_id") or "")
     strategies = dict(artifact_strategies or {})
+    timeline = linux_disk_scope(payload).get("timeline")
+    if timeline and time_scopes:
+        raise RuntimeError("Use only the saved Linux disk timeline window for this request.")
+    split = triage_mode.enabled()
+    uses_live_projection = query_rows is collection.query_artifact_source and hasattr(api, "query")
     golden_cache: tuple[set[str], dict[str, Any], autoruns_regex.RegexIndex] | None = None
     resolved_source_aliases = ensure_collection_source_aliases(
         payload,
@@ -601,6 +695,9 @@ def query_preferred_evidence(
             "flow_state": str(item.get("flow_state") or ""),
             "artifact_state": state,
             "reported_row_count": int(item.get("total_rows") or 0),
+            **({"reported_row_count_scope": _reported_row_count_scope(item)}
+               if (split or timeline) and ("matched_flow_requested_specs" in item or "matching_flow_matches_expected_arguments" in item)
+               else {}),
             "row_count": 0,
             "preferred_fields": [],
             "analysis_strategy": str(strategies.get(artifact) or ""),
@@ -620,6 +717,11 @@ def query_preferred_evidence(
                 "pending" if time_predicate else "not_required"
             ),
         }
+        if state in {"success", "partial", "empty"} and linux_autoruns.matches(artifact):
+            record["linux_autoruns"] = {
+                "scan_diagnostics": hunt_diagnostics.linux_autoruns_scan(api, client_id, record["flow_id"]),
+                "unsupported_scope_rows": 0,
+            }
         if state == "empty":
             evidence.append(record)
             continue
@@ -633,27 +735,25 @@ def query_preferred_evidence(
             components = [
                 str(item.get("artifact_name") or artifact).strip() or artifact
             ]
-        preferred, field_sources = _profile_projection(
-            artifact,
-            profiles,
-            strategy=str(strategies.get(artifact) or ""),
-        )
-        artifact_profile = artifact_profiles.resolve_profile(artifact, profiles)
-        review_contract = dict((artifact_profile or {}).get("review") or {})
-        live_projection = host_live_projection(
-            review_contract.get("live_vql_select") or []
-        )
-        if artifact_time_scope is not None and live_projection:
-            for role in artifact_time_scope.roles:
-                for expression in artifact_time_scope.expressions[role]:
-                    root = str(expression).split(".", 1)[0]
-                    if root and root not in live_projection:
-                        live_projection.append(root)
         selected_fields: list[str] = []
         projected_rows: list[dict[str, Any]] = []
         component_errors: list[str] = []
         for component in components:
             component_name = str(component)
+            profile_name = component_name if split else artifact
+            profile = artifact_profiles.resolve_profile(profile_name, profiles)
+            preferred, field_sources = _profile_projection(profile, strategy=str(strategies.get(artifact) or ""))
+            live_projection = host_live_projection((profile or {}).get("review", {}).get("live_vql_select") or [])
+            if timeline:
+                # Work with native field names before any site projection can
+                # discard a clock, rename it or substitute a collection time.
+                preferred, field_sources, live_projection = [], {}, []
+            if artifact_time_scope is not None and live_projection:
+                for role in artifact_time_scope.roles:
+                    for expression in artifact_time_scope.expressions[role]:
+                        root = str(expression).split(".", 1)[0]
+                        if root and root not in live_projection:
+                            live_projection.append(root)
             component_row_offset = len(projected_rows)
             source_id = evidence_references.evidence_source_id(
                 scope_type="collection",
@@ -665,6 +765,9 @@ def query_preferred_evidence(
                 source=component_name,
             )
             source_alias = str(resolved_source_aliases[source_id]["alias"])
+            def remember_native(ordinal: int, row: dict[str, Any]) -> None:
+                native_rows[evidence_references.format_source_reference(source_alias, ordinal)] = row
+
             try:
                 if query_rows is collection.query_artifact_source:
                     source_rows = query_rows(
@@ -673,6 +776,7 @@ def query_preferred_evidence(
                         record["flow_id"],
                         component_name,
                         projection=live_projection,
+                        **({"capture_native": remember_native} if native_rows is not None else {}),
                         time_predicate=time_predicate,
                         time_environment=(
                             artifact_time_scope.scope.environment()
@@ -687,6 +791,10 @@ def query_preferred_evidence(
                         record["flow_id"],
                         component_name,
                     )
+                    if native_rows is not None:
+                        for ordinal, row in enumerate(source_rows, 1):
+                            remember_native(ordinal, row)
+                query_row_count = len(source_rows)
                 resolved_time_scope = artifact_time_scope
                 if time_predicate and query_rows is collection.query_artifact_source:
                     numbered_rows: list[dict[str, Any]] = []
@@ -732,7 +840,17 @@ def query_preferred_evidence(
                     )
                 ):
                     source_rows = resolved_time_scope.filter_rows(source_rows)
+                if "linux_autoruns" in record:
+                    record["linux_autoruns"]["unsupported_scope_rows"] += sum(
+                        str(row.get("Status") or "").casefold().startswith("unsupported") for row in source_rows
+                    )
                 strategy_metadata: dict[str, Any] = {}
+                if timeline:
+                    source_rows, timeline_stats = linux_timeline.filter_component(
+                        source_rows, timeline, artifact=artifact, component=component_name,
+                        flow_id=record["flow_id"], alias=source_alias,
+                    )
+                    record["analysis_strategy"] = "linux-disk-timeline"
                 if strategies.get(artifact) == "autoruns-goldendb":
                     if autoruns_golden_db is None:
                         raise RuntimeError(
@@ -746,6 +864,10 @@ def query_preferred_evidence(
                         keys=golden_cache[0],
                         base_metadata=golden_cache[1],
                         regex_index=golden_cache[2],
+                    )
+                if split:
+                    source_rows = triage_projection_rows(
+                        source_rows, preferred, live_projection if uses_live_projection else (),
                     )
                 projected, fields = project_rows(
                     source_rows,
@@ -770,6 +892,8 @@ def query_preferred_evidence(
                         "query_error": "",
                         "row_offset": component_row_offset,
                         "row_count": len(projected),
+                        **({"disk_timeline": timeline_stats} if timeline else {}),
+                        **({"query_row_count": query_row_count} if split else {}),
                         "time_filter_application": (
                             "server_source_where" if time_predicate else "not_applied"
                         ),
@@ -831,6 +955,93 @@ def query_preferred_evidence(
     return evidence
 
 
+_DISK_CONFIG_ROLES = {
+    "disk_identity": "recorded system identity",
+    "disk_sudoers": "sudoers privilege rules",
+    "disk_cron": "configured cron jobs",
+    "disk_systemd": "local systemd unit configuration",
+    "disk_monitoring": "static monitoring checks and schedules, without proof of execution",
+    "disk_persistence": "PAM, preload and timer directives, without effective state or enablement",
+    "disk_package_history": "recorded package actions and metadata, preserving unresolved source times",
+}
+_DISK_DOMAINS = {
+    "recent_logins": "authentication", "ssh_logins": "authentication",
+    "disk_cron": "persistence", "disk_systemd": "persistence", "authorized_keys": "persistence",
+    "disk_persistence": "persistence",
+}
+
+
+def linux_disk_scope(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep only stable, non-secret provenance from a disk-bound Linux request."""
+    resolution = payload.get("collection_resolution") or {}
+    if ((payload.get("collection_policy") or {}).get("policy_id") != "linux-host"
+            or resolution.get("target_mode") != "mapped-disk"):
+        return {}
+    binding = resolution.get("mapped_evidence") or {}
+    client = str(payload.get("client_id") or "")
+    if binding.get("client_id") and binding["client_id"] != client:
+        raise RuntimeError("Mapped Linux evidence belongs to a different client.")
+    image = str(binding.get("image_sha256") or "").lower().removeprefix("sha256:")
+    if image and not re.fullmatch("[a-f0-9]{64}", image):
+        raise RuntimeError("Invalid mapped Linux image SHA-256.")
+    logical = resolution.get("logical_sources") or []
+    excluded = sorted({
+        name for item in logical if item["status"] == "not_applicable"
+        for name in item.get("alternatives") or [] if re.fullmatch(r"[\w.]+", name)
+    })
+    selected = {
+        item["selected_artifact"]: item["logical_id"]
+        for item in logical if item.get("status") == "selected"
+    }
+    notes = (resolution.get("linux_plan") or {}).get("selection_notes") or []
+    timeline = linux_timeline.window(resolution)
+    return {
+        **({"timeline": timeline} if timeline else {}),
+        "target_mode": "mapped-disk", "client_id": client,
+        "hostname": str(binding.get("hostname") or payload.get("hostname") or ""),
+        "image_sha256": image, "excluded_artifacts": excluded,
+        "selection_notes": list(notes),
+        "configuration_sources": {
+            name: _DISK_CONFIG_ROLES[key] for name, key in selected.items() if key in _DISK_CONFIG_ROLES
+        },
+        "source_domains": {name: _DISK_DOMAINS[key] for name, key in selected.items() if key in _DISK_DOMAINS},
+    }
+
+
+def linux_disk_guidance(scope: Mapping[str, Any]) -> str:
+    """Use the same evidence boundaries for triage, assessment and synthesis."""
+    if not scope:
+        return ""
+    sources = ", ".join(f"{name} ({role})" for name, role in scope.get("configuration_sources", {}).items())
+    limits = " ".join(scope.get("selection_notes", []))
+    if window := scope.get("timeline"):
+        return (
+            "Review a mapped Linux disk. Use only TimelineUTC clocks strictly between "
+            f"{window['date_after']} and {window['date_before']}. Other timestamps are context only. "
+            "MTime is modification, ATime is access and CTime is inode change. Birth time is unavailable. "
+            "Metadata alone cannot identify an actor, prove execution or establish data transfer. "
+            "Use journal System.Timestamp and WTMP record types. Distinguish boot records from logins. "
+            "WTMP logout pairing is inferred. Check-in and collection times describe the mapper. "
+            "Preserve original references, distinguish missing logs from inactivity and report coverage gaps. "
+            + limits
+        )
+    return (
+        "Review the mapped Linux disk as historical file evidence. Client check-in, uptime, "
+        "architecture and runtime state describe the mapper. Collection time cannot date image "
+        "acquisition or host events. Preserve Linux path case and distinguish file timestamps "
+        "from execution. Cross-check passwd UID 0, primary GID, group memberships and sudoers "
+        "where available. Account presence or a shell cannot establish account use or effective "
+        "sudo rights. Separate failed authentication, successful login and subsequent activity. "
+        "Consider log rotation, WTMP filters, timezone and missing history. Account for sudoers "
+        "aliases, includes and run-as constraints. Distinguish the user and schedule of cron jobs "
+        "from the effective service account and timer triggers of systemd units. An authorized key, "
+        "unit file, cron entry or shell history line alone cannot establish enablement or execution. "
+        "Limit conclusions to reviewed paths and retained records. "
+        + (f"Planned configuration sources: {sources}. " if sources else "")
+        + (f"Disk coverage limits: {limits}" if limits else "")
+    ).strip()
+
+
 def _plan_from_evidence(
     evidence: list[dict[str, Any]],
     payload: dict[str, Any],
@@ -841,6 +1052,11 @@ def _plan_from_evidence(
 ) -> dict[str, Any]:
     limits.validate()
     effective_profile_contract = copy.deepcopy(dict(profile_contract or {}))
+    if disk := linux_disk_scope(payload):
+        effective_profile_contract["linux_disk_scope"] = disk
+        guidance = linux_disk_guidance(disk)
+        for key in ("analysis_objectives", "triage_objectives"):
+            effective_profile_contract[key] = [*effective_profile_contract.get(key, []), guidance]
     usable_tokens = review_planning.resolve_maximum_evidence_tokens_per_item(limits)
     encoding = limits.token_encoding
     total_rows = sum(int(item.get("row_count") or 0) for item in evidence)
@@ -1111,6 +1327,7 @@ def build_analysis_workload(
     *,
     collection_type: str,
     source_aliases: Mapping[str, Mapping[str, Any]] | None = None,
+    native_rows: NativeRowBuffer | dict[str, dict[str, Any]] | None = None,
     limits: analysis_limits.AnalysisLimits,
     analysis_profile_contract: dict[str, Any] | None = None,
     artifact_strategies: dict[str, str] | None = None,
@@ -1130,6 +1347,7 @@ def build_analysis_workload(
         api,
         payload,
         source_aliases=source_aliases,
+        native_rows=native_rows,
         profiles=profiles,
         artifact_strategies=artifact_strategies,
         autoruns_golden_db=autoruns_golden_db,
@@ -1171,6 +1389,7 @@ def validate_context_worker_result(
     expected_row_count: int,
     source_rows: dict[str, dict[str, Any]],
     allow_uplift_candidates: bool = False,
+    allow_unmapped_tactic: bool = False,
     allow_legacy_priority: bool = False,
 ) -> dict[str, Any]:
     """Validate one reference-only worker response and hydrate cited rows."""
@@ -1239,6 +1458,8 @@ def validate_context_worker_result(
         fail("unsupported_result", "RESULT is unsupported", line=1, record="RESULT")
 
     def canonical_tactics(value: str, *, line_number: int) -> list[str]:
+        if allow_unmapped_tactic and value == "-":
+            return []
         submitted = [item.strip() for item in value.split(",") if item.strip()]
         if not submitted:
             fail(
@@ -1595,6 +1816,76 @@ def _ordered_unique(values: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
 
 
+def _inherit_synthesis_priority(
+    finding: dict[str, Any],
+    priorities_by_ref: dict[str, list[dict[str, Any]]],
+    candidate_ids: set[str] | None,
+) -> None:
+    """Compare with the strongest assessment linked by the final finding's evidence."""
+    refs = sorted({row["ref"] for row in finding["evidence"]})
+    assessed: list[tuple[str, dict[str, Any]]] = []
+    ambiguous_levels: set[str] = set()
+    history = []
+    for ref in refs:
+        candidates = priorities_by_ref.get(ref, [])
+        if candidate_ids is not None:
+            candidates = [source for source in candidates if source.get("id") in candidate_ids]
+        levels = {source["report_priority"] for source in candidates}
+        if candidate_ids is None and len(levels) > 1:
+            # A row can support distinct findings. Without a disposition the row
+            # alone cannot establish which of those priorities synthesis used.
+            ambiguous_levels.update(levels)
+            continue
+        for source in candidates:
+            assessed.append((ref, source))
+            for entry in source.get("priority_overrides") or []:
+                if ref in entry.get("refs", []) and entry not in history:
+                    history.append(entry)
+    if history:
+        finding["priority_overrides"] = copy.deepcopy(history)
+    if not assessed:
+        return
+    rank = report_priority.PRIORITIES.index
+    # Break ties deterministically when synthesis inherits the source rationale.
+    _, strongest = min(assessed, key=lambda item: (
+        rank(item[1]["report_priority"]), item[0], item[1].get("priority_rationale") or "",
+    ))
+    inherited = strongest["report_priority"]
+    if any(rank(level) < rank(inherited) for level in ambiguous_levels):
+        return
+    priority = finding["report_priority"]
+    if priority == "unranked":
+        finding.update(report_priority.priority_metadata(strongest))
+    elif priority != inherited:
+        from_refs = sorted({ref for ref, source in assessed if source["report_priority"] == inherited})
+        finding.setdefault("priority_overrides", []).append({
+            "from": inherited, "to": priority, "from_refs": from_refs, "refs": refs,
+            "rationale": finding["priority_rationale"],
+        })
+
+
+def _expand_grouped_evidence(lines: list[str]) -> list[str]:
+    """Validate grouped P2 refs through the same per-row checks as individual EVIDENCE lines."""
+    expanded = []
+    seen = set()
+    grouped = set()
+    for line in lines:
+        fields = line.split("\t")
+        if fields[0] != "EVIDENCE" or len(fields) < 3:
+            expanded.append(line)
+            continue
+        finding_id, refs = fields[1], fields[2:]
+        for ref in refs:
+            key = (finding_id, ref)
+            if key in seen and (len(refs) > 1 or key in grouped):
+                raise ValueError("grouped synthesis EVIDENCE repeats a finding reference")
+            seen.add(key)
+            if len(refs) > 1:
+                grouped.add(key)
+            expanded.append(f"EVIDENCE\t{finding_id}\t{ref}")
+    return expanded
+
+
 def validate_analysis_story(
     story: Any,
     *,
@@ -1603,6 +1894,8 @@ def validate_analysis_story(
     expected_chunks: list[dict[str, Any]],
     accepted_chunks: dict[str, dict[str, Any]],
     failed_chunks: dict[str, dict[str, Any]] | None = None,
+    analysis_contract: str = "",
+    priority_candidates_by_finding: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Validate a line-oriented synthesis story against accepted worker evidence."""
     if isinstance(story, str):
@@ -1651,8 +1944,16 @@ def validate_analysis_story(
             continue
         if line:
             sections[current].append(line)
-    if any(name not in lines for name in section_names):
-        raise ValueError("synthesis story is missing a required section")
+    missing = [name for name in section_names if name not in lines]
+    if missing:
+        raise WorkerResultError(
+            "synthesis story is missing a required section",
+            diagnostics=[{"code": "missing_synthesis_section", "missing": missing}],
+        )
+    if analysis_contract == triage_mode.P2:
+        sections["FINDINGS"] = _expand_grouped_evidence(sections["FINDINGS"])
+        if sections["RELEVANT_CONTEXT"] == ["None"]:
+            sections["RELEVANT_CONTEXT"] = []
     answer = "\n".join(sections["ANSWER"]).strip()
     if not answer:
         raise ValueError("synthesis story ANSWER is required")
@@ -1662,6 +1963,7 @@ def validate_analysis_story(
         )
 
     evidence_sources: dict[str, dict[str, Any]] = {}
+    priorities_by_ref: dict[str, list[dict[str, Any]]] = {}
     context_sources: dict[str, dict[str, Any]] = {}
     for accepted in accepted_chunks.values():
         artifact = str(accepted.get("artifact") or "")
@@ -1671,6 +1973,11 @@ def validate_analysis_story(
             for row in finding.get("rows") or []:
                 ref = str(row.get("ref") or "")
                 evidence_references.parse_source_reference(ref)
+                if (
+                    analysis_contract == triage_mode.P2
+                    and finding.get("report_priority") in report_priority.PRIORITIES
+                ):
+                    priorities_by_ref.setdefault(ref, []).append(finding)
                 origin = dict(row.get("_origin") or {})
                 candidate = {
                     "artifact": str(origin.get("artifact") or artifact),
@@ -1759,15 +2066,22 @@ def validate_analysis_story(
                     context_sources[ref] = candidate
 
     synthesis_diagnostics: list[dict[str, Any]] = []
+    required_fields = {"FINDING": 5, "PRIORITY": 4, "EVIDENCE": 3}
     for line_number, line in enumerate(sections["FINDINGS"], start=1):
         record = line.partition("\t")[0]
         fields = analyst_line_protocol.tab_fields(
             line,
             final_text_field=_SYNTHESIS_TRAILING_TEXT_FIELDS.get(record),
         )
-        if not fields:
+        if record in required_fields and len(fields) != required_fields[record]:
+            synthesis_diagnostics.append({
+                "code": "invalid_field_count", "record": record, "line": line_number,
+                "expected_fields": required_fields[record], **analyst_line_protocol.line_shape(line),
+            })
             continue
-        if fields[0] == "FINDING" and len(fields) == 5:
+        if record == "FINDING":
+            if analysis_contract == triage_mode.P2 and fields[3].strip() == "-":
+                continue
             for tactic in [
                 item.strip() for item in fields[3].split(",") if item.strip()
             ]:
@@ -1779,11 +2093,10 @@ def validate_analysis_story(
                             "code": "unsupported_tactic",
                             "line": line_number,
                             "record": "FINDING",
-                            "value": tactic,
                         }
                     )
             continue
-        if fields[0] != "EVIDENCE" or len(fields) != 3:
+        if record != "EVIDENCE":
             continue
         ref = fields[2]
         source = evidence_sources.get(ref)
@@ -1800,6 +2113,7 @@ def validate_analysis_story(
             )
             continue
     if synthesis_diagnostics:
+        synthesis_diagnostics = recovery.safe_defects(synthesis_diagnostics)
         raise WorkerResultError(
             format_validation_diagnostics(
                 "synthesis story failed deterministic validation",
@@ -1820,17 +2134,14 @@ def validate_analysis_story(
             final_text_field=_SYNTHESIS_TRAILING_TEXT_FIELDS.get(record),
         )
         if fields[0] == "FINDING":
-            if len(fields) != 5:
-                raise ValueError(
-                    "synthesis FINDING requires id, confidence, domains, and text"
-                )
             finding_id, confidence, domain_text, summary = fields[1:]
             if not finding_id or finding_id in findings:
                 raise ValueError("synthesis FINDING id is invalid or duplicated")
             confidence = normalize_confidence(confidence, line_number=line_number)
             if not summary.strip():
                 raise ValueError("synthesis FINDING text is empty")
-            submitted_tactics = [
+            unattributed = analysis_contract == triage_mode.P2 and domain_text.strip() == "-"
+            submitted_tactics = [] if unattributed else [
                 value.strip() for value in domain_text.split(",") if value.strip()
             ]
             domains = [
@@ -1841,7 +2152,7 @@ def validate_analysis_story(
                 for value in submitted_tactics
             ]
             if (
-                not domains
+                (not domains and not unattributed)
                 or len(domains) != len(set(domains))
                 or any(not value for value in domains)
             ):
@@ -1857,18 +2168,12 @@ def validate_analysis_story(
             }
             finding_order.append(finding_id)
         elif fields[0] == "PRIORITY":
-            if len(fields) != 4:
-                raise ValueError("synthesis PRIORITY requires finding, priority, and rationale")
             finding_id, priority, rationale = fields[1:]
             if finding_id not in findings or finding_id in priority_ids:
                 raise ValueError("synthesis PRIORITY finding is unknown or duplicated")
             findings[finding_id].update(report_priority.validated_priority(priority, rationale))
             priority_ids.add(finding_id)
         elif fields[0] == "EVIDENCE":
-            if len(fields) != 3:
-                raise ValueError(
-                    "synthesis EVIDENCE requires finding and source reference"
-                )
             finding_id, ref = fields[1:3]
             if finding_id not in findings:
                 raise ValueError("synthesis EVIDENCE references an unknown finding")
@@ -1896,6 +2201,7 @@ def validate_analysis_story(
                     "code": "unsupported_record",
                     "line": line_number,
                     "record": "FINDINGS",
+                    **analyst_line_protocol.line_shape(line),
                 }
             ]
             raise WorkerResultError(
@@ -1907,17 +2213,23 @@ def validate_analysis_story(
             )
     for finding_id, finding in findings.items():
         if not finding["evidence"]:
-            raise ValueError(f"synthesis FINDING {finding_id} requires EVIDENCE")
+            raise WorkerResultError(
+                "synthesis FINDING requires EVIDENCE",
+                diagnostics=recovery.safe_defects([{
+                    "code": "missing_evidence", "record": "FINDING", "finding_id": finding_id,
+                }]),
+            )
         unsupported_domains = sorted(
             set(finding["domains"]) - finding["_supported_domains"]
         )
         if unsupported_domains:
+            # The domains are canonical tactics. The model's finding ID may contain arbitrary text.
+            location, = recovery.safe_defects([{"record": "FINDING", "finding_id": finding_id}])
             diagnostics = [
                 {
                     "allowed": sorted(finding["_supported_domains"]),
                     "code": "unsupported_evidence_tactic",
-                    "finding_id": finding_id,
-                    "record": "FINDING",
+                    **location,
                     "value": domain,
                 }
                 for domain in unsupported_domains
@@ -1930,6 +2242,12 @@ def validate_analysis_story(
                 diagnostics=diagnostics,
             )
         finding.pop("_supported_domains", None)
+        if analysis_contract == triage_mode.P2:
+            candidate_ids = (
+                None if priority_candidates_by_finding is None
+                else priority_candidates_by_finding.get(finding_id, set())
+            )
+            _inherit_synthesis_priority(finding, priorities_by_ref, candidate_ids)
 
     relevant_context: list[dict[str, Any]] = []
     for line_number, line in enumerate(sections["RELEVANT_CONTEXT"], start=1):
@@ -2008,7 +2326,7 @@ def validate_analysis_story(
         return _ordered_unique(values)
 
     return {
-        "format": "analysis-story-v2",
+        "format": ANALYSIS_STORY_PROTOCOL,
         "priority_schema_version": report_priority.SCHEMA_VERSION,
         "task": task.strip(),
         "question": question.strip(),

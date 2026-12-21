@@ -2,8 +2,12 @@
 
 ## Purpose
 
-Provide a question-first operator summary from validated artifact results without raw
-chunks or ordinary-row inflation.
+Answer the case question first. Relate affected hosts, accounts, targets and
+event times to the incident. Address competing explanations and contradictions.
+Keep collection statistics in coverage. Preserve case context and exact
+customer credential evidence in the [restricted customer report](../../../docs/reference/reporting-policy.md#restricted-customer-reports).
+Keep tool credentials separate. Verify every exposure against the source and
+distinguish exposure from use.
 
 ## Required order
 
@@ -65,8 +69,10 @@ causal context when it materially changes interpretation.
 Publish one `systems/<host>/analysis/<readable-artifact>--<short-hash>.md` current report per
 analyzed artifact. The stable hash is derived from the original artifact name so
 sanitized or case-folded names cannot collide. It contains
-the artifact assessment and one full projected representative for rows with the same
-manager-selected fields. The parent `analysis-host.md` remains a standalone host summary and
+the artifact assessment, a full projected representative for each group with
+the same manager-selected fields, and source-linked differences for distinct
+values. Trace any budget omissions to the source and record unresolved gaps.
+The parent `analysis-host.md` remains a standalone host summary and
 links to those reports; it is not an index-only document. Preserve request-specific
 copies under `collection/requests/<request-id>/analysis/artifact-analysis/` so older
 request checkpoints remain verifiable. Historical sections link to their original

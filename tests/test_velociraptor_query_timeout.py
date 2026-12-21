@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import grpc
+
 from vraptor.hunt import command as hunt_workflow
 from vraptor.hunt import live as live_hunt_analysis
 from vraptor.analyze import command as collection_analysis_cli
@@ -96,6 +98,38 @@ class QueryTimeoutTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'stop-before-connect'):
                     hunt_workflow.command_analyze(args)
             self.assertEqual(client.call_args.kwargs['query_timeout_seconds'], 1800)
+
+    def test_watcher_preserves_subsecond_grpc_deadline_with_integer_wire_timeout(self):
+        client = VeloApiClient(Path('unused.yaml'), query_timeout_seconds=1)
+        client._stub = mock.Mock()
+        client._stub.Query.return_value = iter(())
+        client.query_file('watch_flow_completions.vql', timeout=0.75)
+        call = client._stub.Query.call_args
+        self.assertEqual(call.args[0].timeout, 1)
+        self.assertEqual(call.kwargs['timeout'], 0.75)
+
+    def test_org_fallback_uses_remaining_query_budget(self):
+        for elapsed in (0.5, 0.75):
+            with self.subTest(elapsed=elapsed), mock.patch('vraptor.api.time') as clock:
+                clock.monotonic.return_value = 0.0
+                client = VeloApiClient(Path('unused.yaml'))
+                client._stub = mock.Mock()
+
+                def query(request, *, timeout):
+                    if request.org_id == 'root':
+                        clock.monotonic.return_value = elapsed
+                        raise grpc.RpcError('org not found')
+                    return iter(())
+
+                client._stub.Query.side_effect = query
+                if elapsed == 0.75:
+                    with self.assertRaisesRegex(TimeoutError, 'deadline'):
+                        client.query('SELECT * FROM scope()', timeout=0.75)
+                    client._stub.Query.assert_called_once()
+                else:
+                    client.query('SELECT * FROM scope()', timeout=0.75)
+                    self.assertEqual(client._stub.Query.call_count, 2)
+                    self.assertEqual(client._stub.Query.call_args.kwargs['timeout'], 0.25)
 
     def test_default_client_remains_unlimited(self):
         client = VeloApiClient(Path('unused.yaml'))

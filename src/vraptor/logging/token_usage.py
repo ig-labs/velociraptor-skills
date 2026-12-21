@@ -23,6 +23,7 @@ class TokenUsageLedger:
     def __init__(self) -> None:
         self._seen: set[tuple[str, int]] = set()
         self._groups: dict[tuple[str, str], dict[str, Any]] = {}
+        self._routing_groups: dict[tuple[str, str], Counter[str]] = {}
         self.records_dropped = 0
 
     @property
@@ -40,6 +41,8 @@ class TokenUsageLedger:
         usage: Mapping[str, int],
         usage_status: str,
         correction_attempt: int = 0,
+        stage: str = "",
+        route: str = "unknown",
         **fields: Any,
     ) -> dict[str, Any] | None:
         key = (invocation_id, attempt)
@@ -80,8 +83,11 @@ class TokenUsageLedger:
         group["correction_attempts"] += int(correction_attempt > 0 and attempt == 1)
         group[f"{usage_status}_requests"] += 1
         group["statuses"][status] += 1
+        routed = self._routing_groups.setdefault((route or "unknown", stage or "unknown"), Counter())
+        routed["attempts"] += 1
         for name, value in counts.items():
             group[name] += value or 0
+            routed[name] += value or 0
         return {
             "event": "request_usage",
             "invocation_id": invocation_id,
@@ -89,11 +95,20 @@ class TokenUsageLedger:
             "correction_attempt": correction_attempt,
             "provider": provider,
             "model": model,
+            "stage": stage,
+            "route": route,
             "status": status,
             "usage_status": usage_status,
             **counts,
             **fields,
         }
+
+    def routing_groups(self) -> list[dict[str, Any]]:
+        """Retain stage totals across request-log rotation without changing command output."""
+        return [
+            {"route": route, "stage": stage, **counts}
+            for (route, stage), counts in sorted(self._routing_groups.items())
+        ]
 
     def summary(self) -> dict[str, Any]:
         groups = [

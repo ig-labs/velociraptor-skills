@@ -546,12 +546,14 @@ class RunVelociraptorHuntingScopeRegressionTest(unittest.TestCase):
                 side_effect=[paused_status, running_status, running_status],
             ),
             mock.patch.object(module, "prepare_baseline_snapshot", side_effect=capture_baseline),
+            mock.patch.object(module, "query_single_hunt", return_value=paused_status) as recheck,
             mock.patch.object(module, "start_hunt", side_effect=start),
             mock.patch.object(module, "baseline_and_readiness_payload", return_value={}),
             mock.patch.object(module, "persist_state", side_effect=lambda *args, **kwargs: args[4]),
         ):
             result = module.command_ensure(self.make_ensure_args(module))
 
+        recheck.assert_called_once_with(api_context.__enter__.return_value, "H.scope")
         self.assertEqual(events, ["baseline", "start"])
         self.assertEqual(result["action"], "forced_new_hunt")
         self.assertTrue(result["force_run_requested"])
@@ -1198,10 +1200,14 @@ class RunVelociraptorHuntingSearchStateRegressionTest(unittest.TestCase):
                 inventory_mode="quick",
                 max_row=1000,
                 timeout=0,
+                server_hunt_stats={"total_clients_with_results": 22},
             )
+            saved_manifest = json.loads(Path(manifest["manifest_file"]).read_text())
 
         self.assertEqual(len(api.calls), 1)
         self.assertNotIn("count() AS RowCount", api.calls[0])
+        self.assertEqual(saved_manifest["server_hunt_stats"], {"total_clients_with_results": 22})
+        self.assertEqual(module.review_action_payload(manifest)["server_hunt_stats"], saved_manifest["server_hunt_stats"])
         self.assertIn("ClientId AS Group1", api.calls[0])
         self.assertIn("Fqdn AS Group2", api.calls[0])
         self.assertIn("Hostname AS Group3", api.calls[0])

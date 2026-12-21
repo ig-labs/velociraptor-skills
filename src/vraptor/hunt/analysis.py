@@ -10,7 +10,7 @@ import shutil
 import sys
 from json import JSONDecodeError
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, TextIO
 
 
 from vraptor.resources import repository_root
@@ -22,6 +22,8 @@ from vraptor.artifacts import profiles as artifact_profiles
 from vraptor.autoruns import pipeline as autoruns
 from vraptor.analyze import records as evidence_records
 from vraptor.analyze import planning as review_planning
+from vraptor.analyze import triage, triage_mode
+from vraptor.hunt.operations import baseline_roster_ids, baseline_scope_matches, recorded_target_count
 
 from vraptor import case_layout
 from vraptor.paths import add_case_root_arg
@@ -29,6 +31,7 @@ from vraptor.paths import default_case_root
 from vraptor.paths import load_repo_env
 from vraptor.common import token_budget
 from vraptor.common.clock import now_utc
+from vraptor.common.hashing import sha256_json
 from vraptor.common.sequences import unique_ordered
 
 load_repo_env(REPO_ROOT)
@@ -364,11 +367,38 @@ def hunt_dir_from_manifest_path(path: Path) -> Path:
     return path.parent.parent
 
 
-def read_baseline_target_count(path: Path) -> int | None:
-    if not path.exists():
-        return None
-    payload = read_json_object(path, "Baseline targets file")
-    return int_or_none(payload.get("target_count"))
+def saved_target_metadata(
+    path: Path, state: dict[str, Any], hunt_id: str, investigation_id: str,
+) -> dict[str, Any]:
+    snapshot = read_json_object(path, "Baseline targets file") if path.is_file() else {}
+    if not baseline_scope_matches(snapshot, hunt_id, investigation_id):
+        raise RuntimeError(f"Baseline targets file {path} refers to a different hunt or investigation.")
+    roster = baseline_roster_ids(snapshot)
+    state_count = recorded_target_count(state.get("baseline_target_count"))
+    ratio = None
+    if roster is not None:
+        count = len(roster)
+        basis = "baseline_roster"
+        completed = recorded_target_count(state.get("baseline_completed_client_count"))
+        same_capture = snapshot.get("captured_at") and snapshot["captured_at"] == state.get("baseline_scope_captured_at")
+        if count and state_count == count and same_capture and completed is not None and completed <= count:
+            ratio = completed / count
+    else:
+        count = recorded_target_count(snapshot.get("target_count"))
+        if count is not None:
+            basis = "recorded_snapshot_count"
+        elif state_count is not None and (
+            state.get("baseline_scope_available") is True or state_count > 0
+        ):
+            count = state_count
+            basis = "recorded_state_count"
+        else:
+            basis = "unknown"
+    return {
+        "baseline_target_count": count,
+        "baseline_target_count_basis": basis,
+        "completion_ratio": ratio,
+    }
 
 
 def sample_csv(path: Path, sample_limit: int) -> tuple[list[str], list[dict[str, str]]]:
@@ -957,9 +987,7 @@ def resolve_input_contract(args: argparse.Namespace) -> tuple[dict[str, Any], Pa
         or (download_manifest or {}).get("target_collection_type")
         or ""
     )
-    baseline_target_count = int_or_none((state or {}).get("baseline_target_count"))
-    if baseline_target_count is None:
-        baseline_target_count = read_baseline_target_count(baseline_path)
+    targets = saved_target_metadata(baseline_path, state or {}, hunt_id, investigation_id)
 
     state_requested_artifacts = list((state or {}).get("requested_artifacts") or [])
     state_expected_spec_arguments = list((state or {}).get("expected_spec_arguments") or [])
@@ -1011,8 +1039,7 @@ def resolve_input_contract(args: argparse.Namespace) -> tuple[dict[str, Any], Pa
         "requested_artifacts": requested_artifacts,
         "expected_spec_arguments": expected_spec_arguments,
         "review_readiness": str((state or {}).get("review_readiness") or ""),
-        "completion_ratio": (state or {}).get("completion_ratio"),
-        "baseline_target_count": baseline_target_count,
+        **targets,
         "artifacts": artifact_entries,
     }
     return contract, hunt_dir
@@ -1158,28 +1185,35 @@ def decode_canonical_csv_value(value: str) -> Any:
 def iter_canonical_csv_rows_with_line(
     path: Path,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
-    configure_csv_field_limit()
     with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        if reader.fieldnames is None:
-            raise RuntimeError(f"Snapshot CSV has no header: {path}")
-        if len(reader.fieldnames) != len(set(reader.fieldnames)):
-            raise RuntimeError(f"Snapshot CSV has duplicate header fields: {path}")
-        for source_index, csv_row in enumerate(reader, start=1):
-            row: dict[str, Any] = {}
-            for field, value in csv_row.items():
-                if field is None:
-                    raise RuntimeError(
-                        f"Snapshot CSV row has more values than headers: {path}"
-                    )
-                if value is None:
-                    raise RuntimeError(
-                        f"Snapshot CSV row has fewer values than headers: {path}"
-                    )
-                if value == "":
-                    continue
-                row[field] = decode_canonical_csv_value(value)
-            yield source_index, row
+        yield from canonical_csv_records(handle, path)
+
+
+def canonical_csv_records(
+    handle: TextIO, path: Path, *, keep_empty: bool = False,
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Decode native CSV fields while counting records independently of physical lines."""
+    configure_csv_field_limit()
+    reader = csv.DictReader(handle)
+    if reader.fieldnames is None:
+        raise RuntimeError(f"Snapshot CSV has no header: {path}")
+    if len(reader.fieldnames) != len(set(reader.fieldnames)):
+        raise RuntimeError(f"Snapshot CSV has duplicate header fields: {path}")
+    for source_index, csv_row in enumerate(reader, start=1):
+        row: dict[str, Any] = {}
+        for field, value in csv_row.items():
+            if field is None:
+                raise RuntimeError(
+                    f"Snapshot CSV row has more values than headers: {path}"
+                )
+            if value is None:
+                raise RuntimeError(
+                    f"Snapshot CSV row has fewer values than headers: {path}"
+                )
+            if value == "" and not keep_empty:
+                continue
+            row[field] = decode_canonical_csv_value(value)
+        yield source_index, row
 
 
 def snapshot_uses_canonical_csv_chunks(snapshot: dict[str, Any]) -> bool:
@@ -1556,6 +1590,7 @@ def chunk_analysis_payload(
     token_encoding: str,
     profile: dict[str, Any] | None,
     include_sample_rows: bool = True,
+    triage_handoff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload = {
         "analysis_version": STACK_ANALYSIS_VERSION,
@@ -1586,9 +1621,31 @@ def chunk_analysis_payload(
             ],
         },
     }
+    if triage_handoff is not None:
+        payload["model_review"].update(triage_handoff)
+        payload["model_review"]["required_output"] = ["flag", "ref", "notes"]
     if include_sample_rows:
         payload["sample_rows"] = rows[:3]
     return payload
+
+
+def snapshot_triage_handoff(artifact_name: str) -> dict[str, Any]:
+    base_artifact = artifact_profiles.artifact_base_name(artifact_name)
+    return {
+        "stage": "triage",
+        "output_contract": triage.TRIAGE_CONTRACT,
+        "instructions": triage.instructions(allow_golden=triage.artifact_allows_golden(base_artifact)),
+        "reference": (
+            "Review one assigned CSV chunk at a time. Use its one-based CSV data record number "
+            "as the decimal ref. Skip the header and count quoted multiline fields as one record. "
+            "Valid refs run from 1 to the chunk's row_count."
+        ),
+        "assessment": (
+            "Save the validated response with vraptor hunt save-flags using this snapshot manifest, "
+            "artifact, chunk_hash and original question before reasoning. Pass its flagged_items_dir "
+            "and selected item IDs to vraptor reassess."
+        ),
+    }
 
 
 def artifact_review_route(
@@ -1632,6 +1689,7 @@ def build_direct_chunk_review_plan(
     maximum_total_analysis_tokens: int | None,
     terms: list[str],
     selection_policy: str,
+    triage_handoff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     routing = analysis_limits.analysis_routing(route)
     decorated: list[dict[str, Any]] = []
@@ -1734,6 +1792,7 @@ def build_direct_chunk_review_plan(
         "review_mode": review_mode,
         "analysis_limits": limits.as_dict(),
         "analysis_routing": routing,
+        **({"triage_handoff": triage_handoff} if triage_handoff is not None else {}),
         "selection": {
             "review_mode": review_mode,
             "selection_policy": (
@@ -1852,7 +1911,7 @@ def analyze_snapshot(
     path = Path(snapshot_path).expanduser().resolve()
     if not path.is_file():
         raise RuntimeError(f"Snapshot manifest not found: {path}")
-    resolved_limits = limits or analysis_limits.resolve_analysis_limits()
+    resolved_limits = limits or analysis_limits.resolve_planning_limits()
     resolved_limits.validate()
     limits_payload = resolved_limits.as_dict()
     limits_identity = resolved_limits.identity()
@@ -1902,16 +1961,13 @@ def analyze_snapshot(
         policy_snapshot=policy_snapshot,
     )
     resolved_profiles = resolved_policy.profiles
+    use_triage = triage_mode.enabled()
     snapshot_limit = int(snapshot.get("max_tokens_per_chunk") or 0)
     if snapshot_limit <= 0:
         raise RuntimeError(
             "Canonical CSV snapshot does not declare a positive "
             "max_tokens_per_chunk."
         )
-    resolved_item_limit = min(
-        review_planning.resolve_maximum_evidence_tokens_per_item(resolved_limits),
-        snapshot_limit,
-    )
     policy_encoding = resolved_limits.token_encoding
     snapshot_encoding = str(snapshot.get("token_encoding") or "")
     if snapshot_encoding != policy_encoding:
@@ -1936,6 +1992,11 @@ def analyze_snapshot(
             artifact_profiles.resolve_profile(artifact_name, resolved_profiles)
             or artifact_profiles.resolve_profile(artifact, resolved_profiles)
         )
+        route = artifact_review_route(profile, analysis_route)
+        handoff = snapshot_triage_handoff(artifact_name) if use_triage else None
+        artifact_limits = resolved_limits.for_route(route)
+        artifact_limit = min(snapshot_limit, artifact_limits.maximum_evidence_tokens_per_item)
+        artifact_limits_identity = artifact_limits.identity()
         stack_accumulator = (
             ProfileStackAccumulator(artifact, artifact_name, profile)
             if resolved_snapshot_output == "derived"
@@ -1981,11 +2042,11 @@ def analyze_snapshot(
                 raise RuntimeError(
                     f"Snapshot chunk token metadata mismatch for {source}."
                 )
-            if estimated_tokens > resolved_item_limit:
+            if estimated_tokens > artifact_limit:
                 raise RuntimeError(
                     f"Snapshot CSV chunk {source} contains "
                     f"{estimated_tokens} tokens, exceeding the analysis "
-                    f"limit of {resolved_item_limit}. Re-snapshot with the "
+                    f"limit of {artifact_limit}. Re-snapshot with the "
                     "same canonical analysis-limit environment."
                 )
             partition = str(file_record.get("partition") or "")
@@ -2025,9 +2086,19 @@ def analyze_snapshot(
                 (
                     f"{STACK_ANALYSIS_VERSION}:{chunk_hash}:"
                     f"{profile_hash}:{resolved_policy.policy_sha256}:"
-                    f"{limits_identity}"
+                    f"{artifact_limits_identity}"
                 ).encode("utf-8")
             ).hexdigest()
+            if handoff is not None:
+                analysis_key = sha256_json({
+                    "chunk_analysis": analysis_key,
+                    "route": route,
+                    "triage_handoff": handoff,
+                    "artifact": artifact,
+                    "artifact_name": artifact_name,
+                    "source": str(source),
+                    "partition": partition,
+                })
             analysis_file: Path | None = None
             reused = False
             if resolved_snapshot_output == "derived":
@@ -2048,6 +2119,7 @@ def analyze_snapshot(
                         token_encoding=policy_encoding,
                         profile=profile,
                         include_sample_rows=False,
+                        triage_handoff=handoff,
                     )
                     write_json(analysis_file, payload)
                     new_count += 1
@@ -2096,6 +2168,7 @@ def analyze_snapshot(
         artifact_summary = {
             "artifact": artifact,
             "artifact_name": artifact_name,
+            **({"triage_handoff": handoff} if handoff is not None else {}),
             "row_count": artifact_rows,
             "chunk_count": len(artifact_chunks),
             "partition_count": len(artifact_partitions),
@@ -2117,7 +2190,9 @@ def analyze_snapshot(
         artifact_review_contexts.append(
             {
                 "summary": artifact_summary,
-                "profile": profile,
+                "route": route,
+                "limits": artifact_limits,
+                "source_chunk_token_ceiling": artifact_limit,
                 "records": ledger_records,
                 "chunks": artifact_chunks,
             }
@@ -2152,15 +2227,11 @@ def analyze_snapshot(
     model_review_artifacts: list[dict[str, Any]] = []
     for context, artifact_budget in zip(artifact_review_contexts, artifact_budgets):
         artifact_summary = context["summary"]
-        route = artifact_review_route(
-            context["profile"],
-            analysis_route,
-        )
         plan = build_direct_chunk_review_plan(
             context["chunks"],
             artifact=str(artifact_summary["artifact"]),
-            limits=resolved_limits,
-            route=route,
+            limits=context["limits"],
+            route=context["route"],
             review_mode=resolved_review_mode,
             maximum_total_analysis_tokens=(
                 artifact_budget
@@ -2169,6 +2240,7 @@ def analyze_snapshot(
             ),
             terms=list(review_terms or []),
             selection_policy=selection_policy,
+            triage_handoff=artifact_summary.get("triage_handoff"),
         )
         materialized_plan, plan_path = (
             materialize_direct_chunk_review_plan(
@@ -2194,7 +2266,7 @@ def analyze_snapshot(
                 "analysis_route": materialized_plan["analysis_routing"]["route"],
                 "analysis_task": materialized_plan["analysis_routing"]["task"],
                 "review_mode": resolved_review_mode,
-                "source_chunk_token_ceiling": resolved_item_limit,
+                "source_chunk_token_ceiling": context["source_chunk_token_ceiling"],
                 "maximum_total_analysis_tokens": (
                     artifact_budget
                     if resolved_review_mode == "selective"
@@ -2228,6 +2300,10 @@ def analyze_snapshot(
         )
         model_review_artifacts.append(materialized_plan)
 
+    resolved_item_limit = max(
+        (item["source_chunk_token_ceiling"] for item in artifact_summaries),
+        default=min(snapshot_limit, resolved_limits.maximum_evidence_tokens_per_item),
+    )
     model_review_manifest = {
         "review_plan_version": review_planning.REVIEW_PLAN_VERSION,
         "generated_at": now_utc(),
@@ -2384,7 +2460,7 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
         list(getattr(args, "artifact_reference", []) or [])
     )
     if getattr(args, "snapshot", None):
-        resolved_limits = analysis_limits.resolve_analysis_limits()
+        resolved_limits = analysis_limits.resolve_planning_limits()
         return analyze_snapshot(
             args.snapshot,
             policy_snapshot=resolved_policy,
@@ -2449,6 +2525,7 @@ def command_analyze(args: argparse.Namespace) -> dict[str, Any]:
             "review_readiness": contract["review_readiness"],
             "completion_ratio": contract["completion_ratio"],
             "baseline_target_count": contract["baseline_target_count"],
+            "baseline_target_count_basis": contract["baseline_target_count_basis"],
             "artifacts_analyzed": len(artifact_results),
             "artifacts": artifact_results,
             "manifest_file": str(review_dir / "hunt-analysis.json"),

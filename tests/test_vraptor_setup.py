@@ -50,6 +50,27 @@ def test_live_setup_without_target_does_not_prompt_and_resumes(workstation, monk
     assert not any(getattr(verify.call_args.args[0], name) for name in setup.LIVE_SCOPE)
 
 
+def test_new_ssh_keys_reported_once_after_setup(workstation, monkeypatch, capsys):
+    api = workstation / "api.yaml"
+    api.touch()
+
+    entries = iter(["test key entry", "test key entry", "next key entry"])
+
+    def first_connection(args, snapshot):
+        cache = Path(snapshot.values["config_root"])
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / f"{args.server_profile}_known_hosts").write_text(next(entries))
+
+    monkeypatch.setattr(setup.api_provisioning, "prepare_account", first_connection)
+    monkeypatch.setattr(readiness, "command_live_remote", ready)
+    assert invoke(workstation, "start", "--mode", "live-remote", "--api-client", str(api)) == 0
+    assert "ssh_notice" in json.loads(capsys.readouterr().out)
+    assert invoke(workstation, "resume") == 0
+    assert "ssh_notice" not in json.loads(capsys.readouterr().out)
+    assert invoke(workstation, "resume") == 0
+    assert "ssh_notice" in json.loads(capsys.readouterr().out)
+
+
 def test_explicit_live_scope_replaces_saved_selection(workstation, monkeypatch):
     api = workstation / "api.yaml"
     api.touch()

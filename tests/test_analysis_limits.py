@@ -143,7 +143,7 @@ class AnalysisLimitsTests(unittest.TestCase):
     def test_route_to_task_mapping_is_code_owned(self) -> None:
         self.assertEqual(
             analysis_limits.ANALYSIS_ROUTES,
-            ("high-volume", "reasoning", "synthesis"),
+            ("high-volume", "reasoning", "synthesis", "planner"),
         )
         self.assertEqual(
             analysis_limits.analysis_routing("reasoning"),

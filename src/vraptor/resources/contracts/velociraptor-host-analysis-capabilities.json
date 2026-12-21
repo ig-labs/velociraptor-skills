@@ -1,9 +1,14 @@
 {
-  "version": 18,
+  "version": 19,
   "canonical_skill": "velociraptor-host-analysis",
   "collection_runtime": "./vraptor collect analyze",
   "resource_ownership_contract": "config/skill-resource-ownership.json",
   "source_of_truth": "Velociraptor server client, flow, and result state",
+  "restricted_customer_report": {
+    "summary": "Answer the incident question using affected entities, events, competing explanations and material gaps.",
+    "evidence": "Retain case context and exact customer credential values from selected evidence with source references and explicit coverage limits. Distinguish exposure from use.",
+    "excluded": "Operator and tooling credentials used to perform the investigation"
+  },
   "retirement_status": "The workflow, monitor, analysis-plan, analysis-read, manager-handoff, range-read, and model-generated JSON paths are retired from host analysis.",
   "implementation_dependency": "velociraptor-collection",
   "linux_profile_contract": "src/vraptor/resources/contracts/velociraptor-linux-host-profile.json",

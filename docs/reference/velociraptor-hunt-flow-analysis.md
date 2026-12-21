@@ -1,5 +1,10 @@
 # Velociraptor Hunt Flow Analysis
 
+For a verified target roster, the host summary reports completion rate X/Y
+endpoints from unique roster members with successful flow evidence. Count-only
+snapshots retain their recorded target count. Unknown-state attempts alone cannot
+establish a successful completion. Result row coverage remains separate.
+
 ## Document metadata
 
 - Created: `2026-08-13`
@@ -26,10 +31,11 @@ also uses exact detection equality. Large detections run an exhaustive
 exact-payload census before model work; small detections and immaterial censuses
 use direct review with complete evidence. Exact groups use script-block payloads or a serialized
 message/event fallback, never hash equivalence. Empty or missing values remain
-explicit keys. Model-facing exact groups use the normal live-hunt CSV and
-`reference-line-v3` contract. `Payload` is the final CSV column; standard CSV
-quoting preserves commas, quotes, literal tabs, and embedded CR/LF content. The
-same sparse response may emit `UPLIFT` only for a high-confidence reusable
+explicit keys. Model-facing exact groups use the normal live-hunt CSV.
+`Payload` is the final CSV column. Standard CSV quoting preserves commas,
+quotes, literal tabs, and embedded CR/LF content. Default triage omits
+benign groups from its flags. Only the legacy
+`reference-line-v3` response may emit `UPLIFT` for a high-confidence reusable
 benign group, with `global` or `site` scope and a trailing free-text reason.
 Python copies the complete source payload into the final column of
 `analysis/detectraptor_whitelist_candidates.csv`; the model does not repeat it.
@@ -40,16 +46,16 @@ canonical state.
 
 EVTX detections execute in isolated recovery lanes. A retryable read-only gRPC
 reset reconnects the API channel and replays only the active detection from its
-beginning; partial rows, chunks, and model results from the failed attempt are
-discarded. Completed detections are represented by compact accepted results and
+beginning. Current row content and provenance determine which accepted chunk
+decisions can be reused. Completed detections are represented by compact accepted results and
 are reused while an interrupted run resumes. The unfinished-run recovery member
 is retired on successful publication so a later ordinary full command still
 rebuilds from authoritative Velociraptor rows.
 Pending detection lanes execute concurrently through one scope-owned dynamic
-queue. The queue applies a global model/token ceiling and fair lane dispatch;
-each producer waits only for its own futures. The detection-partition ceiling
-derives from `AI_SKILLS_ANALYST_AGENT_MAX_CONCURRENCY`, so one value bounds model
-requests and concurrent Velociraptor partition queries.
+queue. The scheduler dispatches fairly across lanes for each model profile
+and bounds concurrent calls and token weight. Each producer waits only for
+its own futures. Concurrent Velociraptor partition queries have a separate
+admission gate derived from analyst concurrency.
 Census and selected-context calls run outside the event loop. Peer failures are
 collected after successful lanes checkpoint, and published result order follows
 discovery rather than completion order.
@@ -72,6 +78,110 @@ canonical files are archived before replacement. The canonical paths continue
 to represent the latest run. Before an incompatible analysis identity rebuilds
 canonical state, the complete prior state is also copied to its prior
 analysis/run directory so accepted partition recovery is not silently lost.
+
+## Parameter binding and validation
+
+Parameterized hunts retain the exact requested artifact arguments and validate
+them against the server's start request and compiled collector before use or
+activation. The compiled collector may add artifact defaults and the standard
+same-name Boolean coercion preamble; requested values must still match and have
+an eligible query reference. This is a conservative lexical check, not a full
+VQL semantic proof. A mismatch leaves the hunt paused. Inspect the
+server's saved parameters and reuse the same hunt after resolving the mismatch;
+do not create a duplicate merely to bypass validation.
+
+For a single obfuscated collector the server may embed client artifact
+definitions, such as a process inventory called from a socket query. Each
+definition must have a distinct name, source queries and a direct
+`FROM Artifact.<name>(...)` call in the collector's unquoted VQL. An embedded
+definition cannot identify the requested result owner. The request, native
+sources, result count and parameter references must still agree.
+
+### Select a group in the current case
+
+Status, snapshot and analysis resolve `--group` only in the chosen engagement.
+A saved manifest must name that engagement and the exact group. Every entry
+must include an artifact and a valid native ID. A malformed member blocks the
+whole selection. Each native ID must still belong to the case. A selection can include older
+hunts without that group marker. When there is no local selection, discovery
+requires one exact `dfir-group=GROUP` marker and a matching server-side case
+identity. Group names that share a prefix remain separate. Use `--hunt-id`
+for an explicitly selected individual hunt.
+
+### Resume one saved hunt
+
+Preview the exact server ID in its original engagement. This reads the native
+hunt and its current target roster. It cannot create or start a hunt.
+
+```sh
+vraptor hunt resume --id IR1234 --case-root "$CASE_ROOT" --server-profile "$PROFILE" --hunt-id H.example
+```
+
+Compare the server identity, organization, case, target rules, count, roster
+digest, full artifact list, parameter names and digests, and timeouts with the
+approved request. Inspect sensitive parameter values on the server. A missing
+or conflicting native condition, an unrestricted scope or a universal
+`all` label blocks resume. Label matching ignores case. Any included label
+qualifies a client and any excluded label vetoes it. Label scope has no OS
+filter. The roster is a point-in-time baseline. Dynamic server rules may
+match additional clients later.
+
+The native empty exclusion field `excluded_labels: {label: []}` represents
+no exclusions. The positive selector and any requested exclusions are
+checked independently. An empty include list cannot authorize a resume.
+
+Only after explicit authorization for that entire bundle, supply the returned
+`approval_sha256` with the same arguments.
+
+```sh
+vraptor hunt resume --id IR1234 --case-root "$CASE_ROOT" --server-profile "$PROFILE" --hunt-id H.example --approve-sha256 "$APPROVAL_SHA256"
+```
+
+The digest checks consistency. It grants no permission. A changed request,
+native start timestamp or roster on a paused hunt requires a fresh preview
+and review. A matching running hunt returns
+`already_running`. The client rechecks the native ID before starting, records
+the baseline and intent, and verifies the resulting state. The server can
+still change between the last read and the update.
+
+**Compatibility change.** `hunt run --activate-paused` and
+`hunt native ensure --activate-paused` now require a unique compatible
+current-case match and full bundle selection. Grouped activation requires an
+explicit `--include-label`. For an OS-only hunt, use the exact ID or specify
+the native target explicitly. Activation cannot be combined with
+`--force-run`, `--start-paused` or `--authorize-template-create`. Multiple
+selectors resolving to the same ID issue one start. For a separately
+authorized creation, omit `--activate-paused` and follow normal creation
+preflight. Never omit it to work around a failed resume.
+
+**Interrupted submissions.** Check
+`<case>/hunts/submissions/pending.json` for the group, preflighted members,
+request tags, requested actions, returned IDs and last observations. A failed
+submission stops the group. The next submission in the same case checks
+pending work first and returns without replaying any request. A lost create
+reply can be identified by its unique request tag and matching request.
+`reconciliation_required` preserves unresolved work. Inspect every affected
+ID on the original server and organization, including flows and outstanding
+targets, before authorizing any further action. `submission_reconciled` also
+returns exit code 2 because the interrupted command may have skipped members.
+Verified and reconciled receipts retain native states and observation times
+under `hunts/submissions/<id>.json`. Earlier target rosters remain under
+`hunts/<hunt-id>/baseline-history/<sha256>.json`. A baseline alone records
+preflight scope. Use the receipt and native flows to establish what ran.
+No automatic rollback or cancellation occurs.
+
+### Paused hunt with no flow index
+
+Status and preflight tolerate the exact zero-row `hunt_flows: Not found`
+diagnostic only when two matching reads of the exact hunt show it is paused and
+never started, all required server activity counters are explicitly zero, and
+no supplied flow observation contradicts them. The status records
+`flow_inventory_status=missing_index_unstarted_zero_counters`; this is an
+inference for preflight, not proof of fleet coverage or an empty result review.
+Other errors, changing metadata, and missing or nonzero counters fail closed.
+Normal scope, parameter binding and baseline checks still apply before activation.
+If a post-activation status check fails, reconcile the same server hunt before
+retrying or creating another; do not infer that the start was rejected.
 
 ## Operator workflow
 
@@ -104,6 +214,35 @@ A full run is the normal path. It gives a fresh analysis of the current hunt
 result set with query count based primarily on selected artifacts, not host
 count. An update is an optimization for adding newly completed flows without
 re-reading the complete hunt result set.
+
+### Native status and lookup summaries
+
+Use the built-in views to inspect live metadata and coverage directly.
+The default remains full JSON. `--view summary` selects compact JSON and
+`--format text` selects the human-readable summary. These views reuse the
+same queries and preserve the underlying command's state handling.
+
+```bash
+vraptor hunt native lookup --id CASE --artifact-regex '(?i)browser' --view summary
+vraptor hunt status --id CASE --hunt-id H.ID --format text
+vraptor hunt status --id CASE --group GROUP --view summary
+vraptor hunt native status --id CASE --hunt-id H.ID --view summary
+```
+
+Lookup returns matching server metadata. The case selects the connection.
+Check each hunt's identity and scope before reuse. `limit_reached` signals
+that more matches may exist. Inspect the artifact set, sources, OS, labels,
+request and artifact timeouts, parameter names and SHA-256 fingerprints.
+Missing native specs leave their parameters unknown. The summary omits
+compiled requests, parameter values and the raw flow sample.
+
+Status keeps server counters separate from flow-reported rows and observed
+endpoint outcomes. The completion denominator requires a verified target
+roster. Missing flows leave endpoint activity unknown. A bounded sample of
+up to three diagnostics retains the affected client, flow, query and source.
+`generated_at` dates the summary. `host_execution.observed_at` dates the flow
+inventory. When a saved analysis exists, `hunt status` also reports its
+accepted cutoff and the latest attempt independently.
 
 ## Full analysis pipeline
 
@@ -182,7 +321,9 @@ For `A` selected non-EVTX artifacts, normal acquisition uses approximately `A`
 queries. If `DetectRaptor.Windows.Detection.Evtx` is selected, replace its one
 query with at least `1 + D`: one complete in-scope `GROUP BY Detection.Name`
 discovery query and one direct or exact-group query for each of the `D`
-discovered detections. A large detection adds one census query, and reportable
+discovered detections. The [controlled paging pilot](detectraptor-analysis-contract.md#controlled-evtx-paging-pilot)
+can replace that discovery query with validated source batches only when
+explicitly enabled and eligible. A large detection adds one census query, and reportable
 exact groups add bounded context-hydration queries. The same
 optional time predicate is included in discovery and each detection query. It
 does not issue one result query per endpoint. Discovery also returns evidence
@@ -192,13 +333,124 @@ when it removes at least 100 model rows and 5 percent. Every census group is
 streamed rare-first without a signature ceiling. Census failure or immaterial
 reduction falls back to direct review. No AI-generated filter or exclusion is
 executed. Source rows must be at least the discovery baseline; the greater-than
-case permits normal hunt growth. Every exact group is reviewed once through the
+case permits normal hunt growth. Every exact group enters the
 normal live-hunt CSV chunk workflow with its complete trailing payload, count,
 and first/last timestamps. Standard CSV quoting preserves commas, tabs, quotes,
-and embedded newlines. The normal sparse `reference-line-v3` response returns
-only reportable findings; clean groups require no per-group record. Only source
+and embedded newlines. For the default and legacy review protocols, see the
+[DetectRaptor contract](detectraptor-analysis-contract.md). Only source
 references returned in findings are batch-queried for original timestamps and
-machines, without a second AI pass.
+machines. Python attaches the matching context.
+
+## Check existing evidence before launch
+
+```sh
+vraptor hunt native check --investigation-id IR1234 --target linux --include-label IR1234 --artifact Linux.Sys.Crontab
+```
+
+Inspect `evidence_overlap` in the check output. It compares case, scope,
+artifacts, explicit date parameters and available field names. For Linux
+Autoruns, the check can probe for an actual scheduled-task or service row;
+a returned example establishes only that category and the fields present on
+that row. A dedicated service-state or package-inventory question can still
+require a separate artifact. Exact reuse continues to use the request identity.
+
+## Linux hunt groups
+
+Use an existing controlled label that includes only live Linux endpoints.
+`--linux-live-label` confirms this restriction for current and future members
+of the label. Velociraptor selects clients by that label, which replaces its
+OS filter. The client roster can change after activation. Verify the label
+owner controls future membership. If that cannot be guaranteed, select
+approved [individual clients](../../skills/velociraptor-host-analysis/references/linux-host-analysis.md#inventory-and-plan)
+instead. Never include mapped or dead-disk clients.
+
+| Profile | Default evidence |
+|---|---|
+| `linux-triage` | Client information, users, groups, recent logins, services and Linux Sysinternals Autoruns |
+| `linux-authentication` | Recent logins, SSH login records and authorised key metadata with uploads disabled |
+| `linux-persistence` | Services, authorised key metadata and Linux Sysinternals Autoruns |
+
+If the server lacks Linux Autoruns, inspect the reported gap. Explicit
+selection makes it required. Check the [tool prerequisites](../../skills/velociraptor-host-analysis/references/linux-host-analysis.md#live-linux-autoruns)
+for every selected member. If any architecture is unknown or unsupported,
+use a narrower controlled label or select only compatible artifacts.
+The upstream `Linux.Sys.Crontab` artifact
+uploads raw cron files and scripts. Only select it explicitly in triage or
+persistence when those uploads are authorised.
+
+Inspect existing hunt results first. For an approved new hunt group, replace
+the example case, server and label. Record the group ID and each native hunt ID.
+
+```sh
+vraptor hunt run --id IR1234 --case-root "$HOME/cases" --server-profile lab \
+  --profile linux-triage --linux-live-label reviewed-live-linux \
+  --question "Which Linux hosts have unfamiliar accounts or persistence entries?"
+```
+
+Repeated `--artifact` selects only the named members of a profile.
+For instance, to request only current processes and network connections,
+use `linux-triage` with `--artifact Linux.Sys.Pslist` and
+`--artifact Linux.Network.NetstatEnriched`. A process or socket snapshot
+describes collection time. Each member has its own parameters. Shared
+`--env`, time bounds and mixed labels are rejected.
+
+Review the declared scope, what the server actually accepted and any
+missing members. Reusable hunts retain their original IDs. Each new member
+gets a separate native hunt. If submission stops partway, reconcile the
+accepted members before trying to fill a gap. Never use `--force-run` to
+resolve a lost response. Retrying missing clients requires separate approval.
+
+For status alone, run the first command. To request analysis as well, run the
+second command with the saved group ID. Keep one monitor owner per group.
+
+```sh
+vraptor hunt monitor --id IR1234 --case-root "$HOME/cases" --server-profile lab \
+  --group GROUP_ID --status-only
+vraptor hunt monitor --id IR1234 --case-root "$HOME/cases" --server-profile lab \
+  --group GROUP_ID --initial-review
+```
+
+`--initial-review` opts into a first streaming review when ready. The
+monitor can then update eligible checkpoints as results arrive. If the first
+review fails before a checkpoint exists, inspect the failure and use the
+reported recovery command for existing evidence. Use the
+returned resume command if the foreground wait expires. Report completion
+for each verified target roster separately from rows reviewed, sources
+missing and synthesis status. A successful zero-row flow contributes to
+execution coverage only.
+
+`Linux.Sysinternals.Autoruns` runs an endpoint tool with all categories and
+hashing enabled. Keep `Root` unset. Assess registration evidence through
+the Linux streaming workflow. Windows `--profile autoruns` and GoldenDB
+are separate. Confirm execution from independent evidence and report any
+partial scan or unsupported category boundaries. Diagnostic sampling covers
+up to five flows per hunt. Inspect individual flow logs before concluding
+that all scans completed.
+
+## Monitor existing hunts
+
+Use one foreground monitor for several exact hunt IDs or a saved hunt group.
+The default mode reviews late results for eligible streaming checkpoints.
+For collection visibility alone, add `--status-only`. Changed progress appears on stderr.
+Use `--format json` for a structured handoff on stdout. Exit code 2 indicates a
+partial inventory or outstanding requested review. Exit code 1 means no selected
+inventory could be read or the command failed.
+
+```sh
+vraptor hunt monitor --id IR1234 --hunt-id H.FIRST --hunt-id H.SECOND
+vraptor hunt monitor --id IR1234 --group GROUP_NAME --status-only
+```
+
+The monitor reconciles the selected hunts at startup and on completion
+notifications. One event can uncover results from several clients or hunts.
+After five quiet minutes it rolls over to polling. At the ten-minute handoff,
+use the returned command with the same hunt selection. A one-shot check uses
+`--timeout-seconds 0`. The native hunt continues when the local monitor exits.
+
+Review the reported execution error and available rows for each affected flow.
+A successful zero-row search establishes what the selected artifact returned.
+Claims about filesystem or log coverage require evidence that the source was
+accessible and searched.
 
 ## Incremental update pipeline
 
@@ -210,9 +462,10 @@ full rerun. Other artifacts perform the following sequence:
 1. Read `inventory.last_successful_check_at` from the prior checkpoint.
 2. Capture a new server-side cutoff and enumerate the current hunt-flow
    inventory.
-3. Select successful terminal flows whose activity time falls after the prior
-   cutoff minus a five-minute overlap and at or before the new cutoff. A flow
-   without a usable activity time is conservatively included.
+3. With a compatible source-position checkpoint, compare successful terminal
+   sources against the accepted inventory. This also discovers a new client
+   whose completion notification was missed. Older checkpoints use the
+   time-overlap path on an explicit manual update.
 4. Expand each selected flow into its matching artifact result sources.
 5. Sort sources deterministically by artifact, client ID, and Flow ID.
 6. Partition each artifact into batches of at most 250 source descriptors.
@@ -282,29 +535,31 @@ There are therefore two independent limits during an update:
 | gRPC response packet | Starts at 5,000 rows | Bound transport message size while streaming the complete batch result |
 | Logical segment | 5,000 rows | Give deterministic local row boundaries before token planning |
 | Analyst chunk | Token-policy dependent | Keep model input within the configured evidence ceiling |
-| Active analyst pool | `AI_SKILLS_ANALYST_AGENT_MAX_CONCURRENCY` | Bound simultaneous prompts and apply acquisition backpressure |
+| Active analyst pool | Profile `max_concurrency` or `AI_SKILLS_ANALYST_AGENT_MAX_CONCURRENCY` | Bound simultaneous prompts and apply acquisition backpressure |
 
 Neither the 250-flow batch nor `max_row` truncates the result set.
 
 ## Demand-driven memory lifecycle
 
 Default hunt analysis does not plan or enqueue the complete workload. One
-hunt-scoped dynamic async scheduler routes chunks into artifact-named lanes and
-reuses one runner/client. The producer must acquire one of the global
-`max_concurrency + 1` credits before requesting and constructing another chunk.
-It therefore holds approximately one projected 5,000-row logical segment, one
-partial token chunk, and at most the credited active/queued prompt-validation
-payloads across every artifact lane. A final partial chunk is submitted at
+hunt-scoped async scheduler dispatches work from artifact-named lanes. Routes
+that share a model profile share its runner and its `max_concurrency + 1`
+production credits. Producers must acquire credit before constructing another
+chunk. This bounds the active and queued prompt-validation payloads for each
+profile. A final partial chunk is submitted at
 end-of-stream so no acquired row is omitted.
 
 Validation and its configured correction retries (two extra attempts by default)
 execute inside the same queue worker. See [analysis correction settings](analysis-recovery.md).
-Model output uses the strict reference-line-v3 grammar: workers begin with
+New analyses default to [split triage and assessment](analysis-synthesis.md#triage-and-assessment).
+The high-volume worker returns only flags, references and notes. The runtime
+saves the selected native row or group under [flagged items](analysis-synthesis.md#reassess-selected-flagged-items)
+before assessment. Legacy `reference-line-v3` worker responses begin with
 `RESULT`, emit only finding/context/limitation/follow-up records, and end with
 `END`. Synthesis emits only the five report sections and `END`. Python owns
 artifact, chunk, row, task, question, status, and coverage metadata. Specialized
 consolidation, generic-stack, and Autoruns lanes use similarly bounded tab records
-instead of model-generated JSON. In every analyst protocol, a declared final
+instead of model-generated JSON. In legacy analyst protocols, a declared final
 prose field consumes the remainder of its line, including embedded tabs. Fixed
 identity, reference, classification, and accounting fields remain positional and
 strict. General-analysis context text has no protocol-specific character limit;
@@ -338,8 +593,10 @@ Schema 7 persists the following compact state:
 
 - identity: schema, scope, analysis ID, creation/update times and review scope;
 - `inventory`: last successful server cutoff, last full-analysis time, current
-  flow-state counts, target/completed machine counts, completion ratio and the
-  sub-70% warning;
+  flow-state counts and the endpoint execution observation. The completion ratio
+  and sub-70% warning require successful endpoints within the saved hunt roster.
+  A count-only or conflicting roster yields an unavailable ratio. An unseen flow
+  state remains unresolved until Velociraptor reports a recognized state;
 - `source_aliases`: stable aliases still used by the published checkpoint plus
   aliases for the most recent acquisition. Superseded unreferenced batch aliases
   are pruned;
@@ -447,13 +704,25 @@ state reference `current_run: false`.
 
 `hunt analyze --update` requires an existing successful schema-7 full
 checkpoint and is unavailable for detection-partitioned EVTX analysis. For
-other artifacts, it selects successful terminal flows active after
-`last_successful_check_at` with a five-minute overlap, groups exact
-`source(client_id, flow_id, artifact)` reads into server-side `foreach` batches
-of at most 250 flows per artifact, and synthesizes the prior checkpoint with the
-new validated results. The overlap may rediscover rows observed before a flow
-finished. Exact duplicate findings are merged; Velociraptor remains the evidence
-source of truth.
+other artifacts it reads changed terminal sources in batches of up to 250
+descriptors per artifact. Saved positions identify accepted rows by client,
+flow and artifact within the selected hunt. Automatic monitoring requires
+positions bound to the same review scope. For older checkpoints, an explicit
+manual update retains the time-overlap workflow. A fresh full review can
+establish positions for later monitoring.
+
+A new source streams once. When an accepted source grows, vraptor rereads
+that source's accepted prefix and verifies its digest before sending the
+suffix to analysts. A shorter source or changed prefix requires a fresh
+review. Counts with a time filter refer to rows matching the same predicate.
+
+Compare endpoint completion against the saved target baseline separately
+from the number of reported rows, scoped rows and accepted chunks. A failed
+flow can supply reviewable rows while leaving endpoint execution incomplete.
+The monitor and saved reports identify the published generation. An unverified
+target denominator stays explicit. With `--synthesis none`, successful
+processing leaves synthesis and automated final review `not_requested`.
+Any caller-written review needs its own verification.
 
 The cursor advances only after every transient chunk is accepted and cumulative
 synthesis is either fully validated or reduced to the grounded deterministic
@@ -465,9 +734,9 @@ and clipped synthesis errors, never model output or evidence.
 ## Duplicate behavior
 
 `hunt_results()` can expose rows from a flow before that flow becomes terminal.
-The later update overlap may consequently rediscover those rows through exact
-`source()` acquisition. This is acceptable for threat hunting: the cumulative
-synthesis merges findings, and deterministic exact consolidation combines
+An update with saved positions excludes the already accepted prefix before
+analyst dispatch. A manual update of a legacy checkpoint can rediscover rows
+through its five-minute overlap. Deterministic consolidation combines
 findings with the same normalized summary, confidence, and domains while
 deduplicating identical evidence records.
 
@@ -498,9 +767,10 @@ The workflow is failure-closed:
   ([review contract](analysis-recovery.md#review-chunks-that-fail-every-attempt));
 - a hard cumulative synthesis failure prevents publication;
 - the previous successful checkpoint and update cursor remain unchanged;
-- a subsequent full run rebuilds from `hunt_results()`; and
-- a subsequent update reselects the same overlapped time window because the
-  cursor did not advance.
+- a subsequent full run rebuilds from `hunt_results()` and can reuse accepted
+  decisions from the unfinished run after revalidating the current input; and
+- a subsequent update starts from the last accepted source positions, or from
+  the old time window for a legacy checkpoint.
 
 For EVTX, safe transport recovery is narrower than ordinary message-size
 fallback. `UNAVAILABLE` replays the complete active semantic unit after channel
@@ -536,11 +806,18 @@ evidence rows.
 
 ## Coverage and limitations
 
-- Result review describes the rows successfully reviewed, not machine execution
-  coverage. Managed hunts remain partial when target execution is partial.
+- Quote client counts for the exact hunt. Velociraptor's scheduled, finished
+  and with-results counters describe that hunt at the time of the query. A
+  filtered artifact source can return fewer distinct client IDs.
+- For managed hunts, match flow client IDs to the saved target roster. A
+  client with multiple flows contributes once to host coverage. A target can
+  have no observed flow even when all observed flows have finished. Missing
+  roster membership limits what can be inferred from older checkpoints.
+- Reviewed rows and completed analysis chunks measure result review. Managed
+  hunts remain partial when target execution is partial.
 - If fewer than 70% of baseline machines have successful terminal flows, state,
   command JSON and the report carry an explicit warning.
-- The five-minute overlap prevents timestamp-boundary misses but can cause
+- For legacy manual updates, the five-minute overlap can cause
   duplicate analysis. Only obvious exact finding duplicates are merged; hunting
   is not an exact event-deduplication system.
 - Flow active times missing from server inventory are conservatively included in

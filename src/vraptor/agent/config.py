@@ -10,9 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 from vraptor.paths import RepositoryEnvironment
 from vraptor.paths import repository_environment
@@ -29,6 +30,9 @@ from vraptor.agent import sources as config_sources
 
 
 from vraptor.resources import repository_root
+
+if TYPE_CHECKING:
+    from vraptor.analyze.limits import AnalysisLimits
 
 REPO_ROOT = repository_root()
 ANALYST_AGENT_MODEL_ENV = "AI_SKILLS_ANALYST_AGENT_MODEL"
@@ -161,6 +165,8 @@ class ResolvedAgentRoute:
         default_factory=_empty_mapping
     )
 
+    region: str = ""
+
     def identity_dict(self) -> dict[str, Any]:
         """Return the versioned, allowlisted cache identity for this route."""
 
@@ -195,12 +201,22 @@ class ResolvedAgentRoute:
         ).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
+    def part_recovery_identity(self) -> str:
+        """Bind accepted decisions to their model route while allowing retry tuning."""
+        route = self.identity_dict()
+        for field_name in ("max_concurrency", "max_retries", "timeout_seconds", "read_timeout_seconds"):
+            route.pop(field_name)
+        route.update(harness=self.harness, harness_profile=self.harness_profile,
+                     harness_config_path=self.harness_config_path, execution_profile=self.execution_profile)
+        return hashlib.sha256(json.dumps(route, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
     def public_dict(self) -> dict[str, Any]:
         """Return safe route metadata without credentials or header values."""
 
         return {
             **self.identity_dict(),
             "identity": self.identity(),
+            **({"region": self.region} if self.region else {}),
             "harness": self.harness,
             "harness_profile": self.harness_profile,
             "harness_config_path": self.harness_config_path,
@@ -256,6 +272,8 @@ class ResolvedAgentExecution:
         default_factory=HydratedProviderInputs,
         repr=False,
     )
+
+    route_set: RouteSet | None = field(default=None, repr=False)
 
     @property
     def enabled(self) -> bool:
@@ -317,6 +335,46 @@ class ResolvedAgentExecution:
         }
 
 
+@dataclass(frozen=True)
+class RouteSet:
+    """Resolved once per operation. Routes sharing a profile share an execution."""
+
+    default: ResolvedAgentExecution
+    routes: Mapping[str, ResolvedAgentExecution]
+    configured: bool
+    budget_environment: RepositoryEnvironment | None = field(default=None, repr=False, compare=False)
+    bindings: Mapping[str, str] = field(default_factory=dict)
+
+    @cached_property
+    def analysis_limits(self) -> AnalysisLimits:
+        from vraptor.analyze.limits import AnalysisLimits
+        return AnalysisLimits.from_route_set(self)
+
+
+def execution_for_route(spec: ResolvedAgentExecution, name: str) -> ResolvedAgentExecution:
+    route_set = getattr(spec, "route_set", None)
+    return route_set.routes[name] if route_set is not None else spec
+
+
+def resolved_route_profiles(execution: ResolvedAgentExecution) -> dict[str, dict[str, Any]]:
+    """Safe route table for operator diagnostics and analysis provenance."""
+    from vraptor.analyze.limits import ANALYSIS_ROUTES
+
+    profiles = {}
+    for name in ANALYSIS_ROUTES:
+        route = execution_for_route(execution, name).route
+        profiles[name] = {
+            "execution_profile": route.execution_profile,
+            "provider": route.provider,
+            "model": route.model,
+            "protocol": route.protocol,
+            "reasoning_effort": route.reasoning_effort,
+            "max_concurrency": route.max_concurrency,
+            **({"region": route.region} if route.region else {}),
+        }
+    return profiles
+
+
 def analyst_execution_metadata(
     spec: ResolvedAgentExecution,
 ) -> dict[str, Any]:
@@ -334,6 +392,7 @@ def analyst_execution_metadata(
         "max_concurrency": selected_route.max_concurrency,
         "execution_route_identity": selected_route.identity(),
         "execution_route": selected_route.public_dict(),
+        **({"analysis_routes": resolved_route_profiles(spec)} if getattr(spec, "route_set", None) else {}),
     }
 
 
@@ -725,6 +784,7 @@ def collect_unresolved_agent_config(
     repo_root: Path = REPO_ROOT,
     process_environment: Mapping[str, str] | None = None,
     environment: RepositoryEnvironment | None = None,
+    document: tuple[dict[str, Any], str] | None = None,
 ) -> UnresolvedAgentConfig:
     """Parse every non-secret source once without applying route defaults early."""
 
@@ -737,7 +797,7 @@ def collect_unresolved_agent_config(
         name: _field_candidates(name, cli_values=cli, environment=layers)
         for name in _FIELD_ENVIRONMENTS
     }
-    selected = config_sources.load_selection(layers, cli)
+    selected = config_sources.load_selection(layers, cli, document=document)
     selected_provider = selected.values.get("provider")
     override_provider = next(
         (
@@ -776,6 +836,7 @@ def collect_unresolved_agent_config(
     selection = MappingProxyType(
         {
             "execution_profile": selected.profile,
+            "region": selected.region,
             "config_file": selected.path,
             "detected_harness": selected.harness,
             "source_path": selected.source_path,
@@ -1455,6 +1516,7 @@ def resolve_unresolved_agent_route(
         base_url=validate_endpoint(route.base_url),
         field_sources=MappingProxyType(source_values),
         execution_profile=unresolved.selection.get("execution_profile", ""),
+        region=unresolved.selection.get("region", ""),
         config_file=unresolved.selection.get("config_file", ""),
         analysis_defaults=unresolved.analysis_defaults,
         analysis_profile=unresolved.analysis_profile,
@@ -1637,6 +1699,105 @@ def hydrate_agent_execution(
     )
 
 
+def _route_bindings(
+    document: Mapping[str, Any], environment: Mapping[str, str], cli: Mapping[str, Any]
+) -> dict[str, str]:
+    from vraptor.analyze.limits import ANALYSIS_ROUTES
+
+    bindings = dict(document.get("routing", {}))
+    variables = {
+        "AI_SKILLS_ROUTE_" + name.upper().replace("-", "_") + "_PROFILE": name
+        for name in ANALYSIS_ROUTES
+    }
+    for variable, value in environment.items():
+        if variable.startswith("AI_SKILLS_ROUTE_") and variable.endswith("_PROFILE") and value:
+            if variable not in variables:
+                raise RuntimeError("Unknown analysis route in AI_SKILLS_ROUTE_*_PROFILE")
+            bindings[variables[variable]] = value
+    for item in cli.get("route_profile") or ():
+        name, sep, profile = item.partition("=")
+        if not sep or name not in ANALYSIS_ROUTES or not config_sources.NAME.fullmatch(profile):
+            raise RuntimeError("Invalid --route-profile: expected a known ROUTE=PROFILE")
+        bindings[name] = profile
+    if any(profile not in document.get("profiles", {}) for profile in bindings.values()):
+        raise RuntimeError("Routing references a missing execution profile")
+    return bindings
+
+
+def routing_configured(
+    *,
+    cli_values: Mapping[str, Any] | None = None,
+    repo_root: Path = REPO_ROOT,
+    process_environment: Mapping[str, str] | None = None,
+) -> bool:
+    """Check plan-time route bindings without importing harnesses or hydrating credentials."""
+    cli = cli_values or {}
+    layers = repository_environment(repo_root, process_environment=process_environment)
+    document, _ = config_sources.load_document(layers, cli)
+    values, _ = _merged_environment(layers)
+    return bool(_route_bindings(document, values, cli))
+
+
+def _budget_environment(layers: RepositoryEnvironment) -> RepositoryEnvironment:
+    """Keep only budget settings and their provenance in the operation snapshot."""
+    from vraptor.analyze.limits import INTEGER_ENVIRONMENT_FIELDS, TOKEN_ENCODING_ENVIRONMENT
+
+    names = INTEGER_ENVIRONMENT_FIELDS.keys() | {TOKEN_ENCODING_ENVIRONMENT}
+
+    def budget_layer(layer):
+        selected = {name: layer.values[name] for name in names if name in layer.values}
+        return replace(layer, values=MappingProxyType(selected))
+
+    return RepositoryEnvironment(
+        process=budget_layer(layers.process),
+        repository=budget_layer(layers.repository),
+        shared=budget_layer(layers.shared),
+        selected=budget_layer(layers.selected) if layers.selected is not None else None,
+    )
+
+
+def resolve_route_set(
+    *,
+    cli_values: Mapping[str, Any] | None = None,
+    repo_root: Path = REPO_ROOT,
+    process_environment: Mapping[str, str] | None = None,
+    allow_missing_credentials: bool = False,
+) -> RouteSet:
+    """Resolve the default and bound profiles against one environment and TOML snapshot."""
+    from vraptor.analyze.limits import ANALYSIS_ROUTES
+
+    cli = cli_values or {}
+    layers = repository_environment(repo_root, process_environment=process_environment)
+    document = config_sources.load_document(layers, cli)
+    values, sources = _merged_environment(layers)
+    bindings = _route_bindings(document[0], values, cli)
+
+    def resolve(profile_cli: Mapping[str, Any]) -> ResolvedAgentExecution:
+        unresolved = collect_unresolved_agent_config(
+            cli_values=profile_cli, environment=layers, document=document,
+        )
+        return hydrate_agent_execution(
+            resolve_unresolved_agent_route(unresolved),
+            allow_missing_credentials=allow_missing_credentials,
+            environment=values, environment_sources=sources,
+        )
+
+    default = resolve(cli)
+    profiles = {default.route.execution_profile: default}
+    for profile in dict.fromkeys(bindings.values()):
+        if profile not in profiles:
+            profiles[profile] = resolve({**cli, "execution_profile": profile})
+    # Each binding affects only its own stage. An explicit synthesis model
+    # must never silently select the chunk, reasoning or planner model.
+    routes = {name: profiles[bindings[name]] if name in bindings else default for name in ANALYSIS_ROUTES}
+    # Unknown request routes fall back to default; its declared region counts too.
+    regions = {item.route.region for item in profiles.values() if item.route.region}
+    if len(regions) > 1:
+        raise RuntimeError("Analysis route profiles declare different regions: " + ", ".join(sorted(regions)))
+    return RouteSet(default, MappingProxyType(routes), bool(bindings), bindings=MappingProxyType(bindings),
+                    budget_environment=_budget_environment(layers) if bindings else None)
+
+
 def resolve_agent_execution(
     *,
     cli_values: Mapping[str, Any] | None = None,
@@ -1644,22 +1805,9 @@ def resolve_agent_execution(
     process_environment: Mapping[str, str] | None = None,
     allow_missing_credentials: bool = False,
 ) -> ResolvedAgentExecution:
-    """Collect, resolve, and hydrate one immutable operation snapshot exactly once."""
-
-    layers = repository_environment(
-        repo_root,
-        process_environment=process_environment,
-    )
-    unresolved = collect_unresolved_agent_config(
-        cli_values=cli_values,
-        repo_root=repo_root,
-        environment=layers,
-    )
-    route = resolve_unresolved_agent_route(unresolved)
-    values, sources = _merged_environment(layers)
-    return hydrate_agent_execution(
-        route,
+    """Keep the legacy default execution when the operation has no explicit routes."""
+    routes = resolve_route_set(
+        cli_values=cli_values, repo_root=repo_root, process_environment=process_environment,
         allow_missing_credentials=allow_missing_credentials,
-        environment=values,
-        environment_sources=sources,
     )
+    return replace(routes.default, route_set=routes) if routes.configured else routes.default

@@ -19,6 +19,7 @@ from vraptor.agent import diagnostics as agent_diagnostics
 from vraptor.common import atomic_io
 from vraptor.common.clock import now_utc
 from vraptor.common import token_budget
+from vraptor.investigate import token_budget as run_budget
 from vraptor.logging import operations as operation_log
 from vraptor.agent.config import ResolvedAgentExecution
 from vraptor.agent.config import VALID_AGENT_PROVIDERS
@@ -29,7 +30,7 @@ PoolResult = TypeVar("PoolResult")
 ProgressCallback = Callable[["AgentEvent"], None]
 PoolStatusCallback = Callable[["AnalysisPoolStatus"], None]
 _PROVIDER_GATES: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[tuple[str, str, str], "_ProviderGate"]
+    asyncio.AbstractEventLoop, dict[tuple[str, ...], "_ProviderGate"]
 ] = weakref.WeakKeyDictionary()
 RATE_LIMIT_FALLBACK_SECONDS = 60.0
 
@@ -121,6 +122,7 @@ class AgentError:
     provider_error_param: str = ""
     usage: AgentUsage = AgentUsage()
     finish_reason: str = ""
+    observed_model: str = ""
 
 
 @dataclass(frozen=True)
@@ -147,6 +149,22 @@ class AgentRequest:
     stream: bool = True
     max_output_tokens: int | None = None
     prompt_cache_prefix_chars: int | None = None
+    # Used only by the legacy validation-debug writer, never by the provider or usage ledger.
+    unrouted_debug_stage: str | None = None
+
+    @property
+    def records_assessment_response(self) -> bool:
+        return self.metadata.get("stage") == "assessment" or self.metadata.get("record_assessment_response") is True
+
+
+def request_analysis_route(request: AgentRequest) -> str | None:
+    """Return a recognized analysis route, including for legacy request metadata."""
+    from vraptor.analyze.limits import ANALYSIS_TASK_BY_ROUTE
+
+    metadata = getattr(request, "metadata", {})
+    routing = metadata.get("analysis_routing") if isinstance(metadata, Mapping) else None
+    route = routing.get("route") if isinstance(routing, Mapping) else None
+    return route if isinstance(route, str) and route in ANALYSIS_TASK_BY_ROUTE else None
 
 
 def validate_prompt_cache_prefix(request: AgentRequest, protocol: str) -> int | None:
@@ -168,6 +186,7 @@ class ProviderResponse:
     usage: AgentUsage = AgentUsage()
     finish_reason: str = ""
     protocol: str = ""
+    observed_model: str = ""
 
 
 @dataclass(frozen=True)
@@ -199,6 +218,15 @@ class AgentResult:
     local_output_tokens: int | None = None
     raw_usage: Mapping[str, Any] | None = None
     attempt_usage: tuple[Mapping[str, Any], ...] = ()
+
+    @property
+    def observed_model(self) -> str:
+        """The provider-reported model bound to this result's final attempt."""
+        if self.request_id and self.attempt_usage:
+            last = self.attempt_usage[-1]
+            if last.get("request_id") == self.request_id and last.get("status") == self.status:
+                return last.get("observed_model", "")
+        return ""
 
 
 @dataclass(frozen=True)
@@ -369,24 +397,30 @@ async def _await_with_deadline(
 
 class _ProviderGate:
     def __init__(self, limit: int):
+        self.ceiling = limit
         self.limit = limit
+        self.generation = 0
+        self.last_rate_limit: float | None = None
+        self.adaptive_delay = 0.0
+        self.successes = 0
         self.active = 0
         self.cooldown_until = 0.0
         self.condition = asyncio.Condition()
 
     async def tighten(self, limit: int) -> None:
         async with self.condition:
-            self.limit = min(self.limit, limit)
+            self.ceiling = min(self.ceiling, limit)
+            self.limit = min(self.limit, self.ceiling)
             self.condition.notify_all()
 
-    async def acquire(self, cancellation: CancellationToken) -> None:
+    async def acquire(self, cancellation: CancellationToken) -> int:
         async with self.condition:
             while True:
                 cancellation.raise_if_cancelled()
                 cooldown_remaining = self.cooldown_until - time.monotonic()
                 if self.active < self.limit and cooldown_remaining <= 0:
                     self.active += 1
-                    return
+                    return self.generation
                 try:
                     await asyncio.wait_for(
                         self.condition.wait(),
@@ -397,15 +431,36 @@ class _ProviderGate:
                 except TimeoutError:
                     pass
 
-    async def defer(self, delay_seconds: float) -> None:
-        if delay_seconds <= 0:
-            return
+    async def rate_limited(self, generation: int, delay: float) -> float:
         async with self.condition:
-            self.cooldown_until = max(
-                self.cooldown_until,
-                time.monotonic() + delay_seconds,
+            now = time.monotonic()
+            repeated = (
+                self.last_rate_limit is not None
+                and now - self.last_rate_limit < RATE_LIMIT_FALLBACK_SECONDS
             )
+            if repeated and generation == self.generation:
+                # Count one decrease per wave of admissions. Concurrent failures
+                # from the same burst must not each halve the limit.
+                self.limit = max(1, self.limit // 2)
+                self.adaptive_delay = min(30.0, max(1.0, self.adaptive_delay * 2))
+                self.generation += 1
+            self.last_rate_limit = now
+            self.successes = 0
+            self.cooldown_until = max(self.cooldown_until, now + max(delay, self.adaptive_delay))
             self.condition.notify_all()
+            return self.cooldown_until - now
+
+    async def succeeded(self, generation: int) -> None:
+        async with self.condition:
+            if generation != self.generation or self.adaptive_delay == 0:
+                return
+            self.successes += 1
+            if self.successes >= max(4, self.limit):
+                self.limit = min(self.ceiling, self.limit + 1)
+                self.generation += 1
+                self.successes = 0
+                self.adaptive_delay = 0.0 if self.limit == self.ceiling else self.adaptive_delay / 2
+                self.condition.notify_all()
 
     async def release(self) -> None:
         async with self.condition:
@@ -413,7 +468,9 @@ class _ProviderGate:
             self.condition.notify()
 
 
-async def _provider_gate(configuration: ResolvedAgentExecution) -> _ProviderGate | None:
+async def _provider_gate(
+    configuration: ResolvedAgentExecution, *, routed_profile: bool = False,
+) -> _ProviderGate | None:
     provider_concurrency = configuration.route.max_concurrency
     if provider_concurrency is None:
         return None
@@ -424,6 +481,8 @@ async def _provider_gate(configuration: ResolvedAgentExecution) -> _ProviderGate
         configuration.protocol,
         configuration.base_url,
     )
+    if routed_profile:
+        key += (configuration.model,)
     gate = gates.get(key)
     if gate is None:
         gate = _ProviderGate(provider_concurrency)
@@ -625,6 +684,7 @@ class ApiAgentRunner:
         adapter: ProviderAdapter,
         *,
         limits: AgentRuntimeLimits | None = None,
+        route_limits: Mapping[str, AgentRuntimeLimits] | None = None,
         retry_policy: RetryPolicy | None = None,
         timeout_policy: TimeoutPolicy | None = None,
         persist_runtime_files: bool = True,
@@ -635,6 +695,9 @@ class ApiAgentRunner:
             limits.validate()
         self.adapter = adapter
         self.limits = limits
+        self.route_limits = dict(route_limits) if route_limits is not None else None
+        for selected in (self.route_limits or {}).values():
+            selected.validate()
         self.retry_policy = retry_policy or RetryPolicy()
         self.retry_policy.validate()
         self.timeout_policy = timeout_policy or TimeoutPolicy()
@@ -727,6 +790,9 @@ class ApiAgentRunner:
         cancellation: CancellationToken | None = None,
         replace_existing: bool = False,
     ) -> AgentResult:
+        limits = self.limits
+        if self.route_limits is not None:
+            limits = self.route_limits.get(request_analysis_route(request), limits)
         workdir = workdir.resolve()
         output_dir = output_dir.resolve()
         try:
@@ -767,25 +833,28 @@ class ApiAgentRunner:
         schema = _schema_payload(request.output_schema, workdir=workdir)
         input_tokens = token_budget.estimate_tokens(
             request.prompt,
-            self.limits.token_encoding if self.limits else None,
+            limits.token_encoding if limits else None,
         )
         diagnostics = agent_diagnostics.current_session()
-        if self.limits and input_tokens > self.limits.maximum_input_tokens:
+        debug_stage = request.metadata.get("stage") or "analysis"
+        if self.route_limits is None and request.unrouted_debug_stage:
+            debug_stage = request.unrouted_debug_stage
+        if limits and input_tokens > limits.maximum_input_tokens:
             if diagnostics is not None:
                 diagnostics.record_input_limit(
                     task_id=request.task_id,
-                    stage=request.metadata.get("stage") or "analysis",
+                    stage=debug_stage,
                     actual_prompt_tokens=input_tokens,
-                    maximum_input_tokens=self.limits.maximum_input_tokens,
+                    maximum_input_tokens=limits.maximum_input_tokens,
                 )
             raise RuntimeError(
                 "Agent prompt exceeds maximum input tokens "
-                f"({input_tokens} > {self.limits.maximum_input_tokens})."
+                f"({input_tokens} > {limits.maximum_input_tokens})."
             )
         token = cancellation or CancellationToken()
         config = self.adapter.configuration
         capabilities = self.capabilities()
-        output_token_limit = effective_output_token_limit(request, self.limits)
+        output_token_limit = effective_output_token_limit(request, limits)
         output_token_limit_sent = bool(
             output_token_limit is not None
             and capabilities.request_output_token_limit
@@ -793,8 +862,9 @@ class ApiAgentRunner:
         if diagnostics is not None:
             diagnostics.record_request(
                 request,
+                stage=debug_stage,
                 configuration=config.public_dict(),
-                limits=asdict(self.limits) if self.limits else None,
+                limits=asdict(limits) if limits else None,
                 retry_policy=asdict(self.retry_policy),
                 timeout_policy=asdict(self.timeout_policy),
                 input_tokens_estimated=input_tokens,
@@ -802,7 +872,7 @@ class ApiAgentRunner:
                 max_output_tokens_sent=output_token_limit_sent,
             )
         self._preflight(request)
-        gate = await _provider_gate(config)
+        gate = await _provider_gate(config, routed_profile=self.route_limits is not None)
         secret_values = [
             config.inputs.api_key,
             *config.inputs.default_headers.values(),
@@ -867,6 +937,7 @@ class ApiAgentRunner:
         attempt_usage: list[dict[str, Any]] = []
         for attempt in range(1, self.retry_policy.max_retries + 2):
             attempt_count = attempt
+            terminal: ProviderResponse | AgentError | None = None
             manifest_attempt_started = time.monotonic()
             attempt_request_id = ""
             final_error = None
@@ -874,12 +945,14 @@ class ApiAgentRunner:
             latest_request_id = ""
             usage_is_final = False
             attempt_dispatched = False
+            reservation = None
             attempt_started = time.monotonic()
             status = "failed"
             last_finish_reason = ""
             last_local_output_tokens = None
             attempt_retry_delay: float | None = None
             attempt_retry_delay_source = ""
+            gate_metadata: dict[str, int | float] = {}
             try:
                 token.raise_if_cancelled()
                 emit(
@@ -895,8 +968,9 @@ class ApiAgentRunner:
                         output_token_limit if output_token_limit_sent else None
                     ),
                 )
+                generation = 0
                 if gate is not None:
-                    await _await_with_deadline(
+                    generation = await _await_with_deadline(
                         gate.acquire(token),
                         cancellation=token,
                         deadline=deadline,
@@ -906,7 +980,10 @@ class ApiAgentRunner:
                     provider_request: AgentRequest = provider_request,
                     attempt: int = attempt,
                 ) -> ProviderResponse:
-                    nonlocal attempt_dispatched, attempt_started
+                    nonlocal attempt_dispatched, attempt_started, reservation
+                    reservation = await run_budget.reserve_analysis(
+                        limits.model_context_tokens if limits and output_token_limit_sent else None
+                    )
                     attempt_started = time.monotonic()
                     attempt_dispatched = True
                     return await self.adapter.execute(
@@ -928,6 +1005,7 @@ class ApiAgentRunner:
                             cancellation=token,
                             deadline=deadline,
                         )
+                        terminal = response
                         if response.usage.status != "unavailable":
                             last_usage = response.usage
                             usage_is_final = True
@@ -935,6 +1013,9 @@ class ApiAgentRunner:
                             last_usage = replace(last_usage, raw_usage=response.usage.raw_usage)
                         latest_request_id = response.request_id or latest_request_id
                         last_finish_reason = response.finish_reason
+                        if gate is not None:
+                            await gate.succeeded(generation)
+                            gate_metadata["provider_effective_concurrency"] = gate.limit
                     except AgentProviderException as exc:
                         if (
                             gate is not None
@@ -949,7 +1030,14 @@ class ApiAgentRunner:
                                 classification=exc.error.classification,
                                 retry_after_source=exc.error.retry_after_source,
                             )
-                            await gate.defer(attempt_retry_delay)
+                            cooldown = await gate.rate_limited(generation, attempt_retry_delay)
+                            gate_metadata.update(
+                                provider_effective_concurrency=gate.limit,
+                                provider_cooldown_seconds=round(cooldown, 6),
+                            )
+                            if cooldown > attempt_retry_delay + 0.000001:
+                                attempt_retry_delay = cooldown
+                                attempt_retry_delay_source = "provider_gate"
                         raise
                 finally:
                     if gate is not None:
@@ -968,7 +1056,7 @@ class ApiAgentRunner:
                     )
                 output_tokens = token_budget.estimate_tokens(
                     output,
-                    self.limits.token_encoding if self.limits else None,
+                    limits.token_encoding if limits else None,
                 )
                 last_local_output_tokens = output_tokens
                 if (
@@ -999,6 +1087,7 @@ class ApiAgentRunner:
                     usage=last_usage,
                     finish_reason=response.finish_reason,
                     protocol=response.protocol or config.protocol,
+                    observed_model=getattr(response, "observed_model", ""),
                 )
                 status = "succeeded"
                 emit(
@@ -1009,6 +1098,7 @@ class ApiAgentRunner:
                     local_output_tokens=output_tokens,
                     max_output_tokens_requested=output_token_limit,
                     max_output_tokens_sent=output_token_limit_sent,
+                    **gate_metadata,
                     # An absent final usage object must not overwrite a known
                     # streaming snapshot or emit fabricated zero counters into
                     # progress logs that are reconciled with the usage ledger.
@@ -1039,6 +1129,8 @@ class ApiAgentRunner:
                 status = "timeout"
             except AgentProviderException as exc:
                 final_error = exc.error
+                if final_error.observed_model:
+                    terminal = final_error
                 if final_error.usage.status != "unavailable":
                     last_usage = final_error.usage
                     usage_is_final = True
@@ -1047,17 +1139,30 @@ class ApiAgentRunner:
                 latest_request_id = final_error.request_id or latest_request_id
                 last_finish_reason = final_error.finish_reason
                 status = "timeout" if final_error.classification == "timeout" else "failed"
+            except run_budget.BudgetExhausted as exc:
+                final_error = AgentError("budget_exhausted", str(exc), retryable=False)
+                status = "failed"
             except RuntimeError as exc:
                 final_error = AgentError("invalid_response", str(exc), retryable=False)
                 status = "failed"
             finally:
+                if reservation is not None:
+                    reservation.settle(
+                        last_usage.as_dict() if usage_is_final and last_usage.status == "reported" else None
+                    )
                 attempt_request_id = attempt_request_id or latest_request_id
+                stage = request.metadata.get("stage")
+                observed_model = ""
+                if (terminal is not None and attempt_request_id and terminal.request_id == attempt_request_id
+                        and (request.records_assessment_response or (stage == "escalation" and status == "succeeded"))):
+                    observed_model = getattr(terminal, "observed_model", "")
                 # Record one entry for each runner attempt, including failures
                 # without telemetry. Retry delay is excluded from attempt time.
                 attempt_usage.append({
                     "attempt": attempt,
                     "request_id": attempt_request_id,
                     "status": status,
+                    **({"observed_model": observed_model} if observed_model else {}),
                     "usage": last_usage.raw_usage,
                     "normalized_usage": last_usage.as_dict(),
                     "elapsed_seconds": round(time.monotonic() - manifest_attempt_started, 6),
@@ -1082,6 +1187,7 @@ class ApiAgentRunner:
                         usage=last_usage.as_dict(),
                         usage_status=usage_status,
                         stage=str(request.metadata.get("stage") or ""),
+                        route=request_analysis_route(request) or "unknown",
                     )
             if final_error is None:
                 break
@@ -1107,6 +1213,7 @@ class ApiAgentRunner:
                     local_output_tokens=last_local_output_tokens,
                     max_output_tokens_requested=output_token_limit,
                     max_output_tokens_sent=output_token_limit_sent,
+                    **gate_metadata,
                     **last_usage.as_dict(),
                 )
                 break
@@ -1137,6 +1244,7 @@ class ApiAgentRunner:
                 local_output_tokens=last_local_output_tokens,
                 max_output_tokens_requested=output_token_limit,
                 max_output_tokens_sent=output_token_limit_sent,
+                **gate_metadata,
                 **last_usage.as_dict(),
             )
             sleep_result = self._sleep(delay)
@@ -1210,7 +1318,7 @@ class ApiAgentRunner:
             ),
             "local_output_tokens": last_local_output_tokens,
             "provider": config.public_dict(),
-            "limits": asdict(self.limits) if self.limits else None,
+            "limits": asdict(limits) if limits else None,
             "retry_policy": asdict(self.retry_policy),
             "timeout_policy": asdict(self.timeout_policy),
             "request_options": {

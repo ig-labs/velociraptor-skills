@@ -43,16 +43,15 @@ client discovery, collections, hunts or analysis. Only bootstrap identity and
 permission checks, selected-account lookup, creation and creation verification
 may use this connection. A failure stops setup without another identity fallback.
 
-Remote automation requires trusted SSH host keys, a readable protected bootstrap
+SSH accepts new host keys automatically into the selected profile cache and learns replacement keys advertised by the authenticated server. A complete loss of trusted keys requires independent verification. Remote automation requires a readable protected bootstrap
 YAML and selected server config, Python 3 with PyYAML, and the Velociraptor binary
 on the SSH host. It does not install prerequisites, invoke sudo, or generate an
 administrator credential. It verifies the YAML/server CA binding and authenticated
 bootstrap identity, selected org, ANY_QUERY and SERVER_ADMIN. When operational
 YAML is cached, its CA must also match before any remote API query or account
 creation; the cached private key is never sent to the SSH host. The SSH account must
-be able to read both files. Existing `<profile>_known_hosts` is used when present;
-otherwise normal SSH known-hosts files apply. Establish host trust in the user's
-terminal when missing; do not disable host verification.
+be able to read both files. Setup stores the first key in `<config_root>/<profile>_known_hosts`
+and checks subsequent connections against that cache.
 
 The remote API CLI runs with `--verbose --nocolor` so account diagnostics are
 available for validation. Its stdout and stderr stay captured on the SSH host;

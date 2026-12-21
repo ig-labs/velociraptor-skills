@@ -102,15 +102,36 @@ def validated_priority(
     return {"report_priority": level, "priority_rationale": rationale.strip()}
 
 
-def prompt_instruction() -> str:
+PRIORITY_GUIDANCE = (
+    "Reporting priority is incident urgency/impact and "
+    "relevance to the question, not evidence confidence or detection severity alone. "
+    "Use critical for evidence-supported immediate severe impact or urgent containment; "
+    "high for material incident impact requiring prompt action; medium for material "
+    "investigation work; low for limited-impact follow-up."
+)
+
+
+ASSESSMENT_PRIORITY_GUIDANCE = (
+    "Rank the urgency of the response at the time of the observation. "
+    "Use critical when the evidence shows severe harm already requiring immediate containment or recovery, "
+    "or when delaying containment would allow imminent severe harm. Judge the impact on the affected assets "
+    "within the observed scope. Unknown impact elsewhere, uncertain attribution or lack of a later observation "
+    "can limit the conclusion while immediate action on those assets is still justified. "
+    "Use high when concrete evidence shows a material exposure requiring prompt validation or action "
+    "because delay could increase harm. High can be appropriate before execution, intent, or downstream "
+    "impact is confirmed. Use medium for material investigation that can proceed at normal priority, "
+    "and low for limited-impact follow-up. Identify the observation that sets the urgency and state "
+    "what is still unverified. An anomaly, detector rating, or hypothetical worst case alone is insufficient "
+    "to establish urgency. Assess confidence separately."
+)
+
+
+def prompt_instruction(*, assessment: bool = False) -> str:
     return (
         "For each FINDING emit PRIORITY\t<finding ID>\t"
         "<critical|high|medium|low>\t<concise rationale> "
-        "after its FINDING record. Reporting priority is incident urgency/impact and "
-        "relevance to the question, not evidence confidence or detection severity alone. "
-        "Use critical for evidence-supported immediate severe impact or urgent containment; "
-        "high for material incident impact requiring prompt action; medium for material "
-        "investigation work; low for limited-impact follow-up. Do not emit informational "
+        "after its FINDING record. "
+        + (ASSESSMENT_PRIORITY_GUIDANCE if assessment else PRIORITY_GUIDANCE) + " Do not emit informational "
         "or unranked as new priorities. Put new informational observations in relevant "
         "CONTEXT when permitted by the context/reference contract; do not invent a "
         "finding or change evidence roles just to attach context. Legacy classifications "

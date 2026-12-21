@@ -351,7 +351,9 @@ def test_remote_bootstrap_keeps_key_remote_and_returns_only_receipt(tmp_path, mo
     assert provisioning.prepare_account(selected, snapshot(tmp_path)) == receipt
     command = run.call_args.args[0]
     assert command[0] == "ssh"
-    assert "StrictHostKeyChecking=yes" in command
+    assert f"UserKnownHostsFile={tmp_path / 'lab_known_hosts'}" in command
+    assert "StrictHostKeyChecking=accept-new" in command
+    assert "UpdateHostKeys=yes" in command
     assert json.loads(run.call_args.kwargs["input"])["bootstrap_path"] == "/secure/admin.yaml"
     assert not list(tmp_path.iterdir())
     assert run.call_count == 1
@@ -403,7 +405,7 @@ def test_ssh_failure_reports_evidence_and_exact_retry_probe(tmp_path, monkeypatc
     assert probe == [*run.call_args.args[0][:-1], "true"]
     assert probe[-2] == "root@192.0.2.10"
     assert all(option in probe for option in (
-        "StrictHostKeyChecking=yes", "IdentitiesOnly=yes", "BatchMode=yes",
+        "StrictHostKeyChecking=accept-new", "IdentitiesOnly=yes", "BatchMode=yes",
         f"UserKnownHostsFile={known_hosts}", "GlobalKnownHostsFile=/dev/null", KEY))
 
 

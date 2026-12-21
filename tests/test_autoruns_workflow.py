@@ -319,10 +319,11 @@ class AutorunsWorkflowTest(unittest.TestCase):
                 root = Path(directory)
                 groups = root / "fixture" / "hunts" / "groups"
                 groups.mkdir(parents=True)
-                (groups / "same-signature.json").write_text(json.dumps({
+                (groups / "existing.json").write_text(json.dumps({
+                    "investigation_id": "fixture",
                     "profile": "autoruns" if stored_test else "targeted-artifact",
                     "group": "existing", "hunts": [{
-                        "artifact": ARTIFACT, "request_signature": "identical",
+                        "hunt_id": "H.one", "artifact": ARTIFACT, "request_signature": "identical",
                     }],
                 }), encoding="utf-8")
                 args = workflow.parse_args([
@@ -367,7 +368,7 @@ class AutorunsProfileTest(unittest.TestCase):
     def test_profile_and_ordinary_hunts_reuse_compatible_results(self):
         request = hunting.build_request_for_profile("autoruns", validate_target=False)
         base = {"hunt_id": "H.test", "state": "RUNNING", "tags": ["dfir-engagement:ir-test"],
-                "start_request": {"artifacts": ["IG.Windows.Sysinternals.Autoruns"], "os": "windows"}}
+                "start_request": {"artifacts": [ARTIFACT], "specs": [{"artifact": ARTIFACT}], "os": "windows"}}
         for target, tagged, allowed in (("autoruns", False, True), ("ordinary", True, True),
                                         ("autoruns", True, True), ("ordinary", False, True)):
             row = copy.deepcopy(base)

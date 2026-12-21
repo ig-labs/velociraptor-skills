@@ -166,7 +166,8 @@ relocation.
 - Python 3.11 or newer for the `vraptor` package and `./.venv`
 - package-index access for Python dependencies, or an available offline wheel set
 - outbound HTTPS for GitHub release downloads
-- `curl` and `tar`
+- `curl`, `tar` and `gzip` (Velociraptor publishes its executables
+  gzip-compressed from v0.77.3 on)
 - Homebrew on macOS for automatic Sleuth Kit and `pkg-config` installation
 - native build prerequisites when Plaso or Sleuth Kit cannot use packaged
   dependencies

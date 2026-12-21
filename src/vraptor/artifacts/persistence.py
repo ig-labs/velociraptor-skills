@@ -548,6 +548,92 @@ def _agent_event_log_content_profile(
     return "bounded_agent_runtime_events"
 
 
+def _flagged_source_id(scope: dict, source_ids: set[str]) -> str:
+    artifact = scope.get("artifact")
+    if scope.get("scope_type") == "hunt" and scope.get("hunt_id") and artifact:
+        hunt = f"hunt:{scope['hunt_id']}"
+        candidate = f"{hunt}:{artifact}"
+        if hunt in source_ids or candidate in source_ids:
+            return candidate
+    if scope.get("scope_type") in {"collection", "flow", "host"} and scope.get("flow_id") and scope.get("client_id"):
+        candidate = f"flow:{scope['client_id']}:{scope['flow_id']}:{scope.get('source') or artifact}"
+        if candidate in source_ids:
+            return candidate
+    raise ValueError("Flagged item does not belong to the audited source")
+
+
+def _classify_flagged_file(path: Path, root: Path, source_ids: Iterable[str], policy: dict) -> dict:
+    from vraptor.analyze import escalation_source, flagged_items
+    from vraptor.analyze.escalation_receipt import validate_outcome as _escalation_outcome_item
+    from vraptor.logging.operations import OPERATION_ID_RE
+
+    parts = path.relative_to(root).parts
+    directory = root / "flagged-items"
+    sources = set(source_ids)
+    try:
+        if path.suffix != ".json" or any(p.is_symlink() for p in (path, *path.parents) if p.is_relative_to(directory)):
+            raise ValueError("Expected a regular JSON file")
+
+        if len(parts) == 2:
+            item = flagged_items.load_item(directory, path.stem)
+            source = _flagged_source_id(item["scope"], sources)
+            return {
+                **authorize_persistence(
+                    "flagged_evidence_item", source_ids=[source], raw_rows=True,
+                    exact=True, bounded=True, policy=policy,
+                ),
+                "content_profile": "flagged_evidence_item", "item_id": item["item_id"], "kind": item["kind"],
+            }
+
+        if len(parts) == 4:
+            if parts[1] == "assessment-signals" and OPERATION_ID_RE.fullmatch(parts[2]):
+                signal_name = re.fullmatch(r"([0-9a-f]{64})\.[0-9a-f]{64}", path.stem)
+                if not signal_name:
+                    raise ValueError("Invalid assessment signal filename")
+                item_id = signal_name[1]
+                item = flagged_items.load_item(directory, item_id)
+                escalation_source.validate_signal(path, directory, parts[2], {item_id: item})
+                content_profile = "flagged_item_assessment_signal"
+            elif parts[1:3] == ("assessments", "escalations"):
+                item = _escalation_outcome_item(path, directory)
+                content_profile = "flagged_item_escalation"
+            else:
+                raise ValueError("Unexpected flagged-items path")
+            source = _flagged_source_id(item["scope"], sources)
+            return {
+                **authorize_persistence("compact_state", source_ids=[source], policy=policy),
+                "content_profile": content_profile, "item_id": item["item_id"],
+            }
+
+        if len(parts) != 3 or parts[1] != "assessments" or not re.fullmatch(r"[0-9a-f]{32}", path.stem):
+            raise ValueError("Unexpected flagged-items path")
+        report = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(report, dict) or report.get("schema_version") != 1
+                or report.get("contract") not in ("flagged-item-assessment-v1", "flagged-item-assessment-v2",
+                                                   "flagged-item-assessment-v3", "flagged-item-assessment-v4",
+                                                   "flagged-item-assessment-v5")
+                or report.get("run_id") != path.stem
+                or not isinstance(report.get("results"), list) or not report["results"]
+                or set(report) - {"schema_version", "contract", "run_id", "status", "operation_id", "started_at",
+                                  "completed_at", "assessment_file", "execution", "results"}
+                or _json_contains_row_payload(report)):
+            raise ValueError("Invalid selected-item assessment")
+        report_sources = set()
+        for result in report["results"]:
+            item = flagged_items.load_item(directory, result["item_id"])
+            if (any(result.get(key) != item[key] for key in ("ref", "kind", "scope"))
+                    or set(result) - {"item_id", "ref", "scope", "kind", "question", "status", "attempts",
+                                      "assessment", "error"}):
+                raise ValueError("Assessment result differs from the selected item")
+            report_sources.add(_flagged_source_id(item["scope"], sources))
+        return {
+            **authorize_persistence("compact_state", source_ids=report_sources, policy=policy),
+            "content_profile": "flagged_item_assessment",
+        }
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise PersistencePolicyError(f"Invalid flagged-item output {path.relative_to(root)}: {exc}") from exc
+
+
 def classify_analysis_file(
     path: Path,
     *,
@@ -557,6 +643,9 @@ def classify_analysis_file(
     relative = path.relative_to(analysis_root).as_posix()
     name = path.name.casefold()
     policy = load_policy()
+    if relative.startswith("flagged-items/"):
+        decision = _classify_flagged_file(path, analysis_root, source_ids, policy)
+        return {"path": relative, "sha256": _file_sha256(path), "size": path.stat().st_size, **decision}
     _validate_previous_analysis_path(relative)
     metadata = _csv_metadata(path) if path.suffix.casefold() == ".csv" else {}
     if relative == "state.json" or relative.startswith("autoruns_ai_review/"):
@@ -815,10 +904,11 @@ def _classify_analysis_tree(
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     violations: list[str] = []
+    flagged_directory = analysis_root / "flagged-items"
     candidate_paths = {
         path
         for path in analysis_root.rglob("*")
-        if path.is_file()
+        if (path.is_relative_to(flagged_directory) and path.is_symlink()) or path.is_file()
     }
     candidate_paths.update(
         Path(path)
@@ -826,6 +916,9 @@ def _classify_analysis_tree(
         if Path(path).is_file()
     )
     for path in sorted(candidate_paths):
+        if path.is_relative_to(flagged_directory) and path.is_symlink():
+            violations.append(f"{path.absolute()}: Unexpected symlink in saved flagged items")
+            continue
         if path.name == ".DS_Store":
             continue  # Finder metadata is neither evidence nor an analysis output.
         if not path.is_file():

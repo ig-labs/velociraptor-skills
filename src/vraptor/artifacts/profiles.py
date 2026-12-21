@@ -50,6 +50,7 @@ REVIEW_KEYS = {
     "filter_fields",
     "filter_scope_fields",
     "known_bad",
+    "source_verdict",
     "analysis_fields",
     "sample_fields",
     "context_fields",
@@ -185,6 +186,34 @@ def _require_vql_expression_map(value: Any, label: str) -> dict[str, str]:
     return output
 
 
+def validate_source_verdict(value: Any, artifact: str) -> None:
+    """Validate an exact native source and its literal verdict vocabulary."""
+    label = f"Profile {artifact!r} review.source_verdict"
+    keys = {"source", "identity_field", "verdict_field", "known_good", "known_bad"}
+    if not isinstance(value, dict) or set(value) != keys:
+        raise RuntimeError(f"{label} requires exactly {', '.join(sorted(keys))}.")
+    source = value["source"]
+    if (not isinstance(source, str) or not re.fullmatch(r"[A-Za-z0-9_. -]+(?:/[A-Za-z0-9_. -]+)?", source)
+            or any(not part.strip() or part != part.strip() for part in source.split("/"))
+            or artifact not in (source, source.partition("/")[0])):
+        raise RuntimeError(f"{label}.source must name this exact artifact or one of its native result components.")
+    for key in ("identity_field", "verdict_field"):
+        if not isinstance(value[key], str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value[key]):
+            raise RuntimeError(f"{label}.{key} must be a top-level field identifier.")
+    if value["identity_field"] == value["verdict_field"]:
+        raise RuntimeError(f"{label} requires distinct identity and verdict fields.")
+    literals: set[str] = set()
+    for key in ("known_good", "known_bad"):
+        entries = value[key]
+        if not isinstance(entries, list) or any(not isinstance(entry, str) or not entry.strip() for entry in entries):
+            raise RuntimeError(f"{label}.{key} must be a list of nonblank string literals.")
+        if len(set(entries)) != len(entries) or not literals.isdisjoint(entries):
+            raise RuntimeError(f"{label} cannot repeat a verdict literal within or across classes.")
+        literals.update(entries)
+    if not literals:
+        raise RuntimeError(f"{label} requires at least one verdict literal.")
+
+
 def _validate_time_filter(value: Any, label: str) -> dict[str, Any]:
     if value is None:
         return {}
@@ -298,6 +327,8 @@ def validate_profile(
     if "review" in normalized or apply_defaults:
         normalized["review"] = review
     reject_unknown_keys(review, REVIEW_KEYS, f"Profile {artifact_name!r} review")
+    if "source_verdict" in review:
+        validate_source_verdict(review["source_verdict"], artifact_name)
     if "strategy" in review and not isinstance(review["strategy"], str):
         raise RuntimeError(f"Profile {artifact_name!r} review.strategy must be a string.")
     for key in REVIEW_LIST_KEYS:
@@ -705,6 +736,10 @@ def validate_reference_document(payload: Any, *, source: Path) -> dict[str, dict
                     f"Profile {artifact_name!r} in {source}: extends requires a concrete "
                     f"profile in the same document, got {parent_name!r}."
                 )
+            parent_review = parent.get("review")
+            if isinstance(parent_review, dict) and "source_verdict" in parent_review:
+                # Each named child owns its verdict policy, including its accepted literal values.
+                parent = dict(parent, review={k: v for k, v in parent_review.items() if k != "source_verdict"})
             profile = deep_merge(parent, {key: value for key, value in profile.items() if key != "extends"})
         validated[str(artifact_name)] = validate_profile(
             str(artifact_name), profile, source=source, apply_defaults=False,
@@ -777,7 +812,11 @@ def resolve_profile_match(
         profile = profiles[key]
         if not profile or profile.get("enabled", True) is False:
             return key, None, f"disabled-{resolution}"
-        return key, public_profile(profile), resolution
+        resolved = public_profile(profile)
+        verdict = resolved.get("review", {}).get("source_verdict")
+        if verdict is not None and verdict["source"] != artifact_name:
+            del resolved["review"]["source_verdict"]
+        return key, resolved, resolution
     return "", None, "generic-default"
 
 

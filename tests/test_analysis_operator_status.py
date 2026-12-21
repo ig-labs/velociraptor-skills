@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from vraptor.analyze import checkpoints, command, runtime, summary
+from vraptor.analyze import checkpoints, command, runtime, summary, triage_mode
 from vraptor.collect import requests as collection
 
 
@@ -81,25 +81,23 @@ def test_poll_timeout_has_parseable_exact_resume_without_new_collection_selector
     args = command.build_parser().parse_args([
         '--id', 'IR1', '--client-id', 'C.1', '--collection-type', 'execution',
         '--question', 'Check "odd" files; do not expand scope', '--server-profile', 'lab',
-        '--response-depth', 'deep', '--time-after', '2026-08-01T00:00:00Z',
+        '--response-depth', 'deep', '--time-after', '2026-08-01T00:00:00Z', '--plan-only',
     ])
     payload = {'request_id': 'R.1', 'client_id': 'C.1', 'all_artifacts_expected_complete': False}
     monkeypatch.setattr(command, 'start_collection', lambda *a, **kw: ('host01', payload, 'reused_existing_flows', None))
     monkeypatch.setattr(collection, 'poll_collection', lambda *a, **kw: {**payload, 'poll_timed_out': True})
-    with pytest.raises(RuntimeError) as error:
-        command.resolve_collection(Mock(), args, policy=Mock())
-    message = str(error.value)
-    assert 'analysis is incomplete' in message
-    assert 'active runner or monitor' in message
-    argv = shlex.split(message.split('\n', 1)[1])
-    assert argv[:3] == ['vraptor', 'collect', 'analyze']
-    resumed = command.build_parser().parse_args(argv[3:])
+    _, observation, _ = command.resolve_collection(Mock(), args, policy=Mock())
+    assert observation['poll_timed_out']
+    argv = shlex.split(command.resume_analysis_command(args, observation))
+    assert argv[:5] == ['env', f'{triage_mode.ENV_KEY}={triage_mode.P2}', 'vraptor', 'collect', 'analyze']
+    resumed = command.build_parser().parse_args(argv[5:])
     assert resumed.request_id == 'R.1'
     assert resumed.client_id == 'C.1'
     assert resumed.question == args.question
     assert resumed.server_profile == 'lab'
     assert resumed.case_root == str(tmp_path / 'case root')
     assert resumed.time_after == args.time_after
+    assert resumed.plan_only
     assert not command._target_arguments_present(resumed)
     assert not resumed.force_run
     assert not resumed.retry_failed
@@ -119,8 +117,8 @@ def test_existing_only_recovery_keeps_existing_only_route(monkeypatch, tmp_path,
     args = command.build_parser().parse_args(['--id', 'IR1', '--client-id', 'C.1', '--query-timeout-seconds', '90', '--synthesis', synthesis])
     args.existing_only = True
     argv = shlex.split(command.resume_analysis_command(args, {'client_id': 'C.1', 'request_id': 'R.1'}, retry_failed=True))
-    assert argv[:2] == ['vraptor', 'analyze']
+    assert argv[:4] == ['env', f'{triage_mode.ENV_KEY}={triage_mode.P2}', 'vraptor', 'analyze']
     assert '--retry-failed' in argv
     assert argv[argv.index('--query-timeout-seconds') + 1] == '90'
     assert argv[argv.index('--synthesis') + 1] == synthesis
-    assert not command._target_arguments_present(command.build_parser().parse_args(argv[2:]))
+    assert not command._target_arguments_present(command.build_parser().parse_args(argv[4:]))

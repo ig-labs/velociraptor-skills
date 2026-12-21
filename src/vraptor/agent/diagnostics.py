@@ -235,6 +235,7 @@ class DebugSession(AbstractContextManager["DebugSession"]):
         self,
         request: Any,
         *,
+        stage: str | None = None,
         configuration: Mapping[str, Any],
         limits: Mapping[str, Any] | None,
         retry_policy: Mapping[str, Any],
@@ -245,12 +246,13 @@ class DebugSession(AbstractContextManager["DebugSession"]):
     ) -> None:
         raw = _mapping(request)
         task_id = _safe_identifier(raw.get("task_id"))
-        metadata = dict(raw.get("metadata") or {})
+        if stage is None:
+            stage = (raw.get("metadata") or {}).get("stage") or "analysis"
         with self.lock:
             self.payload["configuration"] = _safe_configuration(configuration)
             self.requests[task_id] = {
                 "task_id": task_id,
-                "stage": _safe_identifier(metadata.get("stage") or "analysis"),
+                "stage": _safe_identifier(stage),
                 "input_tokens_estimated": max(0, int(input_tokens_estimated or 0)),
                 "stream": bool(raw.get("stream", True)),
                 "request_options": {
@@ -336,6 +338,7 @@ class DebugSession(AbstractContextManager["DebugSession"]):
                     record[source] = int(value)
             for source in (
                 "local_output_tokens",
+                "provider_effective_concurrency",
                 "max_output_tokens_requested",
             ):
                 value = metadata.get(source)
@@ -348,7 +351,7 @@ class DebugSession(AbstractContextManager["DebugSession"]):
             finish_reason = _safe_identifier(metadata.get("finish_reason"))
             if finish_reason:
                 record["finish_reason"] = finish_reason
-            for source in ("delay_seconds", "retry_after_seconds"):
+            for source in ("delay_seconds", "retry_after_seconds", "provider_cooldown_seconds"):
                 value = metadata.get(source)
                 if isinstance(value, (int, float)):
                     record[source] = round(float(value), 6)

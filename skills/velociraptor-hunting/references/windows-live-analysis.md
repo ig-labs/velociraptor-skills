@@ -96,11 +96,11 @@ Small detections stream directly. Large detections run an exhaustive exact
 payload census. Stream every exact group only when consolidation removes at
 least 100 model rows and 5 percent; otherwise fall back to exhaustive direct
 review. Do not sample, generate filters, or exclude rows. Send every grouped
-payload once through the normal live-hunt CSV chunk workflow, with `Payload` as
-the final column and standard CSV quoting. Use sparse `reference-line-v3`
-findings; clean groups require no per-group response. Batch-query machines and
-individual event timestamps only for source references returned in findings,
-without a second semantic pass.
+payload through the normal live-hunt CSV chunk workflow, with `Payload` as
+the final column and standard CSV quoting. Use the
+[DetectRaptor review contract](../../../docs/reference/detectraptor-analysis-contract.md).
+Batch-query machines and individual event timestamps only for source references
+returned in findings and attach the context to those findings.
 
 Direct live rows should transport:
 

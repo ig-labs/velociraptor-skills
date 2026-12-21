@@ -129,6 +129,42 @@ The built-in reference and all site overlays must use schema 4. Older schemas,
 `model_routes`, and singular `model_route` fields are rejected; there are no
 compatibility aliases. Use `analysis_routes` and singular `analysis_route`.
 
+### Source verdicts for independent review
+
+Use `review.source_verdict` when the native producer returns an explicit
+known-good or known-bad determination for an identified object. For example,
+a site artifact `Example.FileReputation` with a `Results` source could
+declare this mapping inside its `review` object.
+
+```json
+{
+  "source_verdict": {
+    "source": "Example.FileReputation/Results",
+    "identity_field": "SHA256",
+    "verdict_field": "Disposition",
+    "known_good": ["approved"],
+    "known_bad": ["blocked"]
+  }
+}
+```
+
+Use the full native source name and two distinct top-level field identifiers.
+The source identity must be a nonblank string, such as a hash or record ID.
+Verdicts match literal strings, including case. One list can be empty. A
+missing identity, missing verdict or unmapped value supplies no determination.
+Replay uses the source and mapping saved with the flagged item. The mapping
+applies only to the specified result component. An `extends` child
+must declare its own mapping for its source. Use the producer's documented
+verdict vocabulary. Detector severity and a missing allowlist match alone
+cannot establish the object's trust status.
+
+For `DetectRaptor.Windows.Detection.LolDriversMalicious`, the built-in
+interpretation recognizes an Amcache row with a catalogue SHA1, hive, key
+and literal `Category=malicious`. This records the producer's driver-hash
+classification. Driver loading requires its own evidence. An explicit mapping
+for this source takes precedence, including when its value is unmapped.
+Disabling the profile also disables this interpretation for newly saved rows.
+
 ## Registry Hunter Narrowing
 
 When the live artifact exposes the parameters:

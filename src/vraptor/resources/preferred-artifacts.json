@@ -1127,6 +1127,62 @@
     "IG.Windows.Sysinternals.Autoruns": {
       "extends": "Windows.Sysinternals.Autoruns"
     },
+    "Linux.Sysinternals.Autoruns": {
+      "analysis_routes": {
+        "ambiguous": "reasoning",
+        "chunk_review": "high-volume"
+      },
+      "review": {
+        "host_fields": [
+          "Fqdn",
+          "Hostname",
+          "ClientId"
+        ],
+        "sample_fields": [
+          "Category",
+          "Mechanism",
+          "Name",
+          "Entry",
+          "Status",
+          "Principal",
+          "Profile",
+          "Location",
+          "Source",
+          "ImagePath",
+          "Command",
+          "SHA256",
+          "Activator",
+          "Target",
+          "TargetState",
+          "TargetExists",
+          "TargetExecutable",
+          "Event",
+          "Timestamp",
+          "Completeness",
+          "Note",
+          "Description",
+          "Publisher",
+          "ClientId",
+          "Fqdn",
+          "Hostname"
+        ],
+        "timestamp_fields": [
+          "Timestamp"
+        ]
+      },
+      "selection": {
+        "bias": "Static autostart registration inventory on a live Linux client. Unsupported rows describe the scan boundary.",
+        "interpretation_caveat": "Corroborate actual execution and service state independently. Check partial scan diagnostics even on a finished flow.",
+        "preferred_use_case": "Review live Linux persistence registrations.",
+        "question_shapes": [
+          "cross-host",
+          "single-host"
+        ]
+      },
+      "signal_type": "persistence",
+      "row_volume_risk": "medium",
+      "time_bound_support": "no"
+    },
     "Windows.Detection.Amcache": {
       "analysis_routes": {
         "ambiguous": "reasoning",

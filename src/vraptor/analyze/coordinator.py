@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from vraptor.analyze import hunt_offsets
+from vraptor.analyze import evtx_discovery
 from vraptor.analyze import chunk_repair
 from vraptor.analyze import prompt_debug
 
@@ -14,24 +16,29 @@ import io
 import inspect
 import json
 import re
+import uuid
 import threading
 import time
 from collections import deque
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from vraptor.agent import specialized_session
 from vraptor.agent import diagnostics as agent_diagnostics
 from vraptor.analyze import limits as analysis_limits
 from vraptor.analyze import recovery
+from vraptor.analyze import escalation_source, flagged_items, shadow_capture, split_hunt_recovery, triage, triage_assessment, triage_mode
 from vraptor.analyze.reporting import current_policy
 from vraptor.analyze.report_priority import display_priority, priority_key, priority_metadata, rank_findings
 from vraptor.analyze.report_publication import publish_report
 from vraptor.common import atomic_io
 from vraptor.common import token_budget
 from vraptor.agent.config import ResolvedAgentExecution
-from vraptor.agent.config import analyst_execution_identity
+from vraptor.agent.config import execution_for_route
+from vraptor.analyze.stage_identity import stage_execution_identity
 from vraptor.agent.config import analyst_execution_metadata
 from vraptor.agent.profiles import PROFILE_NAMES
 from vraptor.agent.profiles import RESPONSE_DEPTH_NAMES
@@ -42,6 +49,7 @@ from vraptor.agent.factory import create_agent_runner
 from vraptor.common.hashing import sha256_file
 from vraptor.agent.runtime import AnalysisPoolStatus
 from vraptor.agent.runtime import AgentRequest
+from vraptor.agent.runtime import request_analysis_route
 from vraptor.agent.runtime import AgentRunner
 from vraptor.agent.runtime import AgentRuntimeLimits
 from vraptor.analyze.scheduler import DynamicAnalysisQueue
@@ -49,6 +57,7 @@ from vraptor.analyze import cli_output as analysis_cli_output
 from vraptor.analyze import time_scope as analysis_time_scope
 from vraptor.analyze import summary as analysis_summary
 from vraptor.analyze import synthesis as synthesis_policy
+from vraptor.analyze import hunt_recovery, hunt_replay
 from vraptor.analyze import line_protocol as analyst_line_protocol
 from vraptor.artifacts import policy as artifact_policy
 from vraptor.artifacts import profiles as artifact_profiles
@@ -59,13 +68,16 @@ from vraptor.analyze import references as evidence_references
 from vraptor.analyze import flow as flow_analysis
 from vraptor.analyze import flow_runtime as flow_analysis_runtime
 from vraptor.logging import operations as operation_log
+from vraptor.hunt.checkpoint_lock import locked_hunt_writer
+from vraptor.hunt import coverage as hunt_coverage
+from vraptor.hunt import diagnostics as hunt_diagnostics
 
 
 STATE_FILENAME = "hunt-analysis-state.json"
 FAILED_CHUNKS_FILENAME = "hunt-failed-chunks.json"
 REPORT_FILENAME = "analysis-hunt.md"
 VALIDATION_DEBUG_FILENAME = "hunt-analysis-validation-debug.json"
-OUTPUT_CONTRACT = "validated-hunt-analysis-summary-v3"
+OUTPUT_CONTRACT = synthesis_policy.HUNT_OUTPUT_CONTRACT
 REVIEW_SCOPE_MANAGED_COLLECTION = "managed_collection"
 REVIEW_SCOPE_AD_HOC = "ad_hoc_review"
 REVIEW_SCOPES = {
@@ -126,6 +138,17 @@ def _read_optional_mapping(path: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _evtx_chunk_progress(record: Mapping[str, Any]) -> str:
+    if "newly_accepted_chunk_count" not in record:
+        return "—"
+    unread = record.get("unread_row_count")
+    acquisition = ", stream incomplete" if record.get("source_exhausted") is False else ""
+    return (
+        f"{analysis_summary.format_chunk_review(record)}, "
+        f"{unread if unread is not None else 'unknown'} unread rows/groups{acquisition}"
+    )
+
+
 def _detectraptor_analysis_guidance(detection: str) -> tuple[str, ...]:
     """Return high-threshold reporting policy for one detection family."""
     name = str(detection or "").strip()
@@ -134,8 +157,11 @@ def _detectraptor_analysis_guidance(detection: str) -> tuple[str, ...]:
     guidance = [
         "Treat the DetectRaptor detection as a lead, not a finding. Report only concrete malicious behavior or specific evidence that makes malicious use reasonably plausible; unfamiliarity alone is insufficient.",
         "Review and account for every assigned row or exact-payload group. Expected activity omitted from findings must still remain covered by the reviewed-row accounting.",
-        "Return UPLIFT only for clearly expected, stable system, vendor, or enterprise behavior suitable for later whitelist review. Use global for reusable Windows/vendor behavior and site for internal or organization-specific behavior. Do not propose broad detection-name or domain-only suppression.",
     ]
+    if not triage_mode.enabled():
+        guidance.append(
+            "Return UPLIFT only for clearly expected, stable system, vendor, or enterprise behavior suitable for later whitelist review. Use global for reusable Windows/vendor behavior and site for internal or organization-specific behavior. Do not propose broad detection-name or domain-only suppression."
+        )
     if any(
         marker in compact
         for marker in ("t1197", "bitstransfer", "bitsadmin", "bitsjob")
@@ -778,7 +804,13 @@ async def consolidate_specialized_findings_async(
     """Semantically consolidate compact findings without exposing raw rows."""
     inputs = _specialized_finding_inputs(state.get("findings") or [])
     source_hash = _sha256_json(inputs)
-    selected_route = spec.route if spec is not None else None
+    stage = "specialized-finding-consolidation"
+    contract_version = "specialized-finding-consolidation-v2"
+    route_name = analysis_limits.stage_routing(stage)["route"]
+    selected_route = (
+        execution_for_route(spec, route_name).route
+        if spec is not None else None
+    )
     manager_model = str(
         selected_route.model
         if selected_route is not None
@@ -791,10 +823,17 @@ async def consolidate_specialized_findings_async(
     )
     manager_identity = _sha256_json(
         {
-            "contract": "specialized-finding-consolidation-v2",
+            "contract": contract_version,
             "execution_route": (
                 selected_route.identity_dict() if selected_route is not None else {}
             ),
+            **({"question": question.strip()} if triage_mode.enabled() else {}),
+        }
+        if spec is None or spec.route_set is None
+        else {
+            "stage": stage_execution_identity(spec, stage, contract_version),
+            "limits": spec.route_set.analysis_limits.for_route(route_name).identity(),
+            "question": question.strip(),
         }
     )
     cached = state.get("specialized_finding_summary")
@@ -888,26 +927,21 @@ async def consolidate_specialized_findings_async(
         task_id="specialized-finding-consolidation",
         prompt=prompt,
         output_name="specialized-finding-consolidation.txt",
-        metadata={
-            "stage": "specialized-finding-consolidation",
-            "analysis_routing": analysis_limits.stage_routing(
-                "specialized-finding-consolidation"
-            ),
-        },
+        metadata=analysis_limits.stage_metadata("specialized-finding-consolidation"),
     )
     started_at = flow_analysis.now_utc()
     started = time.monotonic()
     fallback_reason = ""
     runner: AgentRunner | None = None
+    owns_runner = False
     try:
         if execute is None:
             if spec is None or workdir is None or runtime_dir is None:
                 raise RuntimeError("specialized finding manager runtime is incomplete")
             if spec is None:
                 raise RuntimeError("resolved analyst execution is required")
-            runner = create_agent_runner(
-                spec,
-                persist_runtime_files=False,
+            runner, owns_runner = specialized_session.acquire_runner(
+                spec, lambda: create_agent_runner(spec, persist_runtime_files=False),
             )
             run_result = await runner.run(
                 task,
@@ -990,7 +1024,7 @@ async def consolidate_specialized_findings_async(
             error=f"Manager error: {exc}",
         )
     finally:
-        if runner is not None:
+        if owns_runner:
             close_result = runner.close()
             if inspect.isawaitable(close_result):
                 await close_result
@@ -1018,7 +1052,7 @@ async def consolidate_specialized_findings_async(
 
 
 def consolidate_specialized_findings(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    return asyncio.run(consolidate_specialized_findings_async(*args, **kwargs))
+    return specialized_session.run_stage(consolidate_specialized_findings_async(*args, **kwargs), kwargs.get("spec"))
 
 
 def load_state(
@@ -1118,10 +1152,18 @@ def write_state(path: Path, state: dict[str, Any]) -> None:
         if isinstance(checkpoint, dict) and isinstance(
             checkpoint.get("result"), Mapping
         ):
+            shares_accepted = (
+                checkpoint.get("analysis_contract") == triage_mode.P2
+                and checkpoint.get("accepted_result") is None
+                and checkpoint["result"].get("review_status") == "not_requested"
+                and checkpoint.get("accepted_fingerprint") == synthesis_policy.fingerprint(checkpoint["result"])
+            )
             checkpoint["result"] = _compact_detectraptor_recovery_result(
                 checkpoint["result"]
             )
             checkpoint["result_sha256"] = _sha256_json(checkpoint["result"])
+            if shares_accepted:
+                checkpoint["accepted_fingerprint"] = synthesis_policy.fingerprint(checkpoint["result"])
         for container in (checkpoint, persisted.get("partial_candidates")):
             if isinstance(container, dict) and isinstance(container.get("accepted_result"), Mapping):
                 container["accepted_result"] = _compact_detectraptor_recovery_result(container["accepted_result"])
@@ -1132,6 +1174,25 @@ def write_state(path: Path, state: dict[str, Any]) -> None:
                 container["accepted_fingerprint"] = synthesis_policy.fingerprint(container["accepted_result"])
     compact_persisted_evidence(persisted)
     atomic_io.write_json_atomic(path, persisted, sort_keys=True)
+
+
+def _hunt_assessment_decisions(inputs: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Carry accepted Golden proposals and dismissed refs independently of finding synthesis."""
+    decisions: dict[str, Any] = {}
+    for result in inputs:
+        if result.get("assessment_contract") != triage_assessment.ASSESSMENT_CONTRACT:
+            continue
+        decisions["assessment_contract"] = triage_assessment.ASSESSMENT_CONTRACT
+        for field in ("uplift_candidates", "assessment_dismissals"):
+            for item in result.get(field) or ():
+                # The source alias resolves the authoritative row. A hunt checkpoint
+                # retains decisions without copying payloads or partition identities.
+                decisions.setdefault(field, []).append({
+                    key: item[key] for key in (
+                        "artifact", "ref", "chunk_index", "chunk_count", "scope", "summary", "reason",
+                    ) if key in item
+                })
+    return decisions
 
 
 def _compact_synthesis_result(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -1152,17 +1213,18 @@ def _compact_synthesis_result(value: Mapping[str, Any]) -> dict[str, Any]:
             "bounded_follow_up",
             "domain_assessments",
             "priority_schema_version",
-            "analysis_status", "review_status", "synthesis_mode", "result_role", "groups",
+            "analysis_status", "review_status", "synthesis_mode", "result_role", "groups", "final_review",
         )
         if key in source
     }
+    retained.update(_hunt_assessment_decisions([source]))
     findings: list[dict[str, Any]] = []
     for raw_finding in source.get("findings") or []:
         if not isinstance(raw_finding, Mapping):
             continue
         finding = {
             key: copy.deepcopy(raw_finding[key])
-            for key in ("id", "artifact", "confidence", "domains", "summary")
+            for key in ("id", "artifact", "confidence", "domains", "summary", "priority_overrides")
             if key in raw_finding
         }
         finding.update(priority_metadata(raw_finding))
@@ -1202,6 +1264,11 @@ def _compact_synthesis_result(value: Mapping[str, Any]) -> dict[str, Any]:
             context["fields"] = fields
         relevant_context.append(context)
     retained["relevant_context"] = relevant_context
+    if source.get("investigative_leads"):
+        retained["investigative_leads"] = [
+            {key: value for key, value in item.items() if key != "_full_fields"}
+            for item in source["investigative_leads"]
+        ]
     retained["limitations"] = list(retained.get("limitations") or [])
     retained["bounded_follow_up"] = list(retained.get("bounded_follow_up") or [])
     return retained
@@ -1221,27 +1288,25 @@ def _compact_detectraptor_recovery_result(
 ) -> dict[str, Any]:
     """Retain resumable classifications without identities or source payloads."""
     result = _compact_synthesis_result(value)
-    for finding in result.get("findings") or []:
-        for evidence in finding.get("evidence") or []:
-            evidence.pop("source", None)
-            fields = evidence.get("fields")
-            if isinstance(fields, dict):
-                evidence["fields"] = {
-                    key: field_value
-                    for key, field_value in fields.items()
-                    if str(key) in _DETECTRAPTOR_RECOVERY_FIELD_ALLOWLIST
-                }
-    for context in result.get("relevant_context") or []:
-        if not isinstance(context, dict):
-            continue
-        context.pop("source", None)
-        fields = context.get("fields")
+    if "investigative_leads" in result:
+        result["investigative_leads"] = [
+            {key: lead[key] for key in (
+                "candidate_id", "finding_id", "artifact", "ref", "context_type", "summary",
+                "chunk_index", "chunk_count", "source", "fields",
+            ) if key in lead}
+            for lead in result["investigative_leads"]
+        ]
+    for row in hunt_recovery.evidence_rows(result):
+        source = row.pop("source", None)
+        if isinstance(source, Mapping) and "flagged_item_id" in source:
+            row["source"] = {"flagged_item_id": source["flagged_item_id"]}
+        fields = row.get("fields")
         if isinstance(fields, dict):
-            context["fields"] = {
+            row["fields"] = analysis_summary.preview_fields({
                 key: field_value
                 for key, field_value in fields.items()
                 if str(key) in _DETECTRAPTOR_RECOVERY_FIELD_ALLOWLIST
-            }
+            }, limit=320)
     return result
 
 
@@ -1252,6 +1317,7 @@ def _compact_detectraptor_recovery(value: Mapping[str, Any]) -> dict[str, Any]:
         for key in (
             "schema_version",
             "contract_sha256",
+            "chunk_generation",
             "created_at",
             "updated_at",
         )
@@ -1295,10 +1361,18 @@ def _compact_detectraptor_recovery(value: Mapping[str, Any]) -> dict[str, Any]:
                 "stage",
                 "attempt",
                 "discovered_row_count",
+                "discovery_content_sha256",
                 "acquired_row_count",
                 "model_row_count",
                 "group_count",
                 "uplift_candidate_count",
+                "reused_chunk_count",
+                "newly_accepted_chunk_count",
+                "uncached_chunk_count",
+                "failed_chunk_count",
+                "source_exhausted",
+                "unread_row_count",
+                "partition_synthesis_key",
                 "mode",
                 "provisional",
                 "started_at",
@@ -1421,7 +1495,13 @@ def _deduplicate_runs(values: Iterable[Any]) -> list[dict[str, Any]]:
         observation_count = int(existing.get("observation_count") or 1) + int(
             record.get("observation_count") or 1
         )
+        # An identical server cutoff can represent a new physical attempt.
+        # Keep only the latest outcome and aggregate observation metadata.
+        ordered_ids.remove(run_id)
+        ordered_ids.append(run_id)
+        existing.clear()
         existing.update(record)
+        existing["run_id"] = run_id
         existing["first_started_at"] = first_started
         existing["last_completed_at"] = str(record.get("completed_at") or "")
         existing["observation_count"] = observation_count
@@ -1532,6 +1612,12 @@ def _verify_completed_hunt_publication(
             "Post-cleanup hunt publication verification found invalid state."
         )
 
+    _verify_hunt_publication_state(state, result, debug_validation=debug_validation)
+
+
+def _verify_hunt_publication_state(
+    state: Mapping[str, Any], result: Mapping[str, Any], *, debug_validation: bool,
+) -> None:
     failures: list[str] = []
     if int(state.get("schema_version") or 0) != flow_analysis.SCHEMA_VERSION:
         failures.append("schema")
@@ -1551,6 +1637,7 @@ def _verify_completed_hunt_publication(
         failures.append("checkpoint_method")
 
     run_id = str(result.get("run_id") or "")
+    processing_status = str(result.get("processing_status") or result.get("synthesis_status") or "")
     matching_run = next(
         (
             dict(item)
@@ -1574,10 +1661,10 @@ def _verify_completed_hunt_publication(
                 result.get(result_key) or 0
             ):
                 failures.append(state_key)
-        if str(matching_run.get("status") or "") != str(
-            result.get("synthesis_status") or ""
-        ):
+        if str(matching_run.get("status") or "") != processing_status:
             failures.append("run_status")
+        if matching_run.get("synthesis_status") != result.get("synthesis_status"):
+            failures.append("synthesis_status")
 
     coverage = dict(state.get("coverage") or {})
     expected_coverage = {
@@ -1597,8 +1684,7 @@ def _verify_completed_hunt_publication(
             or str(debug_reference.get("path") or "") != str(debug_path)
             or str(debug_reference.get("run_id") or "") != run_id
             or not bool(debug_reference.get("current_run"))
-            or str(debug_reference.get("status") or "")
-            != str(result.get("synthesis_status") or "")
+            or str(debug_reference.get("status") or "") != processing_status
         ):
             failures.append("validation_debug_reference")
         elif str(debug_reference.get("sha256") or "") != sha256_file(
@@ -1927,8 +2013,8 @@ def _record_hunt_failed_chunks(
     manifests: Mapping[str, Mapping[str, Any]],
     budget: Mapping[str, int],
     rerun: str = (
-        "Rerun the same hunt analysis command; hunt analysis has no "
-        "chunk-level resume and reviews every chunk again."
+        "Rerun the same hunt analysis command. It revalidates compatible accepted "
+        "chunks against the current source and reviews outstanding work."
     ),
 ) -> None:
     """Record failed and repaired hunt chunks value-free; resolve accepted ones."""
@@ -1938,7 +2024,7 @@ def _record_hunt_failed_chunks(
         if str(outcome.get("status") or "") == "accepted"
         and str(outcome.get("chunk_id") or "") not in failed
     }
-    repaired = {key: outcome for key, outcome in accepted.items() if outcome.get("repair")}
+    repaired = {key: outcome for key, outcome in accepted.items() if outcome.get("repair") and not outcome.get("reused")}
     ledger = recovery.FailedChunkLedger(
         path, {"kind": "hunt", "hunt_id": hunt_id, "org_id": org_id},
     )
@@ -1957,7 +2043,7 @@ def _record_hunt_failed_chunks(
             evidence=outcome.get("evidence"),
         )
     for chunk_id in sorted(accepted):
-        ledger.resolve(chunk_id, repair=dict(repaired.get(chunk_id) or {}).get("repair"))
+        ledger.resolve(chunk_id, repair=accepted[chunk_id].get("repair"))
 
 
 def _failed_closed_error(path: Path, chunk_ids: Iterable[str]) -> RuntimeError:
@@ -2153,25 +2239,48 @@ def analysis_id_for(
     profile_hash: str,
     policy_limits: Mapping[str, Any],
     spec: ResolvedAgentExecution,
+    assessment_limits: Mapping[str, Any] | None = None,
     task_mode: str = "targeted_hunt",
     response_depth: str = "standard",
     time_scope: analysis_time_scope.TimeScope | None = None,
     runtime_scope: Mapping[str, Any] | None = None,
 ) -> str:
+    if triage_mode.enabled():
+        if assessment_limits is None:
+            assessment_limits = (
+                spec.route_set.analysis_limits.for_route(
+                    analysis_limits.stage_routing("assessment")["route"]
+                ).as_dict()
+                if spec.route_set is not None else policy_limits
+            )
+        # Partition recovery and update checkpoints contain assessed candidates.
+        agent = {
+            "triage": stage_execution_identity(spec, "triage", triage.TRIAGE_CONTRACT),
+            "assessment": stage_execution_identity(
+                spec, "assessment", triage_assessment.ASSESSMENT_CONTRACT
+            ),
+            "assessment_limits": dict(assessment_limits),
+            "flagged_item_schema": flagged_items.SCHEMA_VERSION,
+            "triage_projection": collection_analysis.TRIAGE_PROJECTION_VERSION,
+        }
+    else:
+        agent = stage_execution_identity(spec, "chunk", collection_analysis.CONTEXT_WORKER_PROTOCOL)
     return flow_analysis.analysis_identity(
         scope_type=scope_type,
         question=question,
         profile_hash=profile_hash,
         runtime_policy={
             "limits": dict(policy_limits),
-            "agent": analyst_execution_identity(spec),
+            "agent": agent,
             "logical_segment_rows": flow_analysis.DEFAULT_SEGMENT_ROWS,
             "time_scope": (time_scope or analysis_time_scope.TimeScope("all")).canonical(),
             "runtime_scope": dict(runtime_scope or {}),
             "task_mode": task_mode,
             "response_depth": response_depth,
         },
-        output_contract=OUTPUT_CONTRACT,
+        output_contract=(
+            collection_analysis.CONTEXT_WORKER_PROTOCOL if spec.route_set is not None else OUTPUT_CONTRACT
+        ),
     )
 
 
@@ -2185,8 +2294,14 @@ def _project_segment(
     profile = _profile_for_artifact(segment.source.artifact, profiles)
     preferred = artifact_profiles.analysis_fields(profile)
     field_sources = collection_analysis.profile_field_sources(profile)
+    review_rows = segment.rows
+    if segment.native_rows is not None and triage_mode.enabled():
+        review = (profile or {}).get("review") or {}
+        review_rows = collection_analysis.triage_projection_rows(
+            segment.rows, preferred, review.get("live_vql_select") or [],
+        )
     projected, fields = collection_analysis.project_rows(
-        segment.rows,
+        review_rows,
         source_alias=str(source_reference["alias"]),
         artifact=segment.source.artifact,
         component=segment.source.source or segment.source.artifact,
@@ -2195,9 +2310,17 @@ def _project_segment(
         field_sources=field_sources,
         row_offset=segment.row_start,
     )
+    internal_fields = {"_AnalysisFlowRowNumber", collection_analysis.SOURCE_ROW_NUMBER_FIELD}
+    fields = [field for field in fields if field not in internal_fields]
     for index, row in enumerate(projected):
+        native = segment.native_rows[index] if segment.native_rows is not None else segment.rows[index]
+        for internal_field in internal_fields:
+            row.pop(internal_field, None)
         client_id = str(
-            row.get("_SourceClientId")
+            segment.rows[index].get("_SourceClientId")
+            or native.get("ClientId")
+            or segment.rows[index].get("ClientId")
+            or row.get("_SourceClientId")
             or row.get("_ClientId")
             or row.get("ClientId")
             or row.get("client_id")
@@ -2226,7 +2349,10 @@ def _project_segment(
                 client_id = str(matches[0])
         row["_ClientId"] = client_id
         projected_flow_id = str(
-            row.get("_SourceFlowId")
+            segment.rows[index].get("_SourceFlowId")
+            or native.get("FlowId")
+            or segment.rows[index].get("FlowId")
+            or row.get("_SourceFlowId")
             or row.get("FlowId")
             or row.get("flow_id")
             or row.get("_FlowId")
@@ -2247,7 +2373,7 @@ def _project_segment(
             )
         )
         row["_FlowRowNumber"] = int(
-            row.get("_RowNumber") or segment.row_start + index + 1
+            segment.rows[index].get("_AnalysisFlowRowNumber") or row.get("_RowNumber") or segment.row_start + index + 1
         )
         row["_HuntId"] = segment.source.hunt_id
         identity = dict((client_identities or {}).get(client_id) or {})
@@ -2291,7 +2417,8 @@ def segment_units(
         client_identities,
         flow_ids_by_client,
     )
-    raw_hash = _sha256_json(segment.rows)
+    native_rows = segment.native_rows if segment.native_rows is not None else segment.rows
+    raw_hash = _sha256_json(native_rows)
     segment_revision = flow_analysis.segment_revision(
         segment_id=segment.segment_id,
         row_count=segment.row_count,
@@ -2348,6 +2475,9 @@ def segment_units(
                 "row_count": len(rows),
                 "input_tokens": int(item["input_tokens"]),
                 "rows": rows,
+                # Keep the acquired JSON types through triage. The projected
+                # rows above have already been formatted as CSV cells.
+                **({"native_rows": native_rows[relative_start:relative_end]} if triage_mode.enabled() else {}),
             }
         )
     segment_record = {
@@ -2520,19 +2650,33 @@ def _time_filter_segments(
         numbered = [
             {
                 **dict(row),
-                collection_analysis.SOURCE_ROW_NUMBER_FIELD: segment.row_start + index,
+                collection_analysis.SOURCE_ROW_NUMBER_FIELD: row.get(collection_analysis.SOURCE_ROW_NUMBER_FIELD) or segment.row_start + index,
             }
             for index, row in enumerate(segment.rows, start=1)
         ]
+        selection_rows = segment.native_rows if segment.native_rows is not None else numbered
+        retained = [i for i, row in enumerate(selection_rows) if resolved.includes(row)]
         yield flow_analysis_runtime.AcquiredSegment(
             source=segment.source,
             segment_id=segment.segment_id + "-time-scope",
             row_start=segment.row_start,
             row_end=segment.row_end,
-            rows=resolved.filter_rows(numbered),
+            rows=[numbered[i] for i in retained],
+            native_rows=[segment.native_rows[i] for i in retained] if segment.native_rows is not None else None,
             flow_state=segment.flow_state,
             provisional=segment.provisional,
         )
+
+
+def streaming_objectives() -> dict:
+    return {
+        "analysis_profile": "flow-analysis",
+        "analysis_objectives": [
+            "Answer the exact investigation question from every assigned row.",
+            "Correlate client, flow, artifact, and source-row provenance.",
+            "Return only grounded findings, relevant context, limitations, and bounded follow-up.",
+        ],
+    }
 
 
 def build_runtime_plan(
@@ -2692,29 +2836,30 @@ def build_runtime_plan(
         "artifacts": [],
         "collection_failures": [],
         "evidence_persisted": False,
-        "analysis_profile": "flow-analysis",
-        "analysis_objectives": [
-            "Answer the exact investigation question from every assigned row.",
-            "Correlate client, flow, artifact, and source-row provenance.",
-            "Return only grounded findings, relevant context, limitations, and bounded follow-up.",
-        ],
+        **streaming_objectives(),
         "question": question,
     }
     return plan, chunk_csv, provenance
 
 
 def _add_provenance(result: dict[str, Any], refs: Mapping[str, Mapping[str, Any]]) -> None:
-    for finding in result.get("findings") or []:
-        for evidence in finding.get("evidence") or []:
-            provenance = refs.get(str(evidence.get("ref") or ""))
-            if provenance:
-                evidence["source"] = dict(provenance)
-    for item in result.get("relevant_context") or []:
-        if not isinstance(item, dict):
-            continue
+    def attach(item: dict[str, Any]) -> None:
         provenance = refs.get(str(item.get("ref") or ""))
         if provenance:
+            # Assessment derives a bounded set of host/time values from the
+            # selected native item. The coordinator owns all source locators.
+            validated_source = item.get("source")
+            scope_fields = validated_source.get("native_scope_fields") if isinstance(validated_source, Mapping) else None
             item["source"] = dict(provenance)
+            if scope_fields:
+                item["source"]["native_scope_fields"] = scope_fields
+
+    for finding in result.get("findings") or []:
+        for evidence in finding.get("evidence") or []:
+            attach(evidence)
+    for item in result.get("relevant_context") or []:
+        if isinstance(item, dict):
+            attach(item)
 
 
 def iter_streaming_chunk_work(
@@ -2730,6 +2875,12 @@ def iter_streaming_chunk_work(
     on_chunk: Callable[[Mapping[str, Any]], None] | None = None,
     analysis_guidance: Sequence[str] = (),
     allow_uplift_candidates: bool = False,
+    assessment_limits: Mapping[str, Any] | None = None,
+    partition_scope: Mapping[str, Any] | None = None,
+    client_identities: Mapping[str, Mapping[str, str]] | None = None,
+    server_cutoff: str = "",
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
+    server_identity: str = "",
 ) -> Iterable[dict[str, Any]]:
     """Render one ephemeral prompt only when the worker pool requests work."""
     for ordinal, chunk in enumerate(chunks):
@@ -2748,6 +2899,10 @@ def iter_streaming_chunk_work(
             *(str(value).strip() for value in analysis_guidance if str(value).strip()),
         ]
         plan["allow_uplift_candidates"] = bool(allow_uplift_candidates)
+        split = triage_mode.enabled()
+        if split:
+            plan["triage_objectives"] = list(analysis_guidance)
+            plan.pop("allow_uplift_candidates", None)
         public_chunk = dict(plan["chunks"][0])
         artifact_task = dict(plan["artifact_tasks"][0])
         csv_evidence = chunk_csv[0]
@@ -2793,7 +2948,6 @@ def iter_streaming_chunk_work(
                     "stage": "chunk",
                     "chunk_id": chunk_id,
                     "attempt": 1,
-                    "analysis_routing": analysis_limits.stage_routing("chunk"),
                 },
             ),
             "source_rows": source_rows,
@@ -2803,6 +2957,34 @@ def iter_streaming_chunk_work(
             "correction_attempts": dict(plan.get("analysis_limits") or {}).get(
                 "validation_correction_attempts", analysis_limits.DEFAULT_VALIDATION_CORRECTION_ATTEMPTS),
         }
+        if split:
+            for ref, locator in work["provenance"].items():
+                # An aggregate source uses its hunt ID in the logical source
+                # key. Only an actual contributing flow can identify a row.
+                if scope_type == "hunt" and locator["flow_id"] == scope_id:
+                    locator["flow_id"] = ""
+                    source_rows[ref]["_FlowId"] = ""
+                # The returned event may describe a different endpoint.
+                if client_identities is not None:
+                    identity = client_identities.get(locator.get("client_id")) or {}
+                    for key in ("hostname", "fqdn"):
+                        locator[key] = identity.get(key) or ""
+            work["native_rows"] = {
+                row["_SourceRef"]: native
+                for unit in chunk["units"]
+                for row, native in zip(unit["rows"], unit["native_rows"], strict=True)
+            }
+            work["partition_scope"] = dict(partition_scope or {})
+            work["profiles"] = profiles
+            if shadow_capture.enabled():
+                work["shadow_source"] = {
+                    "scope_type": scope_type, "hunt_id": scope_id, "analysis_id": analysis_id,
+                    "org_id": next(iter(work["provenance"].values()))["org_id"],
+                    "server_cutoff": server_cutoff, **work["partition_scope"],
+                    **({"server_identity": server_identity} if server_identity else {}),
+                }
+            work["assessment_plan"] = {**plan, "analysis_limits": dict(assessment_limits or limits)}
+            work["chunk"] = public_chunk
         del csv_evidence
         del source_rows
         del provenance
@@ -2854,12 +3036,47 @@ def _repaired_chunk_line(artifact: str, manifest: Mapping[str, Any], repair: Any
     })
 
 
+def _validate_streaming_decision(
+    work: Mapping[str, Any], text: str, *, allow_legacy_priority: bool = False,
+) -> dict[str, Any]:
+    chunk = work["chunk"]
+    return collection_analysis.validate_context_worker_result(
+        text,
+        artifact=str(chunk["artifact"]),
+        chunk_index=int(chunk["task_chunk_index"]),
+        chunk_count=int(chunk["task_chunk_count"]),
+        row_start=int(chunk["row_start"]),
+        row_end=int(chunk["row_end"]),
+        expected_row_count=int(chunk["row_count"]),
+        source_rows=work["source_rows"],
+        allow_uplift_candidates=bool(work.get("allow_uplift_candidates")),
+        allow_legacy_priority=allow_legacy_priority,
+    )
+
+
+def _streaming_artifact_result(
+    work: Mapping[str, Any], worker: dict[str, Any], repair: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    result = collection_analysis_runtime._direct_artifact_result(
+        task=dict(work["artifact_task"]), worker=worker,
+    )
+    result["question"] = str(work["question"]).strip()
+    _add_provenance(result, work["provenance"])
+    if repair:
+        result["limitations"].append(_repaired_chunk_line(
+            str(work["chunk"]["artifact"]), dict(work["manifest"]), repair,
+        ))
+    return result
+
+
 async def _execute_streaming_chunk_work_async(
     work: Mapping[str, Any],
     *,
     runner: AgentRunner,
+    checkpoint_decision: bool = False,
     workdir: Path,
     runtime_dir: Path,
+    runtime_limits: AgentRuntimeLimits | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute, validate and optionally retry one isolated streaming chunk."""
@@ -2935,40 +3152,16 @@ async def _execute_streaming_chunk_work_async(
             failure_type = f"agent_{str(run.status or 'failed')}"
             final_diagnostics = []
             if run.status == "succeeded":
-                text: str | None = run.output
                 if repairing:
                     repair_reply = chunk_repair.parse_repair_response(
                         run.output,
-                        defect_codes=[str(item.get("code") or "") for item in correction_defects],
-                        source_refs=set(source_rows),
-                        previous_line_count=len(
-                            str(review_history[-1]["run"].get("output") or "").splitlines()
-                        ),
+                        defects=correction_defects,
+                        source_refs=source_rows,
+                        previous_output=review_history[-1]["run"].get("output"),
                     )
-                    text = repair_reply.body
                 try:
-                    if text is None:
-                        raise collection_analysis.WorkerResultError(
-                            "repair response has no REPAIRED body",
-                            diagnostics=[{
-                                "code": "repair_unrepairable"
-                                if repair_reply is not None and repair_reply.unrepairable
-                                else "repair_missing_body"
-                            }],
-                        )
-                    normalized = collection_analysis.validate_context_worker_result(
-                        text,
-                        artifact=str(chunk["artifact"]),
-                        chunk_index=int(chunk["task_chunk_index"]),
-                        chunk_count=int(chunk["task_chunk_count"]),
-                        row_start=int(chunk["row_start"]),
-                        row_end=int(chunk["row_end"]),
-                        expected_row_count=int(chunk["row_count"]),
-                        source_rows=source_rows,
-                        allow_uplift_candidates=bool(
-                            work.get("allow_uplift_candidates")
-                        ),
-                    )
+                    text = chunk_repair.validation_body(run.output, repair_reply)
+                    normalized = _validate_streaming_decision(work, text)
                 except (ValueError, collection_analysis.WorkerResultError) as exc:
                     final_error = str(exc)
                     failure_type = "validation_failed"
@@ -2980,12 +3173,6 @@ async def _execute_streaming_chunk_work_async(
                         "accepted" if normalized is not None else "rejected",
                     )
             if normalized is not None:
-                artifact_result = collection_analysis_runtime._direct_artifact_result(
-                    task=dict(work["artifact_task"]),
-                    worker=normalized,
-                )
-                artifact_result["question"] = str(work["question"]).strip()
-                _add_provenance(artifact_result, dict(work["provenance"]))
                 repair = (
                     chunk_repair.summary(
                         repair_reply, outcome="repaired", attempt=attempt,
@@ -2995,11 +3182,7 @@ async def _execute_streaming_chunk_work_async(
                     if repairing
                     else None
                 )
-                if repair is not None:
-                    artifact_result["limitations"] = [
-                        *list(artifact_result.get("limitations") or []),
-                        _repaired_chunk_line(str(chunk["artifact"]), dict(work["manifest"]), repair),
-                    ]
+                artifact_result = _streaming_artifact_result(work, normalized, repair)
                 if progress_callback is not None:
                     progress_callback(
                         {
@@ -3017,6 +3200,8 @@ async def _execute_streaming_chunk_work_async(
                     "result": artifact_result,
                     "attempt_failures": attempt_failures,
                 }
+                if checkpoint_decision:
+                    outcome["checkpoint_worker"] = normalized
                 if repair is not None:
                     review_history.append({
                         "attempt": attempt, "status": "accepted", "repair": True,
@@ -3061,8 +3246,8 @@ async def _execute_streaming_chunk_work_async(
         )
         repair_prompt: str | None = None
         if repair_next:
-            runner_limits = getattr(runner, "limits", None)
-            repair_prompt = chunk_repair.build_repair_prompt(
+            runner_limits = runtime_limits or getattr(runner, "limits", None)
+            repair_prompt, skipped_repair = policy.prepare_prompt(
                 base_task.prompt,
                 defects=final_diagnostics,
                 earlier_defects=correction_defects,
@@ -3073,10 +3258,7 @@ async def _execute_streaming_chunk_work_async(
                     getattr(runner_limits, "token_encoding", None),
                 ),
             )
-            if repair_prompt is None:
-                repair_next, skipped_repair = False, "repair_prompt_too_large"
-            elif not policy.claim():
-                repair_next, skipped_repair = False, "repair_limit_reached"
+            repair_next = repair_prompt is not None
         if final_error.startswith("Agent prompt exceeds maximum input tokens"):
             failure_type = "input_limit"
         attempt_failures.append(
@@ -3187,6 +3369,158 @@ async def _execute_streaming_chunk_work_async(
     return outcome
 
 
+async def _execute_split_hunt_chunk(
+    work: Mapping[str, Any],
+    *,
+    flagged_items_dir: Path,
+    execute: Callable[[AgentRequest], Any],
+    progress_callback: Callable[[dict[str, Any]], None] | None,
+    assessment_spec: ResolvedAgentExecution | None = None,
+    shadow_spec: ResolvedAgentExecution | None = None,
+    stages: split_hunt_recovery.SplitHuntRecovery | None = None,
+) -> dict[str, Any]:
+    """Only a fully assessed chunk can advance the hunt checkpoint."""
+    task = work["task"]
+    chunk = work["chunk"]
+    plan = work["assessment_plan"]
+    source_rows = work["source_rows"]
+    chunk_id = work["manifest"]["chunk_id"]
+    prompts: dict[str, list[str]] = {}
+    failures: list[dict[str, Any]] = []
+    attempts = 1
+
+    async def execute_stage(request: AgentRequest) -> Any:
+        prompts.setdefault(request.task_id, []).append(request.prompt)
+        return await execute(request)
+
+    def stage_progress(event: dict[str, Any]) -> None:
+        nonlocal attempts
+        attempt = int(event.get("attempt") or 1)
+        attempts = max(attempts, attempt)
+        status = event.get("status")
+        if status not in {"failed", "retrying"}:
+            return
+        failure = _compact_chunk_attempt_failure(
+            attempt=attempt, status=status, failure_type=f"{event['phase']}_failed",
+            error=f"{event['phase']} did not pass validation or execution",
+            diagnostics=event.get("diagnostics") or [],
+        )
+        failures.append(failure)
+        if progress_callback is not None:
+            progress_callback({**failure, "phase": "chunk", "chunk_id": chunk_id, "task_id": task.task_id})
+
+    def capture_triage(base_task: AgentRequest, terminal_task: AgentRequest, status: str, response: str | None) -> None:
+        source = {
+            **work["shadow_source"],
+            "route_sha256": shadow_spec.route.identity(), "prompt_sha256": _sha256_bytes(base_task.prompt.encode()),
+        }
+        if status == "accepted":
+            source["accepted_prompt_sha256"] = _sha256_bytes(terminal_task.prompt.encode())
+        if status == "interrupted":
+            source["unavailable_reason"] = status
+            status = "unavailable"
+            rows = ()
+        else:
+            source["row_sources"] = work["provenance"]
+            rows = ({"ref": ref, "evidence": work["native_rows"][ref]} for ref in source_rows)
+        shadow_capture.write_batch(
+            capability=shadow_capture.capability(chunk["artifact"], "hunt"), artifact=chunk["artifact"],
+            profile=shadow_spec.route.execution_profile, source=source, chunk_id=chunk_id,
+            question=work["question"], allow_golden=collection_analysis_runtime.triage_allows_golden(plan, chunk),
+            rows=rows, status=status, response=response,
+        )
+
+    def validate_flags(text: str) -> dict:
+        return collection_analysis_runtime.validate_triage_chunk(
+            text, chunk=chunk, plan=plan, source_rows=source_rows,
+        )
+
+    try:
+        restored = stages.restore_triage(flagged_items_dir, validate_flags) if stages else None
+        if restored is None:
+            accepted, records = await collection_analysis_runtime._validated_pool_async(
+                [task], max_concurrency=1, execute=execute_stage,
+                validate=lambda _request, text: validate_flags(text),
+                correction_attempts=work["correction_attempts"], on_progress=stage_progress,
+                terminal_callback=capture_triage if shadow_spec is not None else None,
+            )
+            triaged = accepted.get(task.task_id)
+            item_ids: dict[str, str] = {}
+            if stages:
+                stages.counts["triage_new" if triaged else "triage_failed"] += 1
+        else:
+            triaged, item_ids = restored
+            stages.counts["triage_reused"] += 1
+            if shadow_spec is not None:
+                capture_triage(task, task, "cached", None)
+        normalized = None
+        if triaged is not None:
+            flags = triaged["flags"]
+            if restored is None:
+                for flag in flags:
+                    ref = flag["ref"]
+                    item_ids[ref] = flagged_items.save_item(
+                        flagged_items_dir, scope=split_hunt_recovery.flag_scope(work, ref),
+                        ref=ref, kind=flag["kind"], notes=flag["notes"],
+                        evidence=work["native_rows"][ref], question=work["question"],
+                    )
+                if stages:
+                    stages.save_triage(item_ids)
+            for ref, item_id in item_ids.items():
+                work["provenance"][ref]["flagged_item_id"] = item_id
+
+            def record_accepted(packet: AgentRequest, result: dict) -> None:
+                if assessment_spec is not None:
+                    escalation_source.record_assessment(flagged_items_dir, item_ids, assessment_spec, packet, result)
+
+            def record_terminal(packet: AgentRequest, record: dict) -> None:
+                if assessment_spec is not None:
+                    escalation_source.record_terminal(flagged_items_dir, item_ids, assessment_spec, packet, record)
+
+            normalized, records = await collection_analysis_runtime.assess_triaged_chunk_async(
+                chunk=chunk, plan=plan, question=work["question"], source_rows=source_rows,
+                native_assessment_rows=work["native_rows"], bound_provenance=work["provenance"],
+                flags=flags, execute=execute_stage,
+                retry_budget=plan["analysis_limits"].get("validation_correction_attempts", 1),
+                on_progress=stage_progress, task_id=task.task_id,
+                assessment_recovery=stages,
+                assessment_accepted=record_accepted,
+                assessment_failed=record_terminal,
+            )
+            if stages:
+                stages.record_assessments(records)
+        outcome = {"chunk_id": chunk_id, "attempts": attempts, "attempt_failures": failures}
+        if stages:
+            outcome["stage_recovery"] = dict(stages.counts)
+            if stages.counts["assessment_uncached"]:
+                outcome["checkpoint_skipped"] = True
+        if normalized is None:
+            failed = next(record for record in records.values() if record["status"] != "accepted")
+            stage = failed["stage"]
+            return {
+                **outcome, "status": "failed", "error": f"{stage} did not complete",
+                "review": recovery.task_diagnostics(failed),
+                "evidence": prompt_debug.capture_failed_chunk(
+                    key=chunk_id, prompts=prompts.get(failed["task_id"], []), record=failed,
+                    source_ids=sorted({row["_SourceId"] for row in source_rows.values() if row.get("_SourceId")}),
+                ),
+            }
+        result = collection_analysis_runtime._direct_artifact_result(task=work["artifact_task"], worker=normalized)
+        result["question"] = work["question"].strip()
+        _add_provenance(result, work["provenance"])
+        if restored is not None and all(record.get("reused") for record in records.values()):
+            outcome.update(attempts=0, reused=True)
+        if progress_callback is not None:
+            progress_callback({"phase": "chunk", "task_id": task.task_id, "chunk_id": chunk_id,
+                               "attempt": outcome["attempts"], "status": "accepted",
+                               "reused": outcome.get("reused", False)})
+        return {**outcome, "status": "accepted", "result": result}
+    finally:
+        if isinstance(work, dict):
+            for key in ("task", "assessment_plan", "source_rows", "native_rows", "provenance"):
+                work.pop(key, None)
+
+
 async def execute_streaming_chunks_async(
     *,
     work_items: Iterable[Mapping[str, Any]],
@@ -3200,7 +3534,10 @@ async def execute_streaming_chunks_async(
     status_callback: Callable[[AnalysisPoolStatus], None] | None = None,
     analysis_queue: DynamicAnalysisQueue[Mapping[str, Any], dict[str, Any]] | None = None,
     shared_execute: Callable[..., Any] | None = None,
+    chunk_checkpoint_dir: Path | None = None,
+    outcome_callback: Callable[[dict[str, Any]], None] | None = None,
     lane_id: str | None = None,
+    pipeline_slots: asyncio.Semaphore | None = None,
 ) -> list[dict[str, Any]]:
     """Consume and validate chunks with bounded async queue backpressure."""
     runtime_limits = AgentRuntimeLimits(
@@ -3212,20 +3549,54 @@ async def execute_streaming_chunks_async(
     )
     runner: AgentRunner | None = None
 
-    async def execute_one(work: Mapping[str, Any]) -> dict[str, Any]:
+    checkpoint = recovery.ChunkStore(chunk_checkpoint_dir) if chunk_checkpoint_dir is not None else None
+
+    async def submit_chunk(work: Mapping[str, Any], save: recovery.SaveDecision | None = None) -> dict[str, Any]:
         nonlocal runner
+        assessment_plan = work.get("assessment_plan")
+        assessment_budget = (
+            collection_analysis_runtime.limits_from_plan(assessment_plan) if assessment_plan is not None else None
+        )
+        request_limits = {analysis_limits.stage_routing("chunk")["route"]: runtime_limits}
+        if assessment_budget is not None:
+            request_limits[analysis_limits.stage_routing("assessment")["route"]] = assessment_budget
         if shared_execute is None and runner is None:
             runner = create_agent_runner(
                 spec,
-                limits=runtime_limits,
+                limits=None if getattr(spec, "route_set", None) else runtime_limits,
+                route_limits=request_limits,
                 persist_runtime_files=False,
+            )
+        if assessment_plan is not None:
+            async def run_request(request: AgentRequest) -> Any:
+                selected_limits = request_limits[request_analysis_route(request)]
+                if shared_execute is None:
+                    value = runner.run(request, workdir=workdir, output_dir=runtime_dir)
+                else:
+                    value = shared_execute(request, limits=selected_limits, progress_callback=None)
+                return await value if inspect.isawaitable(value) else value
+
+            async def schedule_request(request: AgentRequest) -> Any:
+                route = request_analysis_route(request)
+                return await scheduler.submit(
+                    lane_id or work["chunk"]["artifact"], request, execute=run_request,
+                    route=route, weight=token_budget.estimate_tokens(request.prompt, request_limits[route].token_encoding),
+                )
+
+            return await _execute_split_hunt_chunk(
+                work, flagged_items_dir=workdir / "flagged-items",
+                execute=schedule_request, progress_callback=progress_callback,
+                assessment_spec=analysis_limits.execution_for_stage(spec, "assessment"),
+                shadow_spec=analysis_limits.execution_for_stage(spec, "triage") if "shadow_source" in work else None,
+                stages=split_hunt_recovery.SplitHuntRecovery(
+                    checkpoint, work, spec=spec, limits=limits,
+                    exempt_fields=(_DETECTRAPTOR_RECOVERY_FIELD_ALLOWLIST
+                                   if work["chunk"]["artifact"] == flow_analysis_runtime.DETECTRAPTOR_EVTX_ARTIFACT else ()),
+                ) if checkpoint is not None else None,
             )
         active_runner: Any = runner
         if shared_execute is not None:
             class SharedRunner:
-                # Read by the repair prompt's input check.
-                limits = runtime_limits
-
                 async def run(self, task: AgentRequest, **kwargs: Any) -> Any:
                     value = shared_execute(
                         task,
@@ -3235,13 +3606,56 @@ async def execute_streaming_chunks_async(
                     return await value if inspect.isawaitable(value) else value
 
             active_runner = SharedRunner()
-        return await _execute_streaming_chunk_work_async(
+        outcome = await _execute_streaming_chunk_work_async(
             work,
             runner=active_runner,
+            runtime_limits=runtime_limits,
             workdir=workdir,
             runtime_dir=runtime_dir,
             progress_callback=progress_callback,
+            **({"checkpoint_decision": True} if save is not None else {}),
         )
+
+        if save is not None and "checkpoint_worker" in outcome:
+            saved = save(outcome.pop("checkpoint_worker"), repair=outcome.get("repair"))
+            if not saved:
+                outcome["checkpoint_skipped"] = True
+        return outcome
+
+    async def execute_one(work: Mapping[str, Any]) -> dict[str, Any]:
+        if checkpoint is None or work.get("assessment_plan") is not None:
+            return await submit_chunk(work)
+        # The streaming task ID includes the revision of its acquisition segment.
+        # Bind reuse to this chunk so a neighbouring row can change independently.
+        source_digest = _sha256_json([work["source_rows"], work["provenance"]])
+        checkpoint_task = replace(work["task"], task_id=source_digest)
+
+        def reuse(worker: dict) -> dict:
+            repair = checkpoint.repair(checkpoint_task)
+            if progress_callback is not None:
+                progress_callback({
+                    "phase": "chunk", "task_id": work["task"].task_id,
+                    "chunk_id": work["manifest"]["chunk_id"], "attempt": 0,
+                    "status": "accepted", "reused": True,
+                })
+            return {
+                "status": "accepted", "chunk_id": work["manifest"]["chunk_id"],
+                "attempts": 0, "reused": True,
+                "result": _streaming_artifact_result(work, worker, repair),
+                **({"repair": repair} if repair else {}),
+            }
+
+        outcome = recovery.review_chunk(
+            checkpoint, checkpoint_task,
+            lambda saved: _validate_streaming_decision(work, recovery.worker_text(saved), allow_legacy_priority=True),
+            retain=partial(
+                recovery.worker_decision_retainable, source_rows=work["source_rows"], provenance=work["provenance"],
+                exempt_fields=(_DETECTRAPTOR_RECOVERY_FIELD_ALLOWLIST
+                               if work["chunk"]["artifact"] == flow_analysis_runtime.DETECTRAPTOR_EVTX_ARTIFACT else ()),
+            ),
+            reuse=reuse, submit=partial(submit_chunk, work),
+        )
+        return await outcome if inspect.isawaitable(outcome) else outcome
 
     pool_status = AnalysisPoolStatus()
 
@@ -3265,10 +3679,23 @@ async def execute_streaming_chunks_async(
         resolved_lane_id: str,
         work: Mapping[str, Any],
     ) -> asyncio.Future[dict[str, Any]]:
+        if pipeline_slots is not None:
+            # The pipeline holds evidence until assessment completes. Individual requests
+            # take and release their own route credits, including on single-worker profiles.
+            await pipeline_slots.acquire()
+            try:
+                future = asyncio.create_task(execute_and_collect(work))
+            except BaseException:
+                pipeline_slots.release()
+                raise
+            future.add_done_callback(lambda _done: pipeline_slots.release())
+            report_submitted()
+            return future
         future = await scheduler.enqueue(
             resolved_lane_id,
             work,
             execute=execute_and_collect,
+            route=request_analysis_route(work.get("task")),
             weight=max(
                 1,
                 int(
@@ -3283,13 +3710,25 @@ async def execute_streaming_chunks_async(
 
     stop_production = threading.Event()
     owns_scheduler = analysis_queue is None
-    scheduler = analysis_queue or DynamicAnalysisQueue[
-        Mapping[str, Any], dict[str, Any]
-    ](
-        max_concurrency=spec.max_concurrency,
-        prefetch=1,
-        lane_queue_size=1,
-    )
+    scheduler = analysis_queue
+    if triage_mode.enabled():
+        if pipeline_slots is None:
+            pipeline_slots = asyncio.Semaphore(
+                analysis_limits.execution_for_stage(spec, "triage").max_concurrency
+                + analysis_limits.execution_for_stage(spec, "assessment").max_concurrency
+            )
+        if scheduler is None and spec.route_set is not None:
+            scheduler = DynamicAnalysisQueue.for_execution(spec, spec.route_set.analysis_limits)
+    if scheduler is None:
+        chunk_concurrency = analysis_limits.execution_for_stage(spec, "chunk").max_concurrency
+        scheduler = DynamicAnalysisQueue(
+            max_concurrency=chunk_concurrency,
+            max_inflight_weight=(
+                int(limits.get("maximum_evidence_tokens_per_item", runtime_limits.maximum_input_tokens))
+                * chunk_concurrency
+                if spec.route_set is not None else None
+            ),
+        )
 
     async def execute_and_collect(work: Mapping[str, Any]) -> dict[str, Any]:
         report_local_status(
@@ -3299,6 +3738,8 @@ async def execute_streaming_chunks_async(
         failed = False
         try:
             outcome = await execute_one(work)
+            if outcome_callback is not None:
+                outcome_callback(outcome)
             failed = str(outcome.get("status") or "") == "failed"
             if failed:
                 stop_production.set()
@@ -3372,7 +3813,13 @@ async def execute_streaming_chunks_async(
             asyncio.to_thread(produce),
             name=f"analysis-producer:{lane_id or 'artifact'}",
         )
-        exhausted = await asyncio.shield(producer_task)
+        try:
+            exhausted = await asyncio.shield(producer_task)
+        except Exception:
+            # Finish already-admitted requests before the acquisition retry opens
+            # another producer for the same lane. Publish each validated decision.
+            await asyncio.gather(*owned_futures, return_exceptions=True)
+            raise
         if exhausted and owns_scheduler:
             scheduler.mark_sources_exhausted()
         report_local_status(source_exhausted=exhausted)
@@ -3416,7 +3863,13 @@ def cumulative_hunt_result(state: Mapping[str, Any]) -> dict[str, Any]:
 
 def compact_hunt_result(state: Mapping[str, Any]) -> dict[str, Any]:
     result = cumulative_hunt_result(state)
-    return analysis_summary.compact_result(result) if result else {}
+    compact = analysis_summary.compact_result(result) if result else {}
+    if compact.get("assessment_contract"):
+        for field in ("uplift_candidates", "assessment_dismissals"):
+            if field in compact:
+                compact[field + "_count"] = len(compact[field])
+                compact[field] = compact[field][:current_policy().context_items]
+    return compact
 
 
 def _timestamp_seconds(value: Any) -> float | None:
@@ -3542,6 +3995,9 @@ async def _synthesize_transient_results(
     ]
     | None = None,
     synthesis_mode: str = "full",
+    force_hunt_synthesis: bool = False,
+    verify_hunt_synthesis: bool = False,
+    split_assessment: bool = False,
 ) -> dict[str, Any]:
     synthesis_policy.mode(synthesis_mode)
     if synthesis_mode == "none":
@@ -3549,7 +4005,12 @@ async def _synthesize_transient_results(
         return {"status": result["status"], "host_result": result, "tasks": []}
     plan = {
         "scope_type": "hunt",
+        **({"analysis_contract": triage_mode.P2} if split_assessment else {}),
+        **({"force_hunt_synthesis": True} if force_hunt_synthesis else {}),
+        **({"recover_hunt": True} if verify_hunt_synthesis else {}),
         "scope_id": scope_id,
+        "packet_directory": workdir,
+        "packet_execution": stage_execution_identity(spec, "hunt-synthesis", synthesis_policy.VERSION),
         "analysis_limits": dict(limits),
         "artifact_tasks": [
             {
@@ -3567,7 +4028,8 @@ async def _synthesize_transient_results(
     if shared_execute is None:
         runner = create_agent_runner(
             spec,
-            limits=runtime_limits,
+            limits=None if getattr(spec, "route_set", None) else runtime_limits,
+            route_limits={analysis_limits.stage_routing("hunt-synthesis")["route"]: runtime_limits},
             persist_runtime_files=False,
         )
 
@@ -3612,6 +4074,8 @@ def _prune_checkpoint_source_aliases(
     for item in [
         *list(result.get("findings") or []),
         *list(result.get("relevant_context") or []),
+        *list(result.get("uplift_candidates") or []),
+        *list(result.get("assessment_dismissals") or []),
         *list(dict(state.get("checkpoint", {}).get("accepted_result") or {}).get("findings") or []),
         *list(dict(state.get("checkpoint", {}).get("accepted_result") or {}).get("relevant_context") or []),
     ]:
@@ -3828,6 +4292,32 @@ def _detectraptor_context_source(
     }
 
 
+def _capture_reused_hunt_triage(
+    *, spec: ResolvedAgentExecution, artifact: str, question: str, org_id: str, hunt_id: str,
+    analysis_id: str, cutoff: str, server_identity: str, reason: str, scope: Mapping[str, Any],
+) -> None:
+    """A reused scope has no new T1 response or reviewable native batch."""
+    route = analysis_limits.execution_for_stage(spec, "triage").route
+    shadow_capture.write_batch(
+        capability=shadow_capture.capability(artifact, "hunt"), artifact=artifact,
+        profile=route.execution_profile, chunk_id=reason, question=question, rows=[],
+        status="unavailable", source={
+            "scope_type": "hunt", "org_id": org_id, "hunt_id": hunt_id, "analysis_id": analysis_id,
+            "server_cutoff": cutoff, "route_sha256": route.identity(), "unavailable_reason": reason, **scope,
+            **({"server_identity": server_identity} if server_identity else {}),
+        },
+    )
+
+
+def _partition_capture_scope(record: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "partition_id": record["partition_id"], "mode": record.get("mode") or "direct",
+        "source_row_count": record.get("acquired_row_count"), "model_unit_count": record.get("model_row_count"),
+        "initial_query_sha256": (record.get("query_hashes") or {}).get("initial_analysis"),
+        "initial_result_sha256": record.get("initial_result_sha256"),
+    }
+
+
 async def _analyze_detectraptor_partition(
     api: Any,
     *,
@@ -3838,6 +4328,7 @@ async def _analyze_detectraptor_partition(
     partition: flow_analysis_runtime.DetectionPartition,
     stack_record: dict[str, Any],
     recovery_record: dict[str, Any],
+    chunk_checkpoint_dir: Path,
     projection: Sequence[str] | None,
     time_predicate: str,
     time_environment: Mapping[str, str],
@@ -3860,9 +4351,20 @@ async def _analyze_detectraptor_partition(
     query_timeout_seconds: int,
     persist_record: Callable[[str], None],
     progress: Callable[..., None],
+    provider_progress: Callable[[dict[str, Any]], None] | None = None,
+    synthesis_limits: Mapping[str, Any],
+    assessment_limits: Mapping[str, Any] | None = None,
+    pipeline_slots: asyncio.Semaphore | None = None,
     synthesis_mode: str = "full",
+    partition_synthesis_key: str | None = None,
 ) -> dict[str, Any]:
-    """Analyze and checkpoint one EVTX detection as the replayable unit."""
+    """Reacquire an EVTX partition and revalidate compatible chunk decisions."""
+    def report_provider_throttle(event: dict[str, Any]) -> None:
+        if provider_progress is not None and event.get("phase") == "provider" and (
+            "provider_cooldown_seconds" in event or event.get("error_classification") == "rate_limit"
+        ):
+            provider_progress(event)
+
     partition_started = time.monotonic()
     stage_timings: dict[str, float] = {}
     partition_id = partition.partition_id
@@ -4004,6 +4506,13 @@ async def _analyze_detectraptor_partition(
     )
     if reuse_initial:
         acquired_model_rows = int(recovery_record.get("model_row_count") or 0)
+        if acquired_model_rows and assessment_limits is not None and shadow_capture.enabled():
+            _capture_reused_hunt_triage(
+                spec=spec, artifact=flow_analysis_runtime.DETECTRAPTOR_EVTX_ARTIFACT, question=question,
+                org_id=org_id, hunt_id=hunt_id, analysis_id=analysis_id, cutoff=cutoff,
+                server_identity=str(getattr(api, "server_identity", "") or ""),
+                reason="initial_partition_review_reused", scope=_partition_capture_scope(recovery_record),
+            )
         partition_stats = {
             "reviewed_row_count": int(
                 recovery_record.get("acquired_row_count") or 0
@@ -4018,10 +4527,15 @@ async def _analyze_detectraptor_partition(
         else range(1, flow_analysis_runtime.DETECTRAPTOR_TRANSPORT_ATTEMPTS + 1)
     )
     analysis_started = time.monotonic()
+    expected_model_rows = census.group_count if exact_stack and census else partition.row_count
     for attempt in attempt_range:
         attempt_started = time.monotonic()
+        recovery_record.pop("stage_recovery", None)
         recovery_record.update(
             {
+                **analysis_summary.chunk_review_counts(),
+                "source_exhausted": False,
+                "unread_row_count": expected_model_rows,
                 "attempt": attempt,
                 "status": "running",
                 "stage": "initial_analysis",
@@ -4039,6 +4553,7 @@ async def _analyze_detectraptor_partition(
         def on_segment(row_count: int) -> None:
             nonlocal attempt_rows
             attempt_rows += int(row_count)
+            recovery_record["unread_row_count"] = max(0, expected_model_rows - attempt_rows)
             progress(
                 phase="detectraptor_partition_analysis",
                 active_detection=partition.detection,
@@ -4059,6 +4574,10 @@ async def _analyze_detectraptor_partition(
         def on_pool(pool_status: AnalysisPoolStatus) -> None:
             nonlocal attempt_pool_status
             attempt_pool_status = pool_status
+            recovery_record["source_exhausted"] = pool_status.source_exhausted
+
+        def on_outcome(outcome: Mapping[str, Any]) -> None:
+            analysis_summary.count_chunk_outcome(recovery_record, outcome)
 
         attempt_segments = (
             flow_analysis_runtime.iter_detectraptor_evtx_stack_segments(
@@ -4083,6 +4602,7 @@ async def _analyze_detectraptor_partition(
                 cutoff=cutoff,
                 partitions=[partition],
                 projection=projection,
+                native_envelope=assessment_limits is not None,
                 time_predicate=time_predicate,
                 time_environment=time_environment,
                 detection_regex=detection_regex,
@@ -4116,6 +4636,12 @@ async def _analyze_detectraptor_partition(
                 partition.detection
             ),
             allow_uplift_candidates=True,
+            assessment_limits=assessment_limits,
+            partition_scope={"partition_id": partition_id, "detection": partition.detection, "mode": stack_record["mode"]},
+            client_identities=client_identities,
+            server_cutoff=cutoff,
+            profiles=profiles,
+            server_identity=str(getattr(api, "server_identity", "") or ""),
         )
         try:
             outcomes = execute_streaming_chunks_async(
@@ -4125,15 +4651,24 @@ async def _analyze_detectraptor_partition(
                 spec=spec,
                 workdir=workdir,
                 runtime_dir=workdir / ".api-runtime",
-                progress_callback=None,
+                progress_callback=report_provider_throttle if provider_progress is not None else None,
                 active_callback=None,
                 status_callback=on_pool,
                 analysis_queue=analysis_queue,
                 shared_execute=shared_execute,
+                chunk_checkpoint_dir=chunk_checkpoint_dir,
+                outcome_callback=on_outcome,
                 lane_id=f"detectraptor:{partition_id}",
+                pipeline_slots=pipeline_slots,
             )
             if inspect.isawaitable(outcomes):
                 outcomes = await outcomes
+            outcomes = list(outcomes)
+            recovery_record.update({
+                **analysis_summary.chunk_review_counts(outcomes),
+                "source_exhausted": attempt_pool_status.source_exhausted,
+                "unread_row_count": max(0, expected_model_rows - attempt_rows),
+            })
             for raw_outcome in outcomes:
                 outcome = dict(raw_outcome)
                 attempt_outcomes.append(
@@ -4196,21 +4731,29 @@ async def _analyze_detectraptor_partition(
     )
     synthesis_started = time.monotonic()
     initial_synthesis: Mapping[str, Any] | None = (
-        dict(stored_initial) if reuse_initial and isinstance(stored_initial, Mapping) else None
+        copy.deepcopy(dict(stored_initial)) if reuse_initial and isinstance(stored_initial, Mapping) else None
     )
+    if initial_synthesis is not None and assessment_limits is not None:
+        hunt_recovery.restore_flagged_scope(
+            initial_synthesis, directory=workdir / "flagged-items", hunt_id=hunt_id, partition_id=partition_id,
+            source_aliases=source_aliases,
+        )
     if not reuse_initial and len(initial_results) == 1:
         initial_synthesis = copy.deepcopy(initial_results[0])
     elif not reuse_initial:
+        if partition_synthesis_key is not None:
+            recovery_record["partition_synthesis_key"] = partition_synthesis_key
         for model_attempt in (1, 2):
             recovery_record["attempt"] = model_attempt
             persist_record("initial_synthesis")
             synthesis = _synthesize_transient_results(
                 scope_id=f"{hunt_id}:{partition_id}",
+                **({"split_assessment": True} if assessment_limits is not None else {}),
                 synthesis_mode=synthesis_mode,
                 results=initial_results,
                 question=question,
                 spec=spec,
-                limits=limits,
+                limits=synthesis_limits,
                 workdir=workdir,
                 runtime_dir=workdir / ".api-runtime",
                 shared_execute=shared_execute,
@@ -4220,6 +4763,7 @@ async def _analyze_detectraptor_partition(
                             f"detectraptor:{partition_id}:synthesis",
                             task,
                             execute=worker,
+                            route=request_analysis_route(task),
                             weight=max(1, len(str(task.prompt)) // 4),
                         )
                     )
@@ -4233,6 +4777,7 @@ async def _analyze_detectraptor_partition(
                 str(synthesis.get("status") or "")
                 in {"complete", "complete_with_failures"}
                 and isinstance(synthesis.get("host_result"), Mapping)
+                and not hunt_recovery.failed_final_review(synthesis["host_result"])
             ):
                 initial_synthesis = dict(synthesis["host_result"])
                 break
@@ -4246,6 +4791,8 @@ async def _analyze_detectraptor_partition(
         time.monotonic() - synthesis_started, 4
     )
     initial_synthesis = copy.deepcopy(dict(initial_synthesis))
+    if initial_results:
+        initial_synthesis.update(_hunt_assessment_decisions(initial_results))
     # Host synthesis intentionally returns an artifact-neutral object. Restore
     # the partition artifact before this result is reused as a synthesis input.
     initial_synthesis["artifact"] = str(
@@ -4265,18 +4812,14 @@ async def _analyze_detectraptor_partition(
     recovery_record["group_count"] = int(
         partition_stats.get("model_group_count") or acquired_model_rows
     )
+    direct_stats = next(iter(partition_stats.get("partitions") or []), {})
     recovery_record["query_hashes"]["initial_analysis"] = str(
-        partition_stats.get("query_sha256")
-        or next(
-            (
-                item.get("query_sha256")
-                for item in partition_stats.get("partitions") or []
-                if isinstance(item, Mapping)
-            ),
-            "",
-        )
-        or ""
+        partition_stats.get("query_sha256") or direct_stats.get("query_sha256") or ""
     )
+    if "review_query_proof" in direct_stats:
+        recovery_record["review_query_proof"] = direct_stats["review_query_proof"]
+    if "review_query_proof" in recovery_record:
+        stack_record["review_query_proof"] = recovery_record["review_query_proof"]
 
     selected_payloads: dict[str, str] = {}
     selected_metadata: dict[str, dict[str, Any]] = {}
@@ -4465,9 +5008,10 @@ async def _analyze_detectraptor_partition(
     result = _compact_synthesis_result(full_result)
     recovery_record.update(
         {
-            "status": "completed",
-            "stage": "completed",
-            "completed_at": flow_analysis.now_utc(),
+            # The caller publishes context and candidate files before marking
+            # this partition reusable. A crash here must repeat publication.
+            "status": "running",
+            "stage": "publishing",
             "heartbeat_at": flow_analysis.now_utc(),
             "result": result,
             "mode": str(stack_record.get("mode") or "direct"),
@@ -4503,7 +5047,6 @@ async def _analyze_detectraptor_partition(
                 },
             }
         )
-    persist_record("completed")
     return {
         "result": result,
         "transient_result": full_result,
@@ -4540,6 +5083,9 @@ async def _analyze_hunt_flows_locked(
     reported_result_rows: int,
     target_execution_coverage: str | None,
     targeted_client_count: int | None,
+    baseline_client_ids: set[str] | None = None,
+    baseline_captured_at: str = "",
+    server_hunt_stats: Mapping[str, int] | None = None,
     review_scope: str,
     question: str,
     task_mode: str,
@@ -4567,11 +5113,26 @@ async def _analyze_hunt_flows_locked(
     requested_time_scope = time_scope or analysis_time_scope.TimeScope("all")
     analysis_configuration.validate()
     limits = analysis_configuration.as_dict()
+    synthesis_limits = analysis_configuration.for_route(
+        analysis_limits.stage_routing("hunt-synthesis")["route"]
+    ).as_dict()
+    assessment_limits = (
+        analysis_configuration.for_route(analysis_limits.stage_routing("assessment")["route"]).as_dict()
+        if triage_mode.enabled() else None
+    )
     maximum_tokens = analysis_configuration.maximum_evidence_tokens_per_item
     encoding = analysis_configuration.token_encoding
     started_at = flow_analysis.now_utc()
     cutoff = flow_analysis_runtime.query_server_cutoff(api)
-    inventory_rows = flow_analysis_runtime.enumerate_hunt_flows(api, hunt_id)
+    all_flow_rows = flow_analysis_runtime.enumerate_hunt_flows(api, hunt_id, include_unidentified=True)
+    host_execution = hunt_coverage.execution_for_flows(
+        all_flow_rows, baseline_client_ids, observed_at=flow_analysis.now_utc(), baseline_captured_at=baseline_captured_at,
+    )
+    if review_scope == REVIEW_SCOPE_AD_HOC:
+        target_execution_coverage = "not_assessed"
+    elif baseline_client_ids is not None:
+        target_execution_coverage = hunt_coverage.baseline_coverage(host_execution, hunt_state)
+    inventory_rows = [row for row in all_flow_rows if all(flow_analysis.flow_identifiers(row))]
     classified = flow_analysis_runtime.classify_hunt_inventory(inventory_rows)
     if reported_result_rows and not inventory_rows:
         raise RuntimeError(
@@ -4615,7 +5176,11 @@ async def _analyze_hunt_flows_locked(
     }
     server_time_environment = requested_time_scope.environment()
     evtx_artifact = flow_analysis_runtime.DETECTRAPTOR_EVTX_ARTIFACT
-    detectraptor_partition_limit = spec.max_concurrency
+    chunk_concurrency = analysis_limits.execution_for_stage(spec, "chunk").max_concurrency
+    pipeline_slots = (
+        asyncio.Semaphore(chunk_concurrency + analysis_limits.execution_for_stage(spec, "assessment").max_concurrency)
+        if assessment_limits is not None else None
+    )
     detectraptor_query_timeout = (
         flow_analysis_runtime.detectraptor_query_timeout_seconds()
         if evtx_artifact in artifacts
@@ -4653,6 +5218,7 @@ async def _analyze_hunt_flows_locked(
         profile_hash=profile_hash,
         policy_limits=limits,
         spec=spec,
+        assessment_limits=assessment_limits,
         task_mode=task_mode,
         response_depth=response_depth,
         time_scope=requested_time_scope,
@@ -4677,9 +5243,17 @@ async def _analyze_hunt_flows_locked(
         },
     )
     analysis_root = hunt_root / "analysis"
+    flagged_items_dir = analysis_root / "flagged-items"
+    split_metadata = (
+        {"analysis_contract": triage_mode.P2, "flagged_items_dir": str(flagged_items_dir)}
+        if assessment_limits is not None else {}
+    )
     state_path = analysis_root / STATE_FILENAME
     report_path = hunt_root / REPORT_FILENAME
-    archived_state = archive_incompatible_state(
+    synthesis_key = synthesis_policy.hunt_stage_key(
+        spec, limits=synthesis_limits, mode=synthesis_mode, split=assessment_limits is not None,
+    )
+    archived_state = None if update else archive_incompatible_state(
         state_path,
         analysis_id=analysis_id,
     )
@@ -4696,6 +5270,9 @@ async def _analyze_hunt_flows_locked(
         scope_id=hunt_id,
         analysis_id=analysis_id,
     )
+    hunt_replay.check_automatic(state, method=method)
+    hunt_replay.begin_attempt(state)
+    usage_at_start = hunt_replay.usage()
     active_run_id = flow_analysis.run_identifier(
         scope_id=hunt_id,
         analysis_id=analysis_id,
@@ -4713,17 +5290,42 @@ async def _analyze_hunt_flows_locked(
             "--update requires a successful full hunt analysis checkpoint first."
         )
 
+    previous_synthesis = state.get("synthesis") or {}
+    if update and "recovery_analyst" in previous_synthesis:
+        hunt_recovery.validate_committed(state, require_idle=False)
+    demoted_review = update and hunt_recovery.demoted_review(state)
+    prior_verified_review = ("recovery_analyst" in previous_synthesis
+                             or previous_synthesis.get("verification_required") or demoted_review)
+    verified_prior_input = (
+        synthesis_policy.hunt_checkpoint_input(prior_checkpoint)
+        if update and (assessment_limits is not None or synthesis_key is not None or prior_verified_review)
+        else None
+    )
+    if verified_prior_input is not None and assessment_limits is not None:
+        hunt_recovery.restore_flagged_scope(
+            verified_prior_input, directory=flagged_items_dir, hunt_id=hunt_id, source_aliases=state["source_aliases"],
+        )
+
     evtx_partitions: list[flow_analysis_runtime.DetectionPartition] = []
     evtx_stack_state: dict[str, Any] = {}
     evtx_discovery_stats: dict[str, Any] = {}
+    paged_discovery = None
     if evtx_artifact in artifacts:
         try:
+            paged_discovery = evtx_discovery.for_hunt(
+                api, all_flow_rows, reported_rows=reported_result_rows, root=analysis_root,
+                org_id=org_id, hunt_id=hunt_id, cutoff=cutoff,
+                time_predicate=server_time_predicates.get(evtx_artifact, ""),
+                time_environment=server_time_environment, detection_regex=requested_detection_regex,
+                stats=evtx_discovery_stats, timeout=detectraptor_query_timeout,
+            )
+            discovery_started = time.monotonic()
             for discovery_attempt in range(
                 1, flow_analysis_runtime.DETECTRAPTOR_TRANSPORT_ATTEMPTS + 1
             ):
-                discovery_started = time.monotonic()
                 try:
                     evtx_partitions = (
+                        paged_discovery.run(api) if paged_discovery else
                         flow_analysis_runtime.discover_detectraptor_evtx_partitions(
                             api,
                             hunt_id=hunt_id,
@@ -4750,7 +5352,7 @@ async def _analyze_hunt_flows_locked(
                 except Exception as exc:
                     if (
                         not flow_analysis_runtime.is_retryable_read_only_transport_error(
-                            exc, rows_received=0
+                            exc, rows_received=evtx_discovery_stats.get("response_rows", 0)
                         )
                         or discovery_attempt
                         >= flow_analysis_runtime.DETECTRAPTOR_TRANSPORT_ATTEMPTS
@@ -4777,6 +5379,8 @@ async def _analyze_hunt_flows_locked(
                 "server_cutoff": cutoff,
                 "time_scope": requested_time_scope.canonical(),
                 "failure_stage": "detection_discovery",
+                "discovery": evtx_discovery_stats,
+                "attempt_usage": hunt_replay.usage_since(usage_at_start),
                 "failure_reason": str(exc)[:MAX_FAILED_CHUNK_ERROR_CHARS],
                 "acquired_row_count": 0,
                 "source_exhausted": False,
@@ -4867,22 +5471,49 @@ async def _analyze_hunt_flows_locked(
             "partitions": stack_records,
         }
 
+    server_identity = str(getattr(api, "server_identity", "") or "")
+    saved_positions = state.get("inventory", {}).get("source_positions")
+    # A timestamp-only checkpoint cannot establish which source prefixes were
+    # previously accepted. Preserve its original manual update semantics.
+    legacy_update = update and saved_positions is None
+    source_positions = copy.deepcopy(saved_positions) if update else {
+        "version": 1, "complete": True, "org_id": org_id, "hunt_id": hunt_id,
+        "server_identity": server_identity, "selected_artifacts": sorted(selected), "sources": {},
+        "question": question, "synthesis_mode": synthesis_mode,
+    }
+    cursor = str(state.get("inventory", {}).get("last_successful_check_at") or "")
     if update:
-        cursor = str(state.get("inventory", {}).get("last_successful_check_at") or "")
-        exact_sources = _update_sources(
-            inventory_rows,
-            org_id=org_id,
-            hunt_id=hunt_id,
-            selected=selected,
-            cursor=cursor,
-            cutoff=cutoff,
-        )
+        if legacy_update:
+            exact_sources = _update_sources(inventory_rows, org_id=org_id, hunt_id=hunt_id,
+                                           selected=selected, cursor=cursor, cutoff=cutoff)
+        else:
+            exact_sources = hunt_offsets.changed_sources(
+                state, inventory_rows, org_id=org_id, hunt_id=hunt_id,
+                selected=selected, server_identity=server_identity,
+            )
+        if prior_checkpoint.get("row_count") and assessment_limits is not None and shadow_capture.enabled():
+            # The checkpoint retains cumulative decisions, not their original T1 replies.
+            # A source position measures rows acquired before the client-side time filter.
+            prefix_rows: dict[str, int] = {}
+            for position in (saved_positions or {}).get("sources", {}).values():
+                if position["row_count"]:
+                    name = position["artifact"]
+                    prefix_rows[name] = prefix_rows.get(name, 0) + position["row_count"]
+            for name in sorted(prefix_rows or prior_checkpoint.get("artifacts") or artifacts):
+                _capture_reused_hunt_triage(
+                    spec=spec, artifact=name, question=question, org_id=org_id, hunt_id=hunt_id,
+                    analysis_id=analysis_id, cutoff=cutoff, server_identity=server_identity, reason="checkpoint_prefix_reused",
+                    scope={"checkpoint_generation": prior_checkpoint["generation"],
+                           "accepted_fingerprint": prior_checkpoint.get("accepted_fingerprint"),
+                           "source_position_rows": prefix_rows.get(name)},
+                )
         source_groups = flow_analysis_runtime.batched_source_groups(exact_sources)
         acquisition_sources = [group[0] for group in source_groups]
         segments = flow_analysis_runtime.iter_batched_flow_segments(
             api,
             exact_sources,
             projections=live_projections,
+            native_envelope=assessment_limits is not None,
             time_predicates=server_time_predicates,
             time_environment=server_time_environment,
         )
@@ -4913,9 +5544,15 @@ async def _analyze_hunt_flows_locked(
             artifacts=generic_artifacts,
             cutoff=cutoff,
             projections=live_projections,
+            native_envelope=assessment_limits is not None,
             time_predicates=server_time_predicates,
             time_environment=server_time_environment,
         )
+
+    if not legacy_update and evtx_artifact not in artifacts:
+        participating = ({source.source_id: source for source in exact_sources} if update else
+                         hunt_offsets.inventory_sources(inventory_rows, org_id=org_id, hunt_id=hunt_id, selected=selected))
+        segments = hunt_offsets.observe_segments(segments, participating, source_positions, updating=update)
 
     segments = _time_filter_segments(segments, resolved_time_scopes)
     if update:
@@ -4957,6 +5594,9 @@ async def _analyze_hunt_flows_locked(
             "current_run": True,
         }
     status_state = copy.deepcopy(state)
+    if assessment_limits is not None:
+        status_state["flagged_items_dir"] = str(flagged_items_dir)
+    status_state.pop("synthesis_recovery", None)
     status_state["task_mode"] = task_mode
     status_state["response_depth"] = response_depth
     status_state["time_filter"] = copy.deepcopy(time_filter_provenance)
@@ -5033,24 +5673,44 @@ async def _analyze_hunt_flows_locked(
         ),
     }
     evtx_recovery: dict[str, Any] = {}
-    if evtx_artifact in artifacts:
-        api_config = getattr(api, "api_config", "")
-        safe_server_identity = str(getattr(api, "server_identity", "") or "")
-        server_scope = (
-            safe_server_identity
-            if safe_server_identity
-            else flow_analysis.sha256_identity(
-                "detectraptor-conservative-server-scope",
-                {
-                    "api_config": str(api_config or ""),
-                    "org_id": org_id,
-                    "client_type": type(api).__name__,
-                    "unverified_instance": (
-                        "" if api_config else str(id(api))
-                    ),
-                },
-            )
+    api_config = getattr(api, "api_config", "")
+    safe_server_identity = str(getattr(api, "server_identity", "") or "")
+    server_scope = (
+        safe_server_identity
+        if safe_server_identity
+        else flow_analysis.sha256_identity(
+            "detectraptor-conservative-server-scope",
+            {
+                "api_config": str(api_config or ""),
+                "org_id": org_id,
+                "client_type": type(api).__name__,
+                "unverified_instance": (
+                    "" if api_config else str(id(api))
+                ),
+            },
         )
+    )
+    generic_recovery_dir: Path | None = None
+    if any(artifact != evtx_artifact for artifact in artifacts):
+        contract_hash = _sha256_json({
+            "analysis_id": analysis_id, "method": method, "hunt_id": hunt_id,
+            "org_id": org_id, "server_scope": server_scope, "artifacts": sorted(artifacts),
+            "projections": live_projections, "streaming_schema": STREAMING_CHUNK_SCHEMA_VERSION,
+            "update_cursor": cursor if update else "",
+            "prior_checkpoint_generation": prior_checkpoint.get("generation") if update else None,
+            "prior_checkpoint_digest": prior_checkpoint.get("result_sha256") if update else None,
+        })
+        saved = status_state.get("streaming_chunk_recovery") or {}
+        if not isinstance(saved, Mapping) or saved.get("contract_sha256") != contract_hash:
+            saved = {}
+        generation = str(saved.get("generation") or uuid.uuid4().hex)
+        status_state["streaming_chunk_recovery"] = {
+            "contract_sha256": contract_hash, "generation": generation, "method": method,
+        }
+        generic_recovery_dir = analysis_root / "streaming-chunk-recovery" / _sha256_json([
+            contract_hash, generation,
+        ])
+    if evtx_artifact in artifacts:
         query_contract_sha256 = flow_analysis.sha256_identity(
             "detectraptor-query-contract-v1",
             {
@@ -5097,6 +5757,11 @@ async def _analyze_hunt_flows_locked(
                 "created_at": flow_analysis.now_utc(),
                 "partitions": [],
             }
+        # Only an unfinished generation may reuse accepted chunk decisions.
+        evtx_recovery.setdefault("chunk_generation", uuid.uuid4().hex)
+        chunk_generation_dir = analysis_root / "detectraptor-chunk-recovery" / _sha256_json([
+            recovery_contract_sha256, evtx_recovery["chunk_generation"],
+        ])
         prior_by_id = {
             str(item.get("partition_id") or ""): dict(item)
             for item in evtx_recovery.get("partitions") or []
@@ -5105,6 +5770,21 @@ async def _analyze_hunt_flows_locked(
         current_recovery_partitions: list[dict[str, Any]] = []
         for partition in evtx_partitions:
             record = prior_by_id.get(partition.partition_id, {})
+            if paged_discovery is not None:
+                content = paged_discovery.partition_digests[partition.detection]
+                if (record.get("discovery_content_sha256") != content or
+                        (record.get("status") == "completed" and record.get("acquired_row_count") != partition.row_count)):
+                    record = {}
+            # Multi-chunk partitions can already contain a synthesis verdict.
+            # Their transient chunk results are absent from the recovery file.
+            prior_partition = record.get("result") or record.get("initial_result") or {}
+            unversioned_split_review = (
+                assessment_limits is not None and "partition_synthesis_key" not in record
+                and prior_partition.get("format") == "hunt-analysis-v2"
+            )
+            failed_review = hunt_recovery.failed_final_review(prior_partition)
+            if unversioned_split_review or failed_review or record.get("partition_synthesis_key", synthesis_key) != synthesis_key:
+                record = {}
             compatible_completed = (
                 str(record.get("status") or "") == "completed"
                 and isinstance(record.get("result"), Mapping)
@@ -5133,6 +5813,8 @@ async def _analyze_hunt_flows_locked(
                     "discovered_row_count": int(partition.row_count),
                 }
             )
+            if paged_discovery is not None:
+                record["discovery_content_sha256"] = content
             current_recovery_partitions.append(record)
         evtx_recovery["partitions"] = current_recovery_partitions
         evtx_recovery["updated_at"] = flow_analysis.now_utc()
@@ -5165,6 +5847,7 @@ async def _analyze_hunt_flows_locked(
                         "phase": str(active.get("phase") or "running"),
                         "status": str(active.get("status") or "running"),
                         "hunt_id": hunt_id,
+                        "work_unit": "chunks",
                         "acquired": int(active.get("acquired_row_count") or 0),
                         "emitted": int(active.get("emitted_chunk_count") or 0),
                         "accepted": int(active.get("accepted_chunk_count") or 0),
@@ -5182,6 +5865,8 @@ async def _analyze_hunt_flows_locked(
                 < PROGRESS_WRITE_INTERVAL_SECONDS
             ):
                 return
+            if usage_at_start:
+                active["attempt_usage"] = hunt_replay.usage_since(usage_at_start)
             write_state(state_path, status_state)
             last_progress_write = current
 
@@ -5277,7 +5962,7 @@ async def _analyze_hunt_flows_locked(
             return
         with progress_lock:
             if task_status in {"accepted", "failed"}:
-                task_statuses[task_id] = task_status
+                task_statuses[task_id] = "reused" if event.get("reused") else task_status
             if task_status in {"repaired", "retrying", "failed"}:
                 attempt = max(1, int(event.get("attempt") or 1))
                 manifest = dict(emitted_chunks.get(chunk_id) or {})
@@ -5320,8 +6005,9 @@ async def _analyze_hunt_flows_locked(
                 phase="chunk_analysis",
                 force=task_status in {"repaired", "retrying", "failed"},
                 accepted_chunk_count=sum(
-                    value == "accepted" for value in task_statuses.values()
+                    value in {"accepted", "reused"} for value in task_statuses.values()
                 ),
+                reused_chunk_count=sum(value == "reused" for value in task_statuses.values()),
                 failed_chunk_count=sum(
                     value == "failed" for value in task_statuses.values()
                 ),
@@ -5415,18 +6101,24 @@ async def _analyze_hunt_flows_locked(
                     legacy_root / REPORT_FILENAME,
                     report_path.read_text(encoding="utf-8"),
                 )
-    current_partition_ids = {item.partition_id for item in evtx_partitions}
+    # Keep historic files under runs/, but carry forward only output from
+    # accepted partitions whose analysis and source content still match.
+    reusable_partition_ids = {
+        item["partition_id"] for item in evtx_recovery.get("partitions") or []
+        if item.get("status") == "completed" and isinstance(item.get("result"), Mapping)
+    }
     evtx_interesting_context: list[dict[str, Any]] = [
         dict(item)
         for item in existing_context_output.get("groups") or []
-        if isinstance(item, Mapping)
-        and str(item.get("partition_id") or "") in current_partition_ids
+        if existing_context_output.get("analysis_id") == analysis_id and isinstance(item, Mapping)
+        and str(item.get("partition_id") or "") in reusable_partition_ids
     ]
     evtx_uplift_candidates = _read_detectraptor_uplift_csv(
         uplift_output_path,
         analysis_id=analysis_id,
         partition_by_detection={
             item.detection: item.partition_id for item in evtx_partitions
+            if item.partition_id in reusable_partition_ids
         },
     )
 
@@ -5514,8 +6206,8 @@ async def _analyze_hunt_flows_locked(
             "",
             "## DetectRaptor progress",
             "",
-            "| Detection | Status | Stage | Rows | Groups | Reportable | Time |",
-            "|---|---:|---:|---:|---:|---:|---:|",
+            "| Detection | Status | Stage | Rows | Groups | Reportable | Last chunk pass | Time |",
+            "|---|---:|---:|---:|---:|---:|---|---:|",
         ]
         for record in evtx_recovery.get("partitions") or []:
             census = dict(record.get("census") or {})
@@ -5526,6 +6218,7 @@ async def _analyze_hunt_flows_locked(
                 f"{int(record.get('discovered_row_count') or 0)} | "
                 f"{int(census.get('group_count') or record.get('group_count') or 0)} | "
                 f"{len(record.get('selected_source_refs') or [])} | "
+                f"{_evtx_chunk_progress(record)} | "
                 f"{float(dict(record.get('timings') or {}).get('total_seconds') or 0):.2f}s |"
             )
         progress_lines.extend(
@@ -5589,15 +6282,21 @@ async def _analyze_hunt_flows_locked(
         reused_partition_count = 0
         reanalyzed_partition_count = 0
         reconnect_lock = asyncio.Lock()
-        partition_semaphore = asyncio.Semaphore(
-            max(1, min(detectraptor_partition_limit, len(evtx_partitions) or 1))
+        partition_limit = max(
+            1, min(chunk_concurrency, len(evtx_partitions) or 1, getattr(api, "bulk_readers", None) or chunk_concurrency)
         )
+        partition_semaphore = asyncio.Semaphore(partition_limit)
 
         def recovered_partition_result(
             partition: flow_analysis_runtime.DetectionPartition,
             recovery_record: Mapping[str, Any],
         ) -> dict[str, Any]:
             transient_result = copy.deepcopy(dict(recovery_record["result"]))
+            if assessment_limits is not None:
+                hunt_recovery.restore_flagged_scope(
+                    transient_result, directory=flagged_items_dir, hunt_id=hunt_id, partition_id=partition.partition_id,
+                    source_aliases=working_state["source_aliases"],
+                )
             # Schema-4 recovery written before artifact normalization remains
             # safely resumable without forcing an expensive partition replay.
             transient_result["artifact"] = str(
@@ -5682,7 +6381,8 @@ async def _analyze_hunt_flows_locked(
                             "active_partition_count": len(active_partitions),
                             "active_partitions": copy.deepcopy(active_partitions),
                             "peak_active_partition_count": peak_active_partition_count,
-                            "analysis_concurrency_limit": detectraptor_partition_limit,
+                            "analysis_concurrency_limit": chunk_concurrency,
+                            "partition_concurrency_limit": partition_limit,
                             "detectraptor_query_timeout_seconds": (
                                 detectraptor_query_timeout
                             ),
@@ -5722,7 +6422,9 @@ async def _analyze_hunt_flows_locked(
                         partition=partition,
                         stack_record=stack_record,
                         synthesis_mode=synthesis_mode,
+                        partition_synthesis_key=synthesis_key,
                         recovery_record=recovery_record,
+                        chunk_checkpoint_dir=chunk_generation_dir / _sha256_json(partition_id),
                         projection=live_projections.get(evtx_artifact),
                         time_predicate=server_time_predicates.get(evtx_artifact, ""),
                         time_environment=server_time_environment,
@@ -5735,6 +6437,9 @@ async def _analyze_hunt_flows_locked(
                         analysis_id=analysis_id,
                         question=question,
                         limits=limits,
+                        synthesis_limits=synthesis_limits,
+                        assessment_limits=assessment_limits,
+                        pipeline_slots=pipeline_slots,
                         maximum_tokens=maximum_tokens,
                         encoding_name=encoding,
                         spec=spec,
@@ -5745,7 +6450,13 @@ async def _analyze_hunt_flows_locked(
                         query_timeout_seconds=detectraptor_query_timeout,
                         persist_record=persist_detection_record,
                         progress=partition_progress,
+                        provider_progress=progress_callback,
                     )
+                    with progress_lock:
+                        publish_partition_payloads(partition_id, partition_result)
+                        recovery_record.update(status="completed", completed_at=flow_analysis.now_utc())
+                        persist_detection_record("completed")
+                        active_partitions.pop(partition_id, None)
                 except Exception as exc:
                     completed_at = flow_analysis.now_utc()
                     recovery_record.update(
@@ -5768,9 +6479,6 @@ async def _analyze_hunt_flows_locked(
                         write_state(state_path, status_state)
                         _persist_detectraptor_outputs_unlocked(run_status="failed")
                     raise
-                with progress_lock:
-                    active_partitions.pop(partition_id, None)
-                publish_partition_payloads(partition_id, partition_result)
                 return partition_result
 
         pending: list[
@@ -5784,7 +6492,16 @@ async def _analyze_hunt_flows_locked(
                 and isinstance(recovery_record.get("result"), Mapping)
             ):
                 reused_partition_count += 1
+                if (assessment_limits is not None and shadow_capture.enabled()
+                        and recovery_record.get("model_row_count") != 0 and recovery_record.get("acquired_row_count")):
+                    _capture_reused_hunt_triage(
+                        spec=spec, artifact=evtx_artifact, question=question, org_id=org_id, hunt_id=hunt_id,
+                        analysis_id=analysis_id, cutoff=cutoff, server_identity=server_identity, reason="completed_partition_reused",
+                        scope=_partition_capture_scope(recovery_record),
+                    )
                 census = dict(recovery_record.get("census") or {})
+                if "review_query_proof" in recovery_record:
+                    stack_record["review_query_proof"] = recovery_record["review_query_proof"]
                 stack_record.update(
                     {
                         "mode": str(recovery_record.get("mode") or "direct"),
@@ -5828,7 +6545,8 @@ async def _analyze_hunt_flows_locked(
                 )
 
         evtx_stack_state["operations"] = {
-            "analysis_concurrency_limit": detectraptor_partition_limit,
+            "analysis_concurrency_limit": chunk_concurrency,
+            "partition_concurrency_limit": partition_limit,
             "query_timeout_seconds": detectraptor_query_timeout,
             "retry_backoff_seconds": list(
                 flow_analysis_runtime.DETECTRAPTOR_TRANSPORT_BACKOFF_SECONDS
@@ -5846,6 +6564,13 @@ async def _analyze_hunt_flows_locked(
         )
         failures: list[tuple[flow_analysis_runtime.DetectionPartition, BaseException]] = []
         for (partition, _task), value in zip(pending, pending_values):
+            record = recovery_by_id[partition.partition_id]
+            stack_by_id[partition.partition_id].update({
+                key: record[key] for key in (
+                    "reused_chunk_count", "newly_accepted_chunk_count", "failed_chunk_count",
+                    "unread_row_count", "uncached_chunk_count", "source_exhausted", "stage_recovery",
+                ) if key in record
+            })
             if isinstance(value, BaseException):
                 failures.append((partition, value))
             else:
@@ -5873,7 +6598,7 @@ async def _analyze_hunt_flows_locked(
             repaired_partition_chunks = sorted(
                 str(item.get("chunk_id") or "")
                 for item in partition_outcomes
-                if str(item.get("status") or "") == "accepted" and item.get("repair")
+                if str(item.get("status") or "") == "accepted" and item.get("repair") and not item.get("reused")
             )
             chunk_failures = [item for item in failures if isinstance(item[1], DetectRaptorChunkError)]
             other_failures = [item for item in failures if not isinstance(item[1], DetectRaptorChunkError)]
@@ -5900,18 +6625,31 @@ async def _analyze_hunt_flows_locked(
                         "provider_max_retries": spec.max_retries,
                     },
                     rerun=(
-                        "Rerun the same hunt analysis command; it reviews failed "
-                        "DetectRaptor partitions again and reuses completed ones."
+                        "Rerun the same hunt analysis command. It reacquires unfinished partitions, "
+                        "revalidates accepted chunks against current inputs and reuses completed ones."
                     ),
                 )
             completed_at = flow_analysis.now_utc()
             active = status_state.setdefault("active_analysis", {})
+            chunk_counts = {
+                "time_scope": requested_time_scope.canonical(),
+                "attempt_usage": hunt_replay.usage_since(usage_at_start),
+                "completed_partition_count": sum(
+                    item.get("status") == "completed" for item in recovery_by_id.values()
+                ),
+                "accepted_chunk_count": sum(item.get("status") == "accepted" for item in partition_outcomes),
+                "reused_chunk_count": sum(bool(item.get("reused")) for item in partition_outcomes),
+                "failed_chunk_count": len(failed_partition_chunks),
+                "completed_chunk_count": len(partition_outcomes),
+            }
             active.update(
                 {
                     "status": "failed",
                     "phase": "failed",
                     "completed_at": completed_at,
                     "failure_stage": "detectraptor_partition",
+                    "resumable": True,
+                    **chunk_counts,
                     "failed_partition_id": failed_partition.partition_id,
                     "failed_detection": failed_partition.detection,
                     "partition_id": failed_partition.partition_id,
@@ -5938,6 +6676,8 @@ async def _analyze_hunt_flows_locked(
                         "completed_at": completed_at,
                         "server_cutoff": cutoff,
                         "failure_stage": "detectraptor_partition",
+                        "resumable": True,
+                        **chunk_counts,
                         "active_detection": failed_partition.detection,
                         "partition_id": failed_partition.partition_id,
                         "detection_stage": str(
@@ -6074,7 +6814,8 @@ async def _analyze_hunt_flows_locked(
         evtx_detection_partition_stats.update(
             {
                 "artifact": evtx_artifact,
-                "discovery_query_count": 1,
+                "discovery_query_count": evtx_discovery_stats.get("query_count", discovery_attempt),
+                "discovery": evtx_discovery_stats,
                 "partition_query_count": len(partition_stats),
                 "partition_count": len(partition_stats),
                 "discovered_row_count": sum(
@@ -6101,6 +6842,7 @@ async def _analyze_hunt_flows_locked(
     chunk_outcomes: list[dict[str, Any]] = []
     reviewed_rows = 0
     final_pool_status = AnalysisPoolStatus()
+    pool_reported = False
 
     def segment_acquired(row_count: int) -> None:
         nonlocal reviewed_rows
@@ -6126,12 +6868,13 @@ async def _analyze_hunt_flows_locked(
         persist_progress(
             phase="chunk_analysis",
             active_agent_count=int(active_count),
-            acquisition_paused=int(active_count) >= int(spec.max_concurrency),
+            acquisition_paused=int(active_count) >= chunk_concurrency,
         )
 
     def pool_changed(pool_status: AnalysisPoolStatus) -> None:
-        nonlocal final_pool_status
+        nonlocal final_pool_status, pool_reported
         final_pool_status = pool_status
+        pool_reported = True
         persist_progress(
             phase="chunk_analysis",
             force=(
@@ -6146,7 +6889,7 @@ async def _analyze_hunt_flows_locked(
             abandoned_chunk_count=int(pool_status.abandoned),
             active_agent_count=int(pool_status.active),
             acquisition_paused=(
-                int(pool_status.active) >= int(spec.max_concurrency)
+                int(pool_status.active) >= chunk_concurrency
             ),
             source_exhausted=bool(pool_status.source_exhausted),
             stop_requested=bool(pool_status.stop_requested),
@@ -6174,62 +6917,54 @@ async def _analyze_hunt_flows_locked(
         limits=limits,
         encoding_name=encoding,
         on_chunk=chunk_emitted,
+        assessment_limits=assessment_limits,
+        client_identities=client_identities,
+        server_cutoff=cutoff,
+        profiles=profiles,
+        server_identity=server_identity,
     )
 
-    def persist_acquisition_failure(exc: Exception) -> None:
-        completed_at = flow_analysis.now_utc()
-        persist_progress(
-            phase="failed",
-            status="failed",
-            force=True,
-            completed_at=completed_at,
-            failure_stage="acquisition_or_chunk_planning",
-            failure_reason=str(exc)[:MAX_FAILED_CHUNK_ERROR_CHARS],
-        )
-        failure_state = copy.deepcopy(status_state)
-        failure_state["runs"] = _deduplicate_runs(
-            [
-                *list(failure_state.get("runs") or []),
-                {
-                    "run_id": active_run_id,
-                    "method": method,
-                    "status": "failed",
-                    "time_scope": requested_time_scope.canonical(),
-                    "started_at": started_at,
-                    "completed_at": completed_at,
-                    "server_cutoff": cutoff,
-                    "failure_stage": "acquisition_or_chunk_planning",
-                    "acquired_row_count": reviewed_rows,
-                    "emitted_chunk_count": len(emitted_chunks),
-                    "detectraptor_evtx_detection_partitions": copy.deepcopy(
-                        evtx_detection_partition_stats
-                    ),
-                },
-            ]
-        )
-        write_state(state_path, failure_state)
+    # observe_segments finalizes its source positions only on normal exhaustion.
+    # Closing the generator early can leave a perfectly valid *prior* position.
+    source_exhausted = False
 
+    def observed_work_items():
+        nonlocal source_exhausted
+        yield from work_items
+        source_exhausted = True
+
+    # On producer failure the scheduler drains admitted workers, then raises
+    # without returning a list. Keep their callbacks for that case only.
+    delivered: list[dict[str, Any]] = []
+    stream_error: BaseException | None = None
     try:
         outcomes = execute_streaming_chunks_async(
-            work_items=work_items,
+            work_items=observed_work_items(),
             limits=limits,
             encoding_name=encoding,
             spec=spec,
             workdir=analysis_root,
             runtime_dir=analysis_root / ".api-runtime",
             progress_callback=chunk_progress,
+            pipeline_slots=pipeline_slots,
             active_callback=active_changed,
             status_callback=pool_changed,
             analysis_queue=analysis_queue,
             shared_execute=shared_execute,
+            chunk_checkpoint_dir=generic_recovery_dir,
+            outcome_callback=delivered.append,
         )
         if inspect.isawaitable(outcomes):
             outcomes = await outcomes
-    except Exception as exc:
-        persist_acquisition_failure(exc)
-        raise
+        delivered.clear()
+    except (Exception, asyncio.CancelledError, KeyboardInterrupt) as exc:
+        stream_error = exc
+        outcomes = delivered
     try:
         for outcome in outcomes:
+            chunk_id = str(outcome.get("chunk_id") or "")
+            if chunk_id not in emitted_chunks or chunk_id in accepted_results or chunk_id in failed_outcomes:
+                raise RuntimeError("Duplicate or unexpected streaming chunk outcome.")
             chunk_outcomes.append(
                 {
                     str(key): copy.deepcopy(value)
@@ -6237,58 +6972,32 @@ async def _analyze_hunt_flows_locked(
                     if str(key) != "result"
                 }
             )
-            chunk_id = str(outcome.get("chunk_id") or "")
             if str(outcome.get("status") or "") == "accepted" and isinstance(
                 outcome.get("result"), Mapping
             ):
                 accepted_results[chunk_id] = dict(outcome.pop("result"))
             else:
                 failed_outcomes[chunk_id] = dict(outcome)
-    except Exception as exc:
-        persist_acquisition_failure(exc)
-        raise
+    except (Exception, asyncio.CancelledError, KeyboardInterrupt) as exc:
+        stream_error = exc
 
     persist_progress(phase="reconciling_accounting", force=True)
-    if (
-            not update
-            and not requested_time_scope.bounded
-            and reported_result_rows
-            and reviewed_rows == 0
-            and int(evtx_detection_partition_stats.get("reviewed_row_count") or 0)
-            == 0
-    ):
-        raise RuntimeError(
-            f"Hunt {hunt_id} reports {reported_result_rows} rows, but "
-            "hunt_results() returned zero rows for the selected artifacts."
-        )
+    if pool_reported and not final_pool_status.source_exhausted:
+        source_exhausted = False
+    cancelled = isinstance(stream_error, (asyncio.CancelledError, concurrent.futures.CancelledError, KeyboardInterrupt))
     planned_chunk_count = len(emitted_chunks) + len(evtx_partition_manifests)
     failed_chunk_count = len(failed_outcomes)
     accounted_chunk_ids = set(accepted_results).union(failed_outcomes)
-    if accounted_chunk_ids != set(emitted_chunks):
-        missing = sorted(set(emitted_chunks).difference(accounted_chunk_ids))
-        raise RuntimeError(
-            "Streaming hunt analysis lost authoritative chunk accounting: "
-            f"{', '.join(missing) or 'unexpected outcome'}"
-        )
-    emitted_row_count = sum(
-        int(manifest.get("row_count") or 0) for manifest in emitted_chunks.values()
+    accounted_chunk_rows = sum(
+        int(emitted_chunks[chunk_id].get("row_count") or 0) for chunk_id in accounted_chunk_ids
     )
     accepted_row_count = sum(
         int(emitted_chunks[chunk_id].get("row_count") or 0)
         for chunk_id in accepted_results
     )
-    if not failed_chunk_count and emitted_row_count != reviewed_rows:
-        raise RuntimeError(
-            "Streaming hunt analysis row accounting does not match acquisition "
-            f"({emitted_row_count} emitted != {reviewed_rows} acquired)."
-        )
-    successful_flows = classified[flow_analysis.FLOW_SUCCESSFUL_TERMINAL]
-    completed_clients = {
-        flow_analysis.flow_identifiers(row)[0]
-        for row in successful_flows
-        if flow_analysis.flow_identifiers(row)[0]
-    }
-    denominator = max(0, int(targeted_client_count or 0))
+    denominator = host_execution["target_count"]
+    if denominator is None and targeted_client_count is not None and targeted_client_count >= 0:
+        host_execution["recorded_target_count"] = targeted_client_count
     evtx_source_rows = (
         int(evtx_detection_partition_stats.get("reviewed_row_count") or 0)
         if evtx_artifact in artifacts
@@ -6342,7 +7051,7 @@ async def _analyze_hunt_flows_locked(
                     4,
                 )
     completion_ratio = (
-        min(1.0, len(completed_clients) / denominator) if denominator else None
+        host_execution["completed_count"] / denominator if denominator else None
     )
     completion_warning = (
         f"Only {completion_ratio:.1%} of targeted machines have completed; "
@@ -6367,7 +7076,14 @@ async def _analyze_hunt_flows_locked(
         terminal_chunk_total,
     )
 
+    streaming_counts = {
+        **analysis_summary.chunk_review_counts(chunk_outcomes),
+        "failed_chunk_count": failed_chunk_count,
+        "source_exhausted": source_exhausted,
+    }
     run_record = {
+        **({"streaming_chunk_review": streaming_counts} if generic_recovery_dir is not None else {}),
+        **split_metadata,
         "run_id": active_run_id,
         "method": method,
         "time_scope": requested_time_scope.canonical(),
@@ -6382,8 +7098,13 @@ async def _analyze_hunt_flows_locked(
         "model_input_row_count": reviewed_rows + evtx_model_rows,
         "detectraptor_evtx_source_row_count": evtx_source_rows,
         "detectraptor_evtx_model_row_count": evtx_model_rows,
-        "accounted_row_count": accounted_reviewed_rows,
+        "accounted_row_count": accounted_chunk_rows + evtx_source_rows,
         "reviewed_row_count": accepted_row_count + evtx_model_rows,
+        "source_exhausted": source_exhausted,
+        "stop_requested": final_pool_status.stop_requested or cancelled,
+        "outstanding_chunk_count": len(emitted_chunks) - len(accepted_results),
+        "acquired_unreviewed_row_count": reviewed_rows - accepted_row_count,
+        "unread_row_count": 0 if source_exhausted else None,
         "emitted_chunk_count": planned_chunk_count,
         "planned_chunk_count": planned_chunk_count,
         "submitted_chunk_count": submitted_chunk_total,
@@ -6410,16 +7131,22 @@ async def _analyze_hunt_flows_locked(
     }
     synthesis_inputs: list[Mapping[str, Any]] = []
     if update:
-        synthesis_inputs.append(dict(prior_checkpoint.get("accepted_result") or prior_result))
+        prior_accepted = prior_checkpoint.get("accepted_result") or prior_result
+        synthesis_inputs.append(verified_prior_input if verified_prior_input is not None else dict(prior_accepted))
     synthesis_inputs.extend(evtx_partition_results)
     synthesis_inputs.extend(
         accepted_results[chunk_id] for chunk_id in sorted(accepted_results)
     )
-    accepted_candidates = _compact_synthesis_result(synthesis_policy.preliminary(
-        synthesis_inputs, question=question, scope="hunt",
-        failures=([f"{failed_chunk_count} chunk(s) were not accepted; coverage is incomplete."]
-                  if failed_chunk_count else []),
-    ))
+    unchanged_candidates = verified_prior_input is not None and not planned_chunk_count
+    if unchanged_candidates:
+        accepted_candidates = copy.deepcopy(prior_checkpoint.get("accepted_result") or prior_result)
+    else:
+        accepted_candidates = _compact_synthesis_result(synthesis_policy.preliminary(
+            synthesis_inputs, question=question, scope="hunt",
+            failures=([f"{failed_chunk_count} chunk(s) were not accepted; coverage is incomplete."]
+                      if failed_chunk_count else []),
+        ))
+        accepted_candidates.update(_hunt_assessment_decisions(synthesis_inputs))
     prior_coverage = dict(dict(prior_checkpoint.get("accepted_result") or prior_result or {}).get("coverage") or {}) if update else {}
     accepted_candidates["coverage"].update(
         planned_chunks=int(prior_coverage.get("planned_chunks") or 0) + planned_chunk_count,
@@ -6437,7 +7164,8 @@ async def _analyze_hunt_flows_locked(
         for outcome in [*evtx_partition_outcomes, *chunk_outcomes]
         if str(outcome.get("status") or "") == "accepted" and outcome.get("repair")
     }
-    if failed_chunk_count or repaired_outcomes or failed_chunks_path.is_file():
+    current_repairs = sorted(key for key, item in repaired_outcomes.items() if not item.get("reused"))
+    if failed_chunk_count or current_repairs or failed_chunks_path.is_file():
         # Accepted EVTX partition chunks resolve entries a failed partition left.
         _record_hunt_failed_chunks(
             failed_chunks_path, hunt_id=hunt_id, org_id=org_id,
@@ -6448,26 +7176,102 @@ async def _analyze_hunt_flows_locked(
                 "provider_max_retries": spec.max_retries,
             },
         )
-    if repaired_outcomes:
+    if current_repairs:
         run_record["failed_chunks_file"] = str(failed_chunks_path)
-        run_record["repaired_chunk_ids"] = sorted(repaired_outcomes)[:MAX_FAILED_CHUNK_ATTEMPTS_PER_RUN]
+        run_record["repaired_chunk_ids"] = current_repairs[:MAX_FAILED_CHUNK_ATTEMPTS_PER_RUN]
+
+    # Native totals describe a complete selection. A stopped producer may
+    # have unread rows, an unfinished segment, or admitted work in flight.
+    # Preserve the primary failure before considering any whole-source check.
+    def reconcile_rows() -> None:
+        missing = set(emitted_chunks).difference(accounted_chunk_ids)
+        if missing:
+            raise RuntimeError(
+                "Streaming hunt analysis lost authoritative chunk accounting: "
+                + ", ".join(sorted(missing)[:10])
+            )
+        if accounted_chunk_rows != reviewed_rows:
+            raise RuntimeError(
+                "Streaming hunt analysis row accounting does not match acquisition "
+                f"({accounted_chunk_rows} emitted != {reviewed_rows} acquired)."
+            )
+        if not update and not requested_time_scope.bounded and reported_result_rows and not accounted_reviewed_rows:
+            raise RuntimeError(
+                f"Hunt {hunt_id} reports {reported_result_rows} rows, but "
+                "hunt_results() returned zero rows for the selected artifacts."
+            )
+        if paged_discovery is not None:
+            paged_discovery.verify_inventory(api)
+            run_record["detectraptor_evtx_detection_partitions"]["discovery"] = dict(evtx_discovery_stats)
+        if source_positions and source_positions["complete"] and evtx_artifact not in artifacts:
+            hunt_offsets.check_source_totals(
+                source_positions, inventory_rows, selected=selected, bounded=requested_time_scope.bounded,
+            )
+
     if failed_chunk_count:
-        run_record["status"] = "failed"
         run_record["failed_chunks_file"] = str(failed_chunks_path)
         run_record["failed_chunk_ids"] = sorted(failed_outcomes)[:MAX_FAILED_CHUNK_ATTEMPTS_PER_RUN]
+    failure = stream_error
+    if cancelled:
+        stage, reason = "cancelled", "Hunt analysis was cancelled"
+    elif failed_chunk_count:
+        stage, reason = "chunk_analysis", f"{failed_chunk_count} chunk(s) were not accepted"
+        primary = next((item for item in chunk_attempt_failures if item["status"] == "failed"), None)
+        if primary:
+            reason += f" ({primary['failure_type']} at {primary['chunk_id']})"
+        failure = _failed_closed_error(failed_chunks_path, failed_outcomes)
+    elif stream_error is not None:
+        stage = "acquisition_or_chunk_planning"
+        reason = flow_analysis_runtime.grpc_status_name(stream_error) or type(stream_error).__name__
+    elif not source_exhausted:
+        stage, reason = "acquisition_or_chunk_planning", "Hunt analysis stopped before source exhaustion"
+        failure = RuntimeError(reason)
+    else:
+        try:
+            reconcile_rows()
+        except RuntimeError as exc:
+            stage, reason = "row_accounting", str(exc)[:MAX_FAILED_CHUNK_ERROR_CHARS]
+            failure = exc
+            run_record["unread_row_count"] = None
+
+    if failure is not None:
         completed_at = flow_analysis.now_utc()
+        run_record.update(
+            status="failed", failure_stage=stage, failure_reason=reason,
+            operation_id=operation_log.current_operation_id(), completed_at=completed_at, resumable=True,
+        )
         persist_progress(
             phase="failed",
             status="failed",
             force=True,
             completed_at=completed_at,
-            failure_stage="chunk_analysis",
+            failure_stage=stage,
+            failure_reason=reason,
+            resumable=True,
+            source_exhausted=source_exhausted,
+            stop_requested=run_record["stop_requested"],
+            acquired_row_count=run_record["acquired_row_count"],
+            acquired_unreviewed_row_count=run_record["acquired_unreviewed_row_count"],
+            accepted_chunk_count=accepted_chunk_total,
+            failed_chunk_count=failed_chunk_count,
+            active_agent_count=0,
+            acquisition_paused=False,
+            reviewed_row_count=run_record["reviewed_row_count"],
+            unread_row_count=run_record["unread_row_count"],
+            outstanding_chunk_count=run_record["outstanding_chunk_count"],
+            streaming_chunk_review=streaming_counts,
         )
         failure_state = copy.deepcopy(status_state)
-        failure_state["partial_candidates"] = {
-            "accepted_result": accepted_candidates,
-            "accepted_fingerprint": synthesis_policy.fingerprint(accepted_candidates),
-        }
+        if accepted_chunk_total or failed_chunk_count:
+            accepted_candidates["coverage"]["result_review"] = "incomplete"
+            if not failed_chunk_count:
+                accepted_candidates.update(status="complete_with_failures", analysis_status="complete_with_failures")
+                accepted_candidates.setdefault("limitations", []).append("Incomplete hunt review: " + reason)
+            failure_state["partial_candidates"] = {
+                **({"analysis_contract": triage_mode.P2} if assessment_limits is not None else {}),
+                "accepted_result": accepted_candidates,
+                "accepted_fingerprint": synthesis_policy.fingerprint(accepted_candidates),
+            }
         active_failure = failure_state.get("active_analysis")
         if isinstance(active_failure, dict):
             active_failure.pop("chunk_attempt_failure_count", None)
@@ -6484,7 +7288,7 @@ async def _analyze_hunt_flows_locked(
             [*list(failure_state.get("runs") or []), run_record]
         )
         write_state(state_path, failure_state)
-        raise _failed_closed_error(failed_chunks_path, failed_outcomes)
+        raise failure
 
     persist_progress(
         phase="cumulative_synthesis",
@@ -6500,35 +7304,65 @@ async def _analyze_hunt_flows_locked(
         active_agent_count=0,
         source_exhausted=True,
     )
+    # A no-change update collapses all previous evidence into one compact
+    # input. Preserve whether that input originally needed model synthesis.
+    verify_hunt_synthesis = unchanged_candidates and prior_verified_review
+    model_required = synthesis_mode == "full" and (
+        (verify_hunt_synthesis or synthesis_policy.hunt_model_required(accepted_candidates, previous_synthesis)) if unchanged_candidates
+        else len(synthesis_inputs) > 1
+    )
     synthesis_exception: Exception | None = None
     try:
-        synthesis = _synthesize_transient_results(
-            scope_id=hunt_id,
-            results=synthesis_inputs,
-            synthesis_mode=synthesis_mode,
-            question=question,
-            spec=spec,
-            limits=limits,
-            workdir=analysis_root,
-            runtime_dir=analysis_root / ".api-runtime",
-            task_mode=task_mode,
-            response_depth=response_depth,
-            shared_execute=shared_execute,
-            schedule=(
-                (
-                    lambda task, worker: analysis_queue.enqueue(
-                        "hunt-synthesis",
-                        task,
-                        execute=worker,
-                        weight=max(1, len(str(task.prompt)) // 4),
-                    )
+        if (
+            update and not accounted_reviewed_rows and synthesis_mode == "full"
+            and not demoted_review
+            and previous_synthesis.get("status") == "complete"
+            and previous_synthesis.get("mode") != "none"
+            and not synthesis_policy.preliminary_hunt_result(prior_result)
+            and (
+                not verify_hunt_synthesis or (
+                    hunt_recovery.verified_review(prior_result)
+                    and synthesis_policy.fingerprint(prior_result, ensure_ascii=False) == prior_checkpoint.get("result_sha256")
                 )
-                if analysis_queue is not None
-                else None
-            ),
-        )
-        if inspect.isawaitable(synthesis):
-            synthesis = await synthesis
+            )
+            and (
+                previous_synthesis.get("stage_key") == synthesis_key
+                or (unchanged_candidates and not model_required and previous_synthesis.get("mode") == "full")
+            )
+        ):
+            synthesis = {"status": "complete", "host_result": prior_result, "tasks": []}
+        else:
+            synthesis = _synthesize_transient_results(
+                scope_id=hunt_id,
+                **({"split_assessment": True} if assessment_limits is not None else {}),
+                results=synthesis_inputs,
+                synthesis_mode=synthesis_mode,
+                **({"force_hunt_synthesis": True} if unchanged_candidates and model_required else {}),
+                **({"verify_hunt_synthesis": True} if verify_hunt_synthesis else {}),
+                question=question,
+                spec=spec,
+                limits=synthesis_limits,
+                workdir=analysis_root,
+                runtime_dir=analysis_root / ".api-runtime",
+                task_mode=task_mode,
+                response_depth=response_depth,
+                shared_execute=shared_execute,
+                schedule=(
+                    (
+                        lambda task, worker: analysis_queue.enqueue(
+                            "hunt-synthesis",
+                            task,
+                            execute=worker,
+                            route=request_analysis_route(task),
+                            weight=max(1, len(str(task.prompt)) // 4),
+                        )
+                    )
+                    if analysis_queue is not None
+                    else None
+                ),
+            )
+            if inspect.isawaitable(synthesis):
+                synthesis = await synthesis
     except Exception as exc:
         synthesis_exception = exc
         synthesis = {
@@ -6545,20 +7379,62 @@ async def _analyze_hunt_flows_locked(
             ],
         }
     capture_synthesis_debug(synthesis)
-    synthesis_status = str(synthesis.get("status") or "failed")
+    processing_status = str(synthesis.get("status") or "failed")
     synthesis_failures = (
         []
-        if synthesis_status == "complete"
+        if processing_status == "complete"
         else _bounded_synthesis_failures(synthesis)
     )
-    run_record["synthesis_status"] = synthesis_status
+    # A complete preliminary pass can retire accepted chunk work, but it never
+    # constitutes a requested final synthesis.
+    run_record["synthesis_status"] = "not_requested" if synthesis_mode == "none" else processing_status
     run_record["synthesis_failures"] = synthesis_failures
     publishable_synthesis = (
-        synthesis_status in {"complete", "complete_with_failures"}
+        processing_status in {"complete", "complete_with_failures"}
         and isinstance(synthesis.get("host_result"), Mapping)
+        and not hunt_recovery.failed_final_review(synthesis["host_result"])
+        and (not verify_hunt_synthesis or synthesis_mode == "none"
+             or hunt_recovery.verified_review(synthesis["host_result"]))
+    )
+    counts = dict.fromkeys(classified, 0)
+    for row in all_flow_rows:
+        counts[flow_analysis.classify_flow(row)] += 1
+    inventory = working_state.setdefault("inventory", {})
+    if not legacy_update and evtx_artifact not in artifacts:
+        inventory["source_positions"] = source_positions
+        inventory.pop("update_limitation", None)
+    if legacy_update:
+        inventory["update_limitation"] = (
+            "Legacy timestamp-based update: the overlap can include previously reviewed rows. "
+            "Run a full analysis once to enable exact per-source updates and monitoring."
+        )
+
+    inventory.update(
+        {
+            "scan_started_at": started_at,
+            "scan_completed_at": flow_analysis.now_utc(),
+            "terminal_observed_through": cutoff,
+            "last_successful_check_at": cutoff,
+            "last_full_analysis_at": (
+                str(inventory.get("last_full_analysis_at") or "")
+                if update
+                else cutoff
+            ),
+            "flow_counts": counts,
+            "reported_result_rows": max(0, int(reported_result_rows)),
+            "host_execution": host_execution,
+            "server_hunt_stats": dict(server_hunt_stats or {}),
+            "targeted_client_count": denominator if denominator is not None else host_execution.get("recorded_target_count"),
+            "completed_client_count": host_execution["completed_count"],
+            "completion_ratio": completion_ratio,
+            "completion_warning": completion_warning,
+            "hunt_state": hunt_state,
+        }
     )
     if not publishable_synthesis:
         run_record["status"] = "failed"
+        run_record["failure_stage"] = "cumulative_synthesis"
+        run_record["resumable"] = True
         completed_at = flow_analysis.now_utc()
         persist_progress(
             phase="failed",
@@ -6566,9 +7442,12 @@ async def _analyze_hunt_flows_locked(
             force=True,
             completed_at=completed_at,
             failure_stage="cumulative_synthesis",
+            resumable=True,
+            streaming_chunk_review=streaming_counts,
         )
         failure_state = copy.deepcopy(status_state)
         failure_state["partial_candidates"] = {
+            **({"analysis_contract": triage_mode.P2} if assessment_limits is not None else {}),
             "accepted_result": accepted_candidates,
             "accepted_fingerprint": synthesis_policy.fingerprint(accepted_candidates),
         }
@@ -6587,16 +7466,32 @@ async def _analyze_hunt_flows_locked(
         failure_state["runs"] = _deduplicate_runs(
             [*list(failure_state.get("runs") or []), run_record]
         )
+        # Specialized partitions retain a separate recovery contract.
+        if not (evtx_stack_state or repaired_outcomes or retire_specialized_artifacts or debug_validation):
+            failure_state["synthesis_recovery"] = hunt_recovery.make_record(
+                failure_state, run=next(r for r in failure_state["runs"] if r["run_id"] == active_run_id),
+                inventory=inventory, method=method,
+                row_count=(int(prior_checkpoint.get("row_count") or 0) if update else 0)
+                + accounted_reviewed_rows, artifacts=artifacts, review_scope=review_scope,
+                target_execution=str(target_execution_coverage or "unknown"),
+                policy=resolved_policy.metadata(), limits=analysis_configuration.as_dict(),
+                limits_identity=analysis_configuration.identity(),
+                analyst_agent=analyst_execution_metadata(spec),
+            )
         write_state(state_path, failure_state)
         persist_detectraptor_outputs(run_status="failed")
         error = RuntimeError(
-            "Hunt synthesis failed closed; the prior checkpoint and update cursor were retained."
+            "Hunt synthesis failed closed; the prior checkpoint and update cursor were retained. "
+            + hunt_recovery.failure_summary(failure_state, state_path)
         )
         if synthesis_exception is not None:
             raise error from synthesis_exception
         raise error
 
+    if not legacy_update and evtx_artifact not in artifacts and host_execution.get("flow_diagnostics"):
+        hunt_diagnostics.apply_accepted_positions(host_execution["flow_diagnostics"]["sample"], source_positions)
     full_result = copy.deepcopy(dict(synthesis["host_result"]))
+    full_result.update(_hunt_assessment_decisions([accepted_candidates]))
     if synthesis_mode == "none":
         full_result = copy.deepcopy(accepted_candidates)
     if repaired_outcomes:
@@ -6614,11 +7509,15 @@ async def _analyze_hunt_flows_locked(
         ]))
         full_result.setdefault("coverage", {})["repaired_chunks"] = len(repaired_outcomes)
     result = _compact_synthesis_result(full_result)
-    if synthesis_mode == "full":
+    # An explicit final review binds dispositions and narrative to the model's
+    # finding IDs. Merging or renumbering them would break the published links.
+    reviewed = (result.get("final_review") or {}).get("status") == "complete"
+    if synthesis_mode == "full" and not reviewed:
         result["findings"] = analysis_summary.consolidate_exact_findings(
             result.get("findings") or [], id_prefix="F"
         )
     working_state.pop("partial_candidates", None)
+    working_state.pop("synthesis_recovery_receipt", None)
     prior_generation = int(prior_checkpoint.get("generation") or 0)
     prior_rows = int(prior_checkpoint.get("row_count") or 0) if update else 0
     working_state.update(
@@ -6636,11 +7535,13 @@ async def _analyze_hunt_flows_locked(
             "persistence_manifest": {
                 "state": "checkpoint_only",
                 "report": "compact_checkpoint",
+                **({"flagged_items": "separate_selected_item_files"} if split_metadata else {}),
                 "raw_rows": False,
                 "prompts": False,
                 "chunk_results": False,
             },
             "checkpoint": {
+                **split_metadata,
                 "generation": prior_generation + 1,
                 "completed_at": flow_analysis.now_utc(),
                 "method": method,
@@ -6652,37 +7553,19 @@ async def _analyze_hunt_flows_locked(
                 "accepted_fingerprint": synthesis_policy.fingerprint(accepted_candidates),
             },
             "synthesis": {
-                "status": synthesis_status,
+                **({"verification_required": True} if verify_hunt_synthesis else {}),
+                **({"stage_key": synthesis_key, "model_required": model_required}
+                   if synthesis_key is not None else {}),
+                "mode": synthesis_mode,
+                "status": run_record["synthesis_status"],
                 "completed_at": flow_analysis.now_utc(),
                 "input_result_count": len(synthesis_inputs),
                 "failure_count": len(synthesis_failures),
             },
         }
     )
-    counts = {key: len(value) for key, value in classified.items()}
-    inventory = working_state.setdefault("inventory", {})
-    inventory.update(
-        {
-            "scan_started_at": started_at,
-            "scan_completed_at": flow_analysis.now_utc(),
-            "terminal_observed_through": cutoff,
-            "last_successful_check_at": cutoff,
-            "last_full_analysis_at": (
-                str(inventory.get("last_full_analysis_at") or "")
-                if update
-                else cutoff
-            ),
-            "flow_counts": counts,
-            "reported_result_rows": max(0, int(reported_result_rows)),
-            "targeted_client_count": denominator,
-            "completed_client_count": len(completed_clients),
-            "completion_ratio": completion_ratio,
-            "completion_warning": completion_warning,
-            "hunt_state": hunt_state,
-        }
-    )
     result_review = (
-        "complete" if synthesis_status == "complete" else "partial"
+        "complete" if processing_status == "complete" else "partial"
     )
     target_coverage = str(target_execution_coverage or "unknown")
     working_state["coverage"] = {
@@ -6698,12 +7581,17 @@ async def _analyze_hunt_flows_locked(
             else "partial"
         ),
     }
+    retire_generic_recovery = generic_recovery_dir is not None and (
+        processing_status == "complete" or update
+    )
+    if retire_generic_recovery:
+        working_state.pop("streaming_chunk_recovery", None)
     if evtx_stack_state:
         working_state["detectraptor_stack"] = copy.deepcopy(evtx_stack_state)
         working_state["persistence_manifest"]["detectraptor_stack"] = (
             "compact_state"
         )
-        if synthesis_status == "complete":
+        if processing_status == "complete":
             # Recovery is only an unfinished/degraded-run checkpoint. A fully
             # accepted publication retires it so a later ordinary full command
             # rebuilds from Velociraptor. A deterministic synthesis fallback
@@ -6717,10 +7605,10 @@ async def _analyze_hunt_flows_locked(
     else:
         working_state.pop("detectraptor_stack", None)
         working_state.pop("detectraptor_recovery", None)
-    run_record["status"] = synthesis_status
+    run_record["status"] = processing_status
     run_record["completed_at"] = flow_analysis.now_utc()
     debug_reference = finalize_validation_debug(
-        synthesis_status,
+        processing_status,
         str(run_record["completed_at"]),
     )
     if debug_reference:
@@ -6757,6 +7645,7 @@ async def _analyze_hunt_flows_locked(
         working_state.pop("finding_evidence_file", None)
     persist_progress(phase="publishing", force=True)
     working_state.pop("active_analysis", None)
+    working_state.pop("previous_failed_attempt", None)
     retired_specialized_artifacts = retire_specialized_analysis(
         working_state,
         retire_specialized_artifacts,
@@ -6776,7 +7665,7 @@ async def _analyze_hunt_flows_locked(
                 retired_specialized_artifacts
             )
     if evtx_stack_state:
-        persist_detectraptor_outputs(run_status=synthesis_status)
+        persist_detectraptor_outputs(run_status=processing_status)
         evtx_stack_state.update(
             {
                 "interesting_context_file": str(context_output_path),
@@ -6812,9 +7701,16 @@ async def _analyze_hunt_flows_locked(
             run_report_path,
             canonical_report_path.read_text(encoding="utf-8"),
         )
+    if retire_generic_recovery:
+        recovery.ChunkStore(generic_recovery_dir).retire()
+    if evtx_recovery and processing_status == "complete":
+        recovery.ChunkStore(chunk_generation_dir).retire()
     compact_result = compact_hunt_result(working_state)
+    checkpoint_coverage = hunt_recovery.review_coverage(working_state)
     return {
+        **({"streaming_chunk_review": streaming_counts} if generic_recovery_dir is not None else {}),
         "action": "live_hunt_flow_analysis",
+        **split_metadata,
         "hunt_id": hunt_id,
         "analysis_method": method,
         "task_mode": task_mode,
@@ -6834,13 +7730,18 @@ async def _analyze_hunt_flows_locked(
         "accepted_chunk_count": len(accepted_results)
         + len(evtx_partition_manifests),
         "failed_chunk_count": 0,
-        "synthesis_status": synthesis_status,
+        "processing_status": processing_status,
+        "synthesis_status": run_record["synthesis_status"],
+        "checkpoint_coverage": checkpoint_coverage,
         "synthesis_failure_count": len(synthesis_failures),
         "analysis_state_file": str(state_path),
         "analysis_memory_file": str(report_path),
         "finding_evidence_file": str(working_state.get("finding_evidence_file") or ""),
         "analysis_result": compact_result,
-        "chat_summary": _chat_summary_with_detectraptor_stack(
+        "chat_summary": "\n".join(filter(None, (inventory.get("update_limitation"), hunt_coverage.summary_line(host_execution),
+                                          hunt_coverage.server_stats_line(server_hunt_stats),
+                                          *hunt_review_coverage_lines(working_state, review=checkpoint_coverage))))
+        + "\n\n" + _chat_summary_with_detectraptor_stack(
             analysis_summary.render_chat_summary(
                 compact_result,
                 title=f"Hunt {hunt_id} analysis summary",
@@ -6854,6 +7755,8 @@ async def _analyze_hunt_flows_locked(
         "run_id": str(run_record["run_id"]),
         "terminal_observed_through": cutoff,
         "completion_warning": completion_warning,
+        "host_execution": host_execution,
+        "server_hunt_stats": dict(server_hunt_stats or {}),
         "detectraptor_evtx_detection_partitions": copy.deepcopy(
             evtx_detection_partition_stats
         ),
@@ -6865,7 +7768,9 @@ async def _analyze_hunt_flows_locked(
         "detectraptor_whitelist_candidates_file": str(
             evtx_stack_state.get("whitelist_candidates_file") or ""
         ),
-        "raw_evidence_persisted": bool(evtx_uplift_candidates),
+        "raw_evidence_persisted": bool(evtx_uplift_candidates) or (
+            assessment_limits is not None and any(flagged_items_dir.glob("*.json"))
+        ),
         "candidate_payloads_persisted": bool(evtx_uplift_candidates),
         "server_authoritative": True,
         **(
@@ -6890,6 +7795,7 @@ def _hunt_debug_session(*args: Any, **kwargs: Any) -> agent_diagnostics.DebugSes
 
 
 @agent_diagnostics.auto_debug_scope(_hunt_debug_session)
+@locked_hunt_writer
 def analyze_hunt_flows(
     api: Any,
     *,
@@ -6899,6 +7805,9 @@ def analyze_hunt_flows(
     reported_result_rows: int = 0,
     target_execution_coverage: str | None = None,
     targeted_client_count: int | None = None,
+    baseline_client_ids: set[str] | None = None,
+    baseline_captured_at: str = "",
+    server_hunt_stats: Mapping[str, int] | None = None,
     review_scope: str = REVIEW_SCOPE_MANAGED_COLLECTION,
     question: str,
     task_mode: str = "targeted_hunt",
@@ -6917,6 +7826,7 @@ def analyze_hunt_flows(
     detection_regex: str = "",
     synthesis_mode: str = "full",
 ) -> dict[str, Any]:
+    limits = limits.with_routes(spec)
     limits.validate()
     normalized_task_mode = normalize_profile_name(task_mode or "targeted_hunt")
     if normalized_task_mode not in PROFILE_NAMES:
@@ -6933,19 +7843,17 @@ def analyze_hunt_flows(
         policy_snapshot=policy_snapshot,
     )
     analysis_root = hunt_root / "analysis"
+    lifecycle_state_path = analysis_root / STATE_FILENAME
+    preexisting_state = _read_optional_mapping(lifecycle_state_path)
 
     async def run_scope() -> dict[str, Any]:
         shared_runner: AgentRunner | None = None
-        shared_limits: dict[str, Any] | None = None
+        route_limits = limits.runtime_limits_by_route()
+        shared_limits = route_limits.copy()
+        fallback_limits = limits.for_route("").runtime_limits()
         runner_lock = asyncio.Lock()
-        analysis_queue: DynamicAnalysisQueue[Any, Any] = DynamicAnalysisQueue(
-            max_concurrency=max(1, int(spec.max_concurrency)),
-            prefetch=1,
-            lane_queue_size=1,
-            max_inflight_weight=(
-                limits.maximum_evidence_tokens_per_item
-                * max(1, int(spec.max_concurrency))
-            ),
+        analysis_queue: DynamicAnalysisQueue[Any, Any] = DynamicAnalysisQueue.for_execution(
+            spec, limits,
         )
 
         async def shared_execute(
@@ -6954,19 +7862,17 @@ def analyze_hunt_flows(
             limits: AgentRuntimeLimits,
             progress_callback: Callable[[dict[str, Any]], None] | None,
         ) -> Any:
-            nonlocal shared_runner, shared_limits
-            resolved_limits = asdict(limits)
+            nonlocal shared_runner
             async with runner_lock:
+                analysis_limits.check_shared_runtime_limits(
+                    shared_limits, task, limits, routed=bool(route_limits), scope="Hunt",
+                )
                 if shared_runner is None:
                     shared_runner = create_agent_runner(
                         spec,
-                        limits=limits,
+                        limits=fallback_limits if route_limits else limits,
                         persist_runtime_files=False,
-                    )
-                    shared_limits = resolved_limits
-                elif shared_limits != resolved_limits:
-                    raise RuntimeError(
-                        "Hunt artifact groups resolved incompatible analyst runtime limits."
+                        **({"route_limits": route_limits} if route_limits else {}),
                     )
                 runner = shared_runner
             value = runner.run(
@@ -6977,8 +7883,6 @@ def analyze_hunt_flows(
             )
             return await value if inspect.isawaitable(value) else value
 
-        lifecycle_state_path = analysis_root / STATE_FILENAME
-        preexisting_state = _read_optional_mapping(lifecycle_state_path)
         preexisting_active = preexisting_state.get("active_analysis")
         preexisting_running = isinstance(preexisting_active, Mapping) and str(
             preexisting_active.get("status") or ""
@@ -7005,6 +7909,9 @@ def analyze_hunt_flows(
                 reported_result_rows=reported_result_rows,
                 target_execution_coverage=target_execution_coverage,
                 targeted_client_count=targeted_client_count,
+                baseline_client_ids=baseline_client_ids,
+                baseline_captured_at=baseline_captured_at,
+                server_hunt_stats=server_hunt_stats,
                 review_scope=review_scope,
                 question=question,
                 task_mode=normalized_task_mode,
@@ -7070,7 +7977,67 @@ def analyze_hunt_flows(
             raise
         return result
 
+    if update:
+        checkpoint = preexisting_state.get("checkpoint") or {}
+        # Existing checkpoints without a mode were produced by the legacy reviewer.
+        with triage_mode.resume(checkpoint.get("analysis_contract", triage_mode.LEGACY)):
+            return asyncio.run(run_scope())
     return asyncio.run(run_scope())
+
+
+def hunt_host_coverage_lines(
+    inventory: Mapping[str, Any], *, hunt_root: Path | None = None, hunt_id: str = "",
+) -> list[str]:
+    execution = inventory.get("host_execution")
+    if isinstance(execution, Mapping) and execution:
+        lines = ["- " + hunt_coverage.summary_line(execution)]
+        missing_ids = execution.get("no_observed_flow_client_id_sample") or []
+        if missing_ids:
+            lines.append("- Baseline client IDs without an identified flow "
+                         f"(showing {len(missing_ids)} of {execution['no_observed_flow_count']}): "
+                         + ", ".join(f"`{value}`" for value in missing_ids))
+        lines.extend(hunt_diagnostics.report_lines(execution, inventory.get("source_positions")))
+        return lines
+    # Older streaming checkpoints counted successful client IDs across all flows.
+    # They did not persist the identities needed to match them to baseline targets.
+    target = inventory.get("targeted_client_count")
+    lines = [f"- Saved baseline target count: {target}" if target else "- Total targeted hosts: unknown."]
+    if inventory.get("completed_client_count") is not None:
+        lines.append(f"- Distinct hosts with a successful flow: {inventory['completed_client_count']} "
+                     "(baseline membership unavailable in this checkpoint).")
+    if hunt_root and hunt_id:
+        from vraptor.hunt.saved_coverage import render_saved_execution
+        lines.extend(render_saved_execution(hunt_root, hunt_id))
+    return lines
+
+
+def hunt_review_coverage_lines(state: Mapping[str, Any], *, review: Mapping[str, Any] | None = None) -> list[str]:
+    """Keep acquisition, scoped processing and verified publication separate."""
+    review = review or hunt_recovery.review_coverage(state)
+    lines = []
+    if state.get("active_analysis"):
+        lines.append("- Published coverage below refers to the prior checkpoint, excluding the active attempt."
+                     if review["generation"] else "- No prior published checkpoint.")
+    reported = review["reported_result_rows"]
+    if reported is not None:
+        lines.append(f"- Hunt-reported rows before analysis filtering: {reported}")
+    acquired = review["acquired_source_rows"]
+    if acquired is not None and acquired != review["planned_rows"]:
+        lines.append(f"- Acquired source rows in this checkpoint: {acquired}")
+    for label, numerator, denominator in (
+        ("Scoped review (model rows/groups)", "reviewed_rows", "planned_rows"),
+        ("Scoped chunks accepted", "accepted_chunks", "planned_chunks"),
+    ):
+        done, total = review[numerator], review[denominator]
+        if done is not None and total is not None:
+            lines.append(f"- {label}: {done}/{total}" + (" (no inputs)" if total == 0 else ""))
+    lines.extend([
+        f"- Synthesis: `{review['synthesis_status']}`",
+        f"- Automated final review: `{review['final_review_status']}`",
+    ])
+    if review["synthesis_status"] in {"not_requested", "unverified"}:
+        lines.append("- Preliminary candidates only. Caller review is not verified by this checkpoint.")
+    return lines
 
 
 def render_hunt_report(
@@ -7080,7 +8047,7 @@ def render_hunt_report(
     hunt_root: Path | None = None,
 ) -> str:
     result = compact_hunt_result(state)
-    coverage = dict(state.get("coverage") or {})
+    coverage = hunt_recovery.review_coverage(state)
     inventory = dict(state.get("inventory") or {})
     counts = dict(inventory.get("flow_counts") or {})
     checkpoint = dict(state.get("checkpoint") or {})
@@ -7089,6 +8056,9 @@ def render_hunt_report(
     active_analysis = dict(state.get("active_analysis") or {})
     latest_run = dict(list(state.get("runs") or [{}])[-1])
     time_filter = dict(state.get("time_filter") or {})
+    reviewed = coverage["reviewed_rows"]
+    if reviewed is None:
+        reviewed = checkpoint.get("row_count") or 0
     lines = [
         "# Velociraptor hunt analysis",
         "",
@@ -7112,13 +8082,13 @@ def render_hunt_report(
             else []
         ),
         "",
-        "## Coverage",
+        "## Published checkpoint coverage" if active_analysis else "## Coverage",
         "",
         f"- Result review: `{coverage.get('result_review', 'unknown')}`",
         f"- Target execution: `{coverage.get('target_execution', 'unknown')}`",
         f"- Analysis time filter: `{coverage.get('time_filter', time_filter.get('coverage', 'not_requested'))}`",
         f"- Overall: `{coverage.get('overall', 'unknown')}`",
-        f"- Synthesis: `{dict(state.get('synthesis') or {}).get('status', 'unknown')}`",
+        *hunt_review_coverage_lines(state, review=coverage),
         *(
             [
                 "- Review boundary: all server-reported results for the selected hunt; "
@@ -7127,11 +8097,13 @@ def render_hunt_report(
             if state.get("review_scope") == REVIEW_SCOPE_AD_HOC
             else []
         ),
+        *hunt_host_coverage_lines(inventory, hunt_root=hunt_root, hunt_id=str(state.get("scope_id") or "")),
+        *(["- " + hunt_coverage.server_stats_line(inventory["server_hunt_stats"])] if inventory.get("server_hunt_stats") else []),
         f"- Successful terminal flows: {int(counts.get(flow_analysis.FLOW_SUCCESSFUL_TERMINAL) or 0)}",
         f"- Failed terminal flows: {int(counts.get(flow_analysis.FLOW_FAILED_TERMINAL) or 0)}",
         f"- Open flows deferred: {int(counts.get(flow_analysis.FLOW_OPEN) or 0)}",
         f"- Unknown-state flows deferred: {int(counts.get(flow_analysis.FLOW_UNKNOWN) or 0)}",
-        f"- Cumulative reviewed rows: {int(checkpoint.get('row_count') or 0)}",
+        f"- Cumulative reviewed rows: {int(reviewed)}",
         f"- Last successful check: `{inventory.get('last_successful_check_at', '')}`",
     ]
     resolved_time_artifacts = dict(time_filter.get("resolved_artifacts") or {})
@@ -7235,8 +8207,8 @@ def render_hunt_report(
                 f"{int(whitelist_candidates.get('site_count') or 0)} site-specific)",
                 f"- Whitelist review file: `{whitelist_candidates.get('path') or ''}`",
                 "",
-                "| Detection | Mode | Discovered | Source/represented | Exact groups | Reduction | Context hydration | Time |",
-                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Detection | Mode | Discovered | Source/represented | Exact groups | Reduction | Context hydration | Last chunk pass | Time |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |",
             ]
         )
         for item in detectraptor_stack.get("partitions") or []:
@@ -7250,6 +8222,7 @@ def render_hunt_report(
                 f"{int(item.get('evidence_followup_group_count') or 0)} groups; "
                 f"context retrieved: {int(item.get('evidence_followup_row_count') or 0)}/"
                 f"{int(item.get('evidence_followup_matching_event_count') or 0)} | "
+                f"{_evtx_chunk_progress(item)} | "
                 f"{float(dict(item.get('timings') or {}).get('total_seconds') or 0):.2f}s |"
             )
     elif detectraptor_recovery:
@@ -7282,7 +8255,7 @@ def render_hunt_report(
     lines.extend(
         [
             "",
-            "## Preliminary hunt analysis" if result.get("review_status") == "not_requested" else "## Hunt synthesis",
+            "## Preliminary hunt analysis" if coverage["synthesis_status"] in {"not_requested", "unverified"} else "## Hunt synthesis",
             "",
             str(result.get("answer") or "No completed result rows were available for synthesis."),
             "",
@@ -7295,6 +8268,13 @@ def render_hunt_report(
         ]
     )
     lines.extend(analysis_summary.render_compact_findings(result))
+    if result.get("uplift_candidates_count"):
+        lines.extend(["", "## Autoruns GoldenDB candidates for review", ""])
+        for item in result.get("uplift_candidates") or []:
+            lines.append(f"- `{item['ref']}` ({item['scope']}) — {item['summary']}")
+        remaining = result["uplift_candidates_count"] - len(result["uplift_candidates"])
+        if remaining:
+            lines.append(f"- {remaining} additional candidate(s) in the hunt checkpoint.")
     if detectraptor_stack or detectraptor_recovery:
         context_file = str(
             detectraptor_stack.get("interesting_context_file") or ""
@@ -7396,7 +8376,7 @@ def render_hunt_report(
             "hydrated event notes are recovered, but no successful cumulative "
             "checkpoint or result-review coverage was published."
         )
-    if inventory.get("completion_warning"):
+    if (inventory.get("host_execution") or {}).get("completion_scope_verified") and inventory.get("completion_warning"):
         limitations.append(str(inventory["completion_warning"]))
     if coverage.get("target_execution") not in {"complete", "not_assessed"}:
         limitations.append(
@@ -7485,47 +8465,31 @@ def render_specialized_hunt_section(
     lines.append(f"- Overall coverage: `{state.get('coverage') or 'unknown'}`")
 
     host_execution = dict(state.get("host_execution") or {})
+    if state.get("server_hunt_stats"):
+        lines.append("- " + hunt_coverage.server_stats_line(state["server_hunt_stats"]))
     if host_execution:
-        target_count = host_execution.get("target_count")
-        denominator = (
-            int(target_count or 0)
-            if host_execution.get("denominator_basis") == "baseline_targets"
-            else int(host_execution.get("responded_count") or 0)
-        )
-        denominator_label = (
-            "baseline targets"
-            if host_execution.get("denominator_basis") == "baseline_targets"
-            else "responding hosts"
-        )
-        completed = int(host_execution.get("completed_count") or 0)
-        terminal = int(host_execution.get("terminal_count") or 0)
-        completed_percent = (
-            (completed / denominator) * 100 if denominator else 0.0
-        )
-        terminal_percent = (
-            (terminal / denominator) * 100 if denominator else 0.0
-        )
-        lines.extend(
-            [
-                "",
-                "### Host execution",
-                "",
-                f"- Successfully completed: {completed}/{denominator} {denominator_label} ({completed_percent:.1f}%)",
-                f"- Terminal execution: {terminal}/{denominator} {denominator_label} ({terminal_percent:.1f}%)",
-                f"- Failed: {int(host_execution.get('failed_count') or 0)}; open: {int(host_execution.get('open_count') or 0)}; pending: {int(host_execution.get('pending_count') or 0)}",
+        lines.extend(["", "### Host execution", ""])
+        if ("unknown_count" in host_execution or host_execution.get("recorded_target_count") is not None
+                or host_execution.get("completion_scope_verified") is True):
+            lines.extend(hunt_host_coverage_lines({"host_execution": host_execution}))
+        else:
+            # Older checkpoints retain counters, but may count all responding hosts.
+            for key, caption in (("completed_count", "Successfully completed"), ("terminal_count", "Terminal execution")):
+                if host_execution.get(key) is not None:
+                    lines.append(f"- {caption}: {host_execution[key]} hosts")
+            counts = [
+                f"{caption}: {host_execution[key]}" for key, caption in
+                (("failed_count", "Failed"), ("open_count", "open"), ("pending_count", "pending"))
+                if host_execution.get(key) is not None
             ]
-        )
-        if state.get("target_execution_coverage") == "not_assessed":
-            if not hide_target_execution:
-                lines.append(
-                    "- Target execution was not assessed; completion applies only "
-                    "to the server-reported result set."
-                )
-        elif host_execution.get("denominator_basis") != "baseline_targets":
-            lines.append(
-                "- Total targeted hosts: unknown because no saved baseline "
-                "target scope is available."
-            )
+            if counts:
+                lines.append("- " + "; ".join(counts))
+            if host_execution.get("denominator_basis") == "baseline_targets" and host_execution.get("target_count") is not None:
+                lines.append(f"- Saved baseline target count: {host_execution['target_count']}; completion rate unavailable.")
+            elif not hide_target_execution:
+                lines.append("- Total targeted hosts: unknown because no verified target baseline is available.")
+        if state.get("target_execution_coverage") == "not_assessed" and not hide_target_execution:
+            lines.append("- Target execution was not assessed; completion applies only to the server-reported result set.")
 
     lines.extend(
         [
@@ -7642,13 +8606,18 @@ def render_specialized_hunt_section(
         for artifact, stack_review in generic_stack_details[
             :current_policy().artifact_sections
         ]:
+            overflow = (
+                f"{int(stack_review['pending_flag_count'])} flagged groups awaiting reasoning"
+                if "pending_flag_count" in stack_review else
+                f"{int(stack_review.get('omitted_flagged_group_count') or 0)} flagged groups omitted by the compact-output guard"
+            )
             lines.extend(
                 [
                     f"#### {_compact_specialized_text(artifact)}: generic stack",
                     "",
                     f"- Stack: `{_compact_specialized_text(stack_review.get('signature_stack_id') or 'unknown')}` within `{_compact_specialized_text(stack_review.get('scope_stack_id') or 'unknown')}`",
                     f"- AI coverage: {int(stack_review.get('reviewed_group_count') or 0)} groups representing {int(stack_review.get('represented_row_count') or 0) - int(stack_review.get('excluded_row_count') or 0)} rows",
-                    f"- Classification: {int(stack_review.get('suspicious_group_count') or 0)} suspicious; {int(stack_review.get('notable_group_count') or 0)} notable; {int(stack_review.get('omitted_flagged_group_count') or 0)} flagged groups omitted by the compact-output guard",
+                    f"- Classification: {int(stack_review.get('suspicious_group_count') or 0)} suspicious; {int(stack_review.get('notable_group_count') or 0)} notable; {overflow}",
                     f"- Analyst pool: model `{_compact_specialized_text(stack_review.get('model') or 'unknown')}`; {int(stack_review.get('part_count') or 0)} transient part(s); concurrency {int(stack_review.get('max_concurrency') or 0)}",
                 ]
             )
@@ -7698,15 +8667,21 @@ def render_specialized_hunt_section(
                 f"{name}={value}"
                 for name, value in zip(dimensions, values, strict=False)
             )
+            impacted = impact.get("host_count")
+            denominator = impact.get("host_denominator")
+            if impacted is None:
+                host_impact = "affected host count unknown"
+            elif denominator and denominator >= impacted:
+                host_impact = f"{impacted}/{denominator} observed hunt clients ({impacted / denominator:.1%})"
+            else:
+                host_impact = f"{impacted} hosts"
             lines.append(
                 f"- **{_compact_specialized_text(artifact)} "
                 f"{display_priority(ai_review)} "
                 f"{_compact_specialized_text(ai_review.get('disposition') or 'notable')}:** "
                 f"{_compact_specialized_text(ai_review.get('summary') or identity or 'Stack group')} — "
                 f"{int(review_match.get('row_count') or pending.get('scope_row_count') or 0)} occurrence(s), "
-                f"{int(impact.get('host_count') or 0)}/"
-                f"{int(impact.get('host_denominator') or 0)} hosts "
-                f"({float(impact.get('host_prevalence_percent') or 0):.1f}%), "
+                f"{host_impact}, "
                 f"{int(impact.get('rows_reviewed') or 0)} source row(s) reviewed; "
                 f"exhaustive `{bool(impact.get('rows_exhaustive'))}`."
             )

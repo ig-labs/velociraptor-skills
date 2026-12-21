@@ -68,6 +68,95 @@ def test_summary_retains_totals_when_request_rows_rotated_out(tmp_path):
     assert report["lifetime_complete"] is False
 
 
+def routing_group(stage, route, attempts=1):
+    return {"stage": stage, "route": route, "attempts": attempts,
+            "input_tokens": 10 * attempts, "output_tokens": 5 * attempts,
+            "total_tokens": 15 * attempts, "cached_input_tokens": 4 * attempts}
+
+
+def test_grouped_usage_cli_reconciles_rotated_summary_and_duplicate_progress(tmp_path, capsys):
+    logs = tmp_path / "case1" / "logs"
+    logs.mkdir(parents=True)
+    routes = [routing_group("chunk", "high-volume", 2),
+              routing_group("group-specialist", "reasoning"),
+              routing_group("artifact-synthesis", "reasoning")]
+    terminal = summary(attempts=4, input_tokens=40, output_tokens=20, total_tokens=60,
+                       cached_input_tokens=16, retry_attempts=1, transport_retry_attempts=1,
+                       correction_attempts=0, routing_groups=routes)
+    write(logs / "token-usage.jsonl.1", [request(stage="chunk", route="high-volume"), terminal])
+    write(logs / "token-usage.jsonl", [terminal])
+    old = logs / "velociraptor-progress.log"
+    old.write_text(progress())
+    old.chmod(0o600)
+    args = ["logs", "usage", "--case-root", str(tmp_path), "--id", "case1", "--group-by", "route"]
+    assert cli.main([*args, "--group-by", "stage", "--json"]) == 0
+    joint = json.loads(capsys.readouterr().out)
+    assert joint["group_by"] == ["route", "stage"]
+    assert {(g["route"], g["stage"]): (g["requests"], g["input_tokens"], g["output_tokens"])
+            for g in joint["groups"]} == {
+                ("high-volume", "chunk"): (2, 20, 10),
+                ("reasoning", "group-specialist"): (1, 10, 5),
+                ("reasoning", "artifact-synthesis"): (1, 10, 5)}
+    assert joint["requests"] == 4
+    assert joint["coverage"]["progress_requests_added"] == 0
+    assert joint["retry_totals"]["transport_retry_attempts"] == 1
+    assert cli.main([*args, "--json"]) == 0
+    by_route = json.loads(capsys.readouterr().out)
+    assert {g["route"]: g["total_tokens"] for g in by_route["groups"]} == {
+        "high-volume": 30, "reasoning": 30}
+    assert cli.main([*args, "--group-by", "stage"]) == 0
+    output = capsys.readouterr().out
+    for value in ("chunk", "high-volume", "group-specialist", "reasoning", "artifact-synthesis"):
+        assert value in output
+
+
+def test_legacy_summary_preserves_known_stage_and_unattributed_remainder(tmp_path):
+    write(tmp_path / "token-usage.jsonl", [
+        request(stage="chunk"), summary(attempts=3, input_tokens=30, output_tokens=15,
+                                        total_tokens=45, cached_input_tokens=12)])
+    report = summarize(tmp_path, group_by=("stage", "route"))
+    assert {(g["stage"], g["route"]): (g["requests"], g["total_tokens"], g["cached_input_tokens"])
+            for g in report["groups"]} == {
+                ("chunk", "unknown"): (1, 15, 4), ("unknown", "unknown"): (2, 30, 8)}
+    assert report["totals"]["total_tokens"] == 45
+
+
+def test_grouped_usage_adds_unfinished_operation_once(tmp_path):
+    write(tmp_path / "token-usage.jsonl", [
+        summary(routing_groups=[routing_group("chunk", "high-volume")]),
+        request(OTHER, "other-request", stage="chunk", route="high-volume", usage_status="partial")])
+    report = summarize(tmp_path, group_by=("stage",))
+    assert [(g["stage"], g["requests"], g["input_tokens"], g["output_tokens"])
+            for g in report["groups"]] == [("chunk", 2, 20, 10)]
+    assert "partial_or_unavailable_usage" in {issue["code"] for issue in report["coverage"]["issues"]}
+
+
+def test_progress_only_usage_retains_explicit_stage_and_optional_route(tmp_path):
+    log = tmp_path / "velociraptor-progress.log"
+    log.write_text(progress().rstrip() + " stage=chunk\n" +
+                   progress(request_id="r2").rstrip() + " stage=artifact-synthesis route=reasoning\n")
+    log.chmod(0o600)
+    report = summarize(tmp_path, group_by=("stage", "route"))
+    assert {(g["stage"], g["route"]): g["total_tokens"] for g in report["groups"]} == {
+        ("chunk", "unknown"): 15, ("artifact-synthesis", "reasoning"): 15}
+
+
+@pytest.mark.parametrize("rows", [
+    [request(stage="chunk", route="high-volume"), request(stage="chunk", route="synthesis")],
+    [request(stage="chunk"), summary(routing_groups=[routing_group("artifact-synthesis", "reasoning")])],
+    [request(stage="chunk", route="high-volume"),
+     summary(routing_groups=[routing_group("chunk", "reasoning")])],
+    [summary(routing_groups=[routing_group("chunk", "high-volume", 2)])],
+    [summary(routing_groups=[{**routing_group("chunk", "high-volume"), "attempts": True}])],
+])
+def test_grouped_usage_excludes_contradictory_attribution(tmp_path, rows):
+    write(tmp_path / "token-usage.jsonl", rows)
+    report = summarize(tmp_path, group_by=("stage", "route"))
+    assert not report["coverage"]["retained_records_consistent"]
+    assert report["groups"] == []
+    assert report["operation_count"] == 0
+
+
 def test_zero_model_call_operation_has_explicit_complete_zero_usage(tmp_path):
     write(tmp_path / "token-usage.jsonl", [
         {"schema_version": 1, "event": "operation_started", "operation_id": OP,
@@ -109,6 +198,39 @@ def test_interrupted_operation_preserves_status_and_partial_usage(tmp_path):
     assert report["latest_operation"]["operation_complete"]
     assert not report["latest_operation"]["usage_complete"]
     assert report["retry_totals"]["correction_attempts"] is None
+
+
+@pytest.mark.parametrize("group_by", [(), ("stage", "route")])
+def test_provider_total_only_usage_survives_progress_replay(tmp_path, group_by):
+    usage = _usage({"total_tokens": 19})
+    assert usage.status == "partial"
+    with operations.OperationLogger("analyze") as logger:
+        logger.bind_case(tmp_path, "case-test")
+        logger.record_token_usage(invocation_id="inv1", task_id="task1", request_id="r1",
+                                  provider="openai", model="test", protocol="responses",
+                                  attempt=1, status="succeeded", elapsed_seconds=1, stage="chunk",
+                                  route="high-volume", usage=usage.as_dict(), usage_status=usage.status)
+        logger.emit("progress", phase="provider", status="request_completed", attempt=1,
+                    task_id="task1", request_id="r1", **usage.as_dict())
+    progress_line = next(line for line in logger.path.read_text().splitlines() if "Model request completed" in line)
+    assert "usage_status" not in progress_line
+    report = summarize(logger.token_usage_path.parent, group_by=group_by)
+    assert report["requests"] == 1
+    assert report["totals"]["total_tokens"] == 19
+    assert report["coverage"]["progress_requests_added"] == 0
+    assert not report["latest_operation"]["usage_complete"]
+    assert "incomplete_operation_summary" in {issue["code"] for issue in report["coverage"]["issues"]}
+    if group_by:
+        assert [(g["stage"], g["route"], g["requests"], g["total_tokens"]) for g in report["groups"]] == [
+            ("chunk", "high-volume", 1, 19)]
+
+
+@pytest.mark.parametrize("group_by", [(), ("stage", "route")])
+def test_reported_inconsistent_total_is_still_excluded(tmp_path, group_by):
+    write(tmp_path / "token-usage.jsonl", [request(total_tokens=19)])
+    report = summarize(tmp_path, group_by=group_by)
+    assert report["operation_count"] == 0
+    assert "inconsistent_token_total" in {issue["code"] for issue in report["coverage"]["issues"]}
 
 
 def test_summaries_report_both_retry_types_without_doubling_tokens(tmp_path):

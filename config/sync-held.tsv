@@ -7,12 +7,13 @@
 # by hand, then record the new fingerprint here (or remove the row).
 # public_path	reviewed_upstream_fingerprint	reason
 .codex/agents/hunt-agent.toml	sha256:95b3b16a7e0e553ca6b511858aef307992451d9f6c5cdb83d1108041e1203e35;mode:100644	Public Codex hunt agent adaptation.
-docs/model-execution.md	sha256:d6df6ca3e2c19a0b58cc67d0a13ebe5af07813f49834c41d8a2709e07368cc30;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
+docs/model-execution.md	sha256:0e6d88d6dc191c2cacd269527d122ec7bb767c1323a3a9dd48ff00175b759a9b;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
 skills/velociraptor-engagement-setup/references/configuration.md	sha256:431cb1f1fb326f2068d30e28e6cd2f55e31bf4dc71c9cfa4e1ba9f12fccc6fd1;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
-skills/velociraptor-host-analysis/SKILL.md	sha256:91d50f0b4194932fbcc64566bb4a8c661f5c3f029d8fafb3ce8166f5b17b1c65;mode:100644	The incident-response guidebook PDF is not exported.
-skills/velociraptor-mapped-client/SKILL.md	sha256:c11e37231833543b55c01af3fba9b8906a485c644b956829bd4f9f699e9b460c;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
-src/vraptor/agent/manage.py	sha256:e30b96ca9b0cf6c796ac05eba75d0dd520577f1f79a48c87bb5d845a9076236d;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
-src/vraptor/settings.py	sha256:832f59a2ff5d25bf2ab62a51bbf4688d1202b7b25d76e9e1db29e338133b281f;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
+skills/velociraptor-host-analysis/SKILL.md	sha256:986afcbad774620c0e774ef2c812aa72f5e9ee9a8b8530ed274641419066f8b7;mode:100644	The incident-response guidebook PDF is not exported; the --chat link targets the exported run contract.
+skills/velociraptor-mapped-client/SKILL.md	sha256:f07d015a3f38a5b386bd14a4790dc324f8f38fc0011c4fad8c447d4b59aebf14;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
+src/vraptor/agent/manage.py	sha256:153d429c429999015f2b7c1aadaf0b45b21b0b86e404a70a092c769b4ac5b4f1;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
+src/vraptor/settings.py	sha256:936530a0c3966643248177d9fc30138bfd790c2bf95ade6f4b53c698cc8f6e04;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
 tests/test_agent_setup_defaults.py	sha256:9791e15fb3215c05256dccdac34c8f0a4e557a3cecee8471c3765ca32a8db4c7;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
 tests/test_operational_connection_options.py	sha256:7008735611ae7555a8db61c29ebe15f01000fafc6fecc23bc73377e0dd748409;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
 tests/test_vraptor_settings.py	sha256:acde20cee8ca9d881a8df4113a91f8d959ef5ef37781ecfc23c296093cb08ba5;mode:100644	AI setup defaults kept per repository (owner decision 2026-10-30).
+tests/test_upload_recovery_operator_cli.py	sha256:688883bdd9bc3d344e5e603e7571fd52a4f7fc6bdb805ca1de1fa2f696c2c405;mode:100644	Generate synthetic credential fixtures at runtime for the public export.

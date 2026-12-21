@@ -25,7 +25,10 @@ def isolated_config(monkeypatch, tmp_path):
         EnvironmentLayer("repository_dotenv", "", {}),
         EnvironmentLayer("shared_dotenv", "", {}),
     )
-    snapshot = SimpleNamespace(environment_layers=environment_layers, value=lambda name, profile=None: str(tmp_path / "cases") if name == "case_root" else None)
+    snapshot = SimpleNamespace(
+        environment_layers=environment_layers, environment=environment_layers.process.values,
+        value=lambda name, profile=None: str(tmp_path / "cases") if name == "case_root" else None,
+    )
     monkeypatch.setattr(settings, "resolve", lambda *a, **k: snapshot)
     assert operations.current_session() is None
     yield
@@ -244,3 +247,15 @@ def test_binding_error_does_not_replace_original_exception(monkeypatch, tmp_path
     monkeypatch.setattr(operations, "bind_cli_destination", lambda args: (_ for _ in ()).throw(OSError("bind failed")))
     with pytest.raises(RuntimeError, match="original failure"):
         operations.run_operation(["synthetic"], dispatch, defer_binding=True)
+
+
+@pytest.mark.parametrize("relative", [
+    "systems/host/collection/requests/test/analysis/flagged-items",
+    "hunts/H.sample/analysis/flagged-items",
+])
+def test_reassess_binds_usage_to_source_case_without_endpoint_settings(tmp_path, relative):
+    case = tmp_path / "cases" / "CASE1"
+    directory = case / relative
+    directory.mkdir(parents=True)
+    assert operations._analysis_input_case(str(directory), flagged_store=True) == case
+    assert operations._analysis_input_case(str(tmp_path), flagged_store=True) is None

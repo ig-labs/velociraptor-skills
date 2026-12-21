@@ -1,9 +1,8 @@
 """Adopt an explicitly selected flow using the existing collection state contract."""
 from __future__ import annotations
 
-from pathlib import Path
-from vraptor.common.hashing import sha256_file
 from vraptor.collect import requests as collection
+from vraptor.collect.requests import connection_identity
 
 
 def adopt_flow(api, args, hostname, client):
@@ -47,18 +46,9 @@ def adopt_flow(api, args, hostname, client):
     return hostname, payload, "reused_exact_flow", client
 
 
-def connection_identity(api):
-    path = getattr(api, "api_config", None)
-    return {
-        "api_client_path": str(path) if isinstance(path, (str, Path)) else "",
-        "api_client_sha256": sha256_file(Path(path)) if isinstance(path, (str, Path)) and Path(path).is_file() else "",
-        "org_id": str(getattr(api, "org_id", "") or ""),
-    }
-
-
 def validate_saved_connection(api, state):
     saved = dict(state.get("artifact_preflight") or {})
     current = connection_identity(api)
-    for key in ("api_client_sha256", "org_id"):
+    for key in ("server_identity", "api_client_sha256", "org_id"):
         if saved.get(key) and saved[key] != current.get(key):
             raise RuntimeError(f"Saved request connection changed: {key}")

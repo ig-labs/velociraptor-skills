@@ -121,6 +121,21 @@ def _usage(value: object) -> AgentUsage:
     )
 
 
+def _response_id(response: object, fallback: str = "", *, attest: bool = False) -> str:
+    value = _get(response, "_request_id", "") or _get(response, "id", fallback)
+    if not attest:
+        return str(value)
+    return value if isinstance(value, str) and value.strip() else fallback
+
+
+def _observed_model(response: object, *, attest: bool = False) -> str:
+    if attest and (not _response_id(response, attest=True)
+                   or _get(response, "status") not in ("completed", "failed", "incomplete")):
+        return ""
+    model = _get(response, "model", "")
+    return model if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,179}", model) else ""
+
+
 def _response_text(response: object) -> str:
     direct = _get(response, "output_text", "")
     if isinstance(direct, str) and direct:
@@ -234,18 +249,37 @@ def _normalized_exception(
 def _response_terminal_exception(
     response: object,
     provider: str,
+    *,
+    event_status: str = "",
+    assessment: bool = False,
 ) -> AgentProviderException | None:
     """Return a safe provider error for a non-completed Responses result."""
-    status = str(_get(response, "status", "") or "").strip().casefold()
+    body_status = str(_get(response, "status", "") or "").strip().casefold()
+    status = body_status or event_status
+    if event_status and body_status and event_status != body_status:
+        status = "conflicting_status"
+    if assessment and status == "completed" and any(
+        _get(part, "type") == "refusal"
+        for item in _get(response, "output", ()) or ()
+        for part in _get(item, "content", ()) or ()
+    ):
+        return AgentProviderException(AgentError(
+            classification="refusal", message=f"{provider} refused assessment",
+            request_id=_response_id(response, attest=True), usage=_usage(_get(response, "usage")),
+            provider_error_code="refusal", finish_reason="refusal",
+        ))
     if not status or status == "completed":
         return None
-    request_id = str(_get(response, "_request_id", "") or _get(response, "id", ""))
+    request_id = _response_id(response, attest=assessment)
     error = _get(response, "error")
     error_code = str(_get(error, "code", "") or "")
     incomplete = _get(response, "incomplete_details")
     incomplete_reason = str(_get(incomplete, "reason", "") or "")
     provider_error_code = error_code or incomplete_reason
     usage = _usage(_get(response, "usage"))
+    terminal = status in {"failed", "incomplete", "cancelled"}
+    if assessment and not terminal and usage.status != "unavailable":
+        usage = replace(usage, availability="partial")
     finish_reason = incomplete_reason if incomplete_reason else status
     if status == "failed" and error_code == "rate_limit_exceeded":
         classification, retryable = "rate_limit", True
@@ -268,6 +302,7 @@ def _response_terminal_exception(
             provider_error_code=provider_error_code,
             usage=usage,
             finish_reason=finish_reason,
+            observed_model=_observed_model(response, attest=True) if assessment and terminal else "",
         )
     )
 
@@ -437,8 +472,12 @@ class OpenAIResponsesAdapter(_BaseAdapter):
         observed_usage = AgentUsage()
         observed_request_id = ""
         observed_finish_reason = ""
+        assessment = request.records_assessment_response
 
         def retain_observed(error: AgentError) -> AgentProviderException:
+            if assessment and error.finish_reason:
+                # A classified terminal result carries its own ID, usage and finality.
+                return AgentProviderException(error)
             return AgentProviderException(replace(
                 error,
                 request_id=observed_request_id or error.request_id,
@@ -450,16 +489,16 @@ class OpenAIResponsesAdapter(_BaseAdapter):
             if not request.stream:
                 response = await client.responses.create(**options)
                 observed_usage = _usage(_get(response, "usage"))
-                observed_request_id = str(_get(response, "_request_id", "") or _get(response, "id", ""))
+                observed_request_id = _response_id(response, attest=assessment)
                 observed_finish_reason = str(_get(response, "status", ""))
                 if time.monotonic() - started > self.timeout_policy.total_seconds:
                     raise TimeoutError("provider request exceeded total operation timeout")
                 terminal_error = _response_terminal_exception(
-                    response, self.configuration.provider
+                    response, self.configuration.provider, assessment=assessment,
                 )
                 if terminal_error is not None:
                     raise terminal_error
-                request_id = str(_get(response, "_request_id", "") or _get(response, "id", ""))
+                request_id = observed_request_id
                 usage = _usage(_get(response, "usage"))
                 self._emit(progress_callback, request, "request_accepted", attempt, request_id=request_id)
                 self._emit(progress_callback, request, "usage_updated", attempt, request_id=request_id, usage_status=usage.status, **usage.as_dict())
@@ -469,18 +508,22 @@ class OpenAIResponsesAdapter(_BaseAdapter):
                     usage=usage,
                     finish_reason=str(_get(response, "status", "")),
                     protocol="responses",
+                    observed_model=_observed_model(response, attest=assessment),
                 )
             stream = await client.responses.create(stream=True, **options)
             text_parts: list[str] = []
             final: Any = None
+            event_status = ""
             request_id = ""
             try:
                 async for event in stream:
                     event_type = str(_get(event, "type", _get(event, "event", "")))
                     if event_type in {"response.completed", "response.failed", "response.incomplete"}:
                         final = _get(event, "response")
+                        if assessment:
+                            event_status = event_type.removeprefix("response.")
                         observed_usage = _usage(_get(final, "usage"))
-                        observed_request_id = str(_get(final, "_request_id", "") or _get(final, "id", request_id))
+                        observed_request_id = _response_id(final, request_id, attest=assessment)
                         observed_finish_reason = str(_get(final, "status", ""))
                         self._emit(
                             progress_callback, request, "usage_updated", attempt,
@@ -491,6 +534,8 @@ class OpenAIResponsesAdapter(_BaseAdapter):
                         raise TimeoutError("provider stream exceeded total operation timeout")
                     if cancellation is not None:
                         cancellation.raise_if_cancelled()
+                    if event_status:
+                        break
                     if event_type == "response.created":
                         response = _get(event, "response")
                         request_id = str(_get(response, "id", ""))
@@ -513,9 +558,7 @@ class OpenAIResponsesAdapter(_BaseAdapter):
                     if inspect.isawaitable(final):
                         final = await final
                 observed_usage = _usage(_get(final, "usage"))
-                observed_request_id = str(
-                    _get(final, "_request_id", "") or _get(final, "id", request_id)
-                )
+                observed_request_id = _response_id(final, request_id, attest=assessment)
                 observed_finish_reason = str(_get(final, "status", ""))
                 self._emit(
                     progress_callback, request, "usage_updated", attempt,
@@ -523,7 +566,7 @@ class OpenAIResponsesAdapter(_BaseAdapter):
                     **observed_usage.as_dict(),
                 )
             terminal_error = _response_terminal_exception(
-                final, self.configuration.provider
+                final, self.configuration.provider, event_status=event_status, assessment=assessment,
             )
             if terminal_error is not None:
                 raise terminal_error
@@ -534,6 +577,7 @@ class OpenAIResponsesAdapter(_BaseAdapter):
                 usage=observed_usage,
                 finish_reason=str(_get(final, "status", "")),
                 protocol="responses",
+                observed_model=_observed_model(final, attest=assessment),
             )
         except AgentCancelled as exc:
             if exc.usage is None:

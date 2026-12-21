@@ -958,6 +958,42 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
             0.04,
         )
 
+    async def test_429_burst_halves_once_and_recovers_one_slot_per_success_window(self):
+        gate = agent_runtime._ProviderGate(8)
+        first_wave = await gate.acquire(CancellationToken())
+        await gate.rate_limited(first_wave, 0.01)
+        self.assertEqual(gate.limit, 8)
+        self.assertGreaterEqual(await gate.rate_limited(first_wave, 0.01), 0.99)
+        self.assertEqual(gate.limit, 4)
+        # Late responses in the original wave cannot tighten or restore capacity.
+        for _ in range(8):
+            await gate.rate_limited(first_wave, 0.01)
+            await gate.succeeded(first_wave)
+        self.assertEqual(gate.limit, 4)
+        await gate.release()
+        for expected_limit in range(5, 9):
+            for _ in range(expected_limit - 1):
+                await gate.succeeded(gate.generation)
+            self.assertEqual(gate.limit, expected_limit)
+        self.assertEqual(gate.adaptive_delay, 0)
+
+    async def test_short_429_retry_headers_do_not_bypass_gate_or_retry_budget(self):
+        slow = AgentProviderException(
+            AgentError("rate_limit", "slow", True, 429, retry_after_seconds=0.001)
+        )
+        adapter = FakeAdapter([slow, slow], max_concurrency=4)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = await self.runner(adapter, retry_policy=RetryPolicy(max_retries=1)).run(
+                request(), workdir=root, output_dir=root / "analysis"
+            )
+            events = [json.loads(line) for line in Path(result.events_file).read_text().splitlines()]
+        self.assertEqual((result.status, adapter.calls), ("failed", 2))
+        terminal = next(e["metadata"] for e in events if e["type"] == "request_failed")
+        self.assertEqual(terminal["provider_effective_concurrency"], 2)
+        self.assertGreaterEqual(terminal["provider_cooldown_seconds"], 0.99)
+        self.assertEqual(terminal["retry_after_seconds"], 0.001)
+
     async def test_distinct_provider_gates_do_not_block_each_other(self):
         arrived = 0
         barrier = asyncio.Event()

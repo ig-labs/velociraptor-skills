@@ -12,7 +12,10 @@ exact locations for this checkout.
 `logs usage`, bare `config`, `artifacts validate-schema` and the `setup`
 subcommands marked below before anything else. `cli._dispatch_main` handles the
 other commands that name `cli.py`; every other area goes to
-`legacy_cli._dispatch`, which is the live router despite its name.
+`legacy_cli._dispatch`, which is the live router despite its name. `cli.main`
+records the argument list it received (`common/invocation.py`, shared with the
+`python -m vraptor.cli` entry point the launchers use), so `investigate grant`
+and `revoke` can check that they lead it.
 
 | Command | Code |
 | --- | --- |
@@ -36,6 +39,7 @@ other commands that name `cli.py`; every other area goes to
 | `logs` | `logging/command.py:main` |
 | `ai setup, doctor, models, test, login`, `ai config` | `agent/manage.py`, `agent/command.py` (via `cli.py`) |
 | `reports`, `summarize` | `analyze/report_command.py`, `analyze/saved.py` (via `cli.py`) |
+| `investigate run, answer, start, act, status, events, report, list, catalogue, grant, revoke` | `investigate/cli.py:main` -> `investigate/planner.py` for `run`, `investigate/interaction.py` for answers, `investigate/driver.py` for actions |
 | `tools prep` | `resources/scripts/prep_dfir_tools.sh` (via `cli.py`) |
 
 ## Packages
@@ -48,7 +52,8 @@ other commands that name `cli.py`; every other area goes to
 | `autoruns/` | Autoruns GoldenDB build, review and publication | `golden.py` (~3.8k) |
 | `artifacts/` | Artifact selection policy, profiles, scenarios, schema checks | `inventory.py`, `profiles.py` |
 | `agent/` | AI provider configuration, runners and diagnostics | `config.py`, `runtime.py`, `manage.py` |
-| `logging/`, `common/` | Operation and token-usage logs; small shared helpers (`clock.py` UTC timestamps, `hashing.py` canonical JSON and SHA-256, `atomic_io.py` atomic writes) | |
+| `investigate/` | Investigation run store, grant ledger, typed actions, optional Deep Agents driver and the `investigate` CLI ([contract](investigation-run.md)) | `actions.py`, `store.py`, `authority.py`, `planner.py` |
+| `logging/`, `common/` | Operation and token-usage logs; small shared helpers (`clock.py` UTC timestamps, `hashing.py` canonical JSON and SHA-256, `atomic_io.py` atomic writes, `invocation.py` the command line `vraptor` received) | |
 | `resources/` | Packaged JSON policy, VQL, shell scripts, GoldenDB | |
 | top level | `api.py` (Velociraptor gRPC API), `settings.py`, `readiness.py`, `paths.py`, `case_layout.py` | |
 
@@ -64,6 +69,7 @@ Query `resources/windows-rmm-greyware.json` (~120 KB) one tool at a time with
 | Source | Main tests |
 | --- | --- |
 | `hunt/live.py` | `tests/test_live_hunt_analysis.py` |
+| `investigate/` | `tests/core/test_investigation_run.py`, `test_investigation_hunt_actions.py`, `test_investigation_surface.py`, `test_investigate_planner*.py` |
 | `analyze/coordinator.py`, `analyze/flow_runtime.py` | `tests/test_flow_analysis.py` |
 | `analyze/command.py`, `analyze/host.py` | `tests/test_collection_analysis.py`, core `test_core_collection_analysis_cli.py` |
 | `analyze/runtime.py` | `tests/test_collection_analysis_runtime.py` |

@@ -71,6 +71,12 @@
       "maximum_bytes": 1048576,
       "maximum_files_per_engagement": 4
     },
+    "flagged_evidence_item": {
+      "raw_rows": true,
+      "requires_source_ids": true,
+      "requires_exact": true,
+      "requires_bounded": true
+    },
     "exact_suspicious_context": {
       "raw_rows": true,
       "requires_source_ids": true,

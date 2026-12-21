@@ -10,7 +10,9 @@ from vraptor.analyze import time_scope as analysis_time_scope
 from vraptor.artifacts import policy as artifact_policy
 from vraptor.artifacts import profiles as artifact_profiles
 from vraptor.analyze import coordinator
+from vraptor.analyze import flow
 from vraptor.analyze import flow_runtime as runtime
+from vraptor.hunt import coverage as hunt_coverage
 
 
 def prepare_hunt(
@@ -18,6 +20,10 @@ def prepare_hunt(
     selected_artifacts: Iterable[str], policy: artifact_policy.ArtifactPolicySnapshot,
     limits: analysis_limits.AnalysisLimits, time_scope: analysis_time_scope.TimeScope,
     detection_regex: str = "", reported_result_rows: int = 0,
+    baseline_client_ids: set[str] | None = None,
+    baseline_captured_at: str = "",
+    targeted_client_count: int | None = None,
+    server_hunt_stats: dict[str, int] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Exhaust projected streams, count planned chunks, and publish only metadata.
@@ -28,7 +34,13 @@ def prepare_hunt(
     """
     limits.validate()
     cutoff = runtime.query_server_cutoff(api)
-    inventory = runtime.enumerate_hunt_flows(api, hunt_id)
+    all_flows = runtime.enumerate_hunt_flows(api, hunt_id, include_unidentified=True)
+    execution = hunt_coverage.execution_for_flows(
+        all_flows, baseline_client_ids, observed_at=flow.now_utc(), baseline_captured_at=baseline_captured_at,
+    )
+    if baseline_client_ids is None and targeted_client_count is not None and targeted_client_count >= 0:
+        execution["recorded_target_count"] = targeted_client_count
+    inventory = [row for row in all_flows if all(flow.flow_identifiers(row))]
     if reported_result_rows and not inventory:
         raise RuntimeError(f"Hunt {hunt_id} reports results but returned no flow inventory")
     artifacts = coordinator._inventory_artifacts(inventory, set(selected_artifacts))
@@ -96,18 +108,22 @@ def prepare_hunt(
         item["input_tokens"] += chunk["input_tokens"]
     # Publication happens only after the iterator and its terminal checks finish.
     destination = hunt_root / "analysis" / "analysis-preparation.json"
+    host_summary = hunt_coverage.summary_line(execution)
+    if server_hunt_stats:
+        host_summary += "\n" + hunt_coverage.server_stats_line(server_hunt_stats)
     result = dict(
         schema_version=1, action="hunt_prepared", status="prepared",
         hunt_id=hunt_id, ai_review_status="skipped", review_complete=False,
         result_review_coverage="not_reviewed", reviewed_row_count=0,
-        source_stream_complete=True, server_cutoff=cutoff,
+        source_stream_complete=True, server_cutoff=cutoff, host_execution=execution,
         acquired_row_count=acquired, row_count=sum(x["row_count"] for x in counts.values()),
         chunk_count=sum(x["chunk_count"] for x in counts.values()), artifacts=counts,
         artifact_policy=policy.metadata(), time_filter=provenance,
         source_aliases=aliases.get("source_aliases", {}), detection_regex=detection_regex,
         raw_evidence_persisted=False, analysis_plan_file=str(destination),
-        chat_summary=f"Hunt {hunt_id}: {acquired:,} rows prepared; AI review skipped. "
-                     f"Plan: {destination}",
+        chat_summary=f"Hunt {hunt_id}: {acquired:,} rows prepared; AI review skipped.\n"
+                     f"{host_summary}\nPlan: {destination}",
+        **({"server_hunt_stats": server_hunt_stats} if server_hunt_stats else {}),
     )
     atomic_io.write_json_atomic(destination, result, sort_keys=True)
     return result

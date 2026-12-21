@@ -1289,6 +1289,59 @@ class HuntWorkflowTest(unittest.TestCase):
         self.assertEqual(state["attempts"]["C.1"]["count"], 1)
         self.assertNotIn("last_queued_at", state["attempts"]["C.1"])
 
+    def test_missing_client_retry_with_a_call_policy_saves_no_policy(self):
+        module = load_module(WORKFLOW_PATH, "hunt_workflow_retry_call_policy")
+
+        class FakeApi:
+            def __init__(self):
+                self.calls = []
+
+            def query(self, vql, env=None, **kwargs):
+                self.calls.append(vql)
+                if "hunt_flows" in vql:
+                    return []
+                return [{"ClientId": "C.1", "Result": True}]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            hunt_root = Path(temp_dir) / "IR1" / "hunts" / "H.1"
+            policy = module.build_retry_policy(retry_after_hours=1, max_attempts=1, batch_size=100)
+            api = FakeApi()
+            result = module.retry_missing_clients(
+                api,
+                hunt_id="H.1",
+                hunt_root=hunt_root,
+                baseline={
+                    "captured_at": "2026-07-25T00:00:00Z",
+                    "targets": [{"client_id": "C.1"}],
+                },
+                current_time=module.datetime(
+                    2026, 7, 25, 2, 0, tzinfo=module.timezone.utc
+                ),
+                policy=policy,
+            )
+            policy_saved = module.retry_policy_path(hunt_root).exists()
+            state = json.loads(
+                module.retry_state_path(hunt_root).read_text(encoding="utf-8")
+            )
+            later = module.retry_missing_clients(
+                api,
+                hunt_id="H.1",
+                hunt_root=hunt_root,
+                baseline={
+                    "captured_at": "2026-07-25T00:00:00Z",
+                    "targets": [{"client_id": "C.1"}],
+                },
+                current_time=module.datetime(
+                    2026, 7, 26, 2, 0, tzinfo=module.timezone.utc
+                ),
+            )
+
+        self.assertEqual(result["queued_count"], 1)
+        self.assertEqual(result["policy_file"], "")
+        self.assertFalse(policy_saved)
+        self.assertEqual(state["attempts"]["C.1"]["count"], 1)
+        self.assertEqual(later["status"], "disabled")
+
     def test_retry_missing_command_configures_existing_hunt_without_api(self):
         module = load_module(WORKFLOW_PATH, "hunt_workflow_retry_command")
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1919,7 +1972,7 @@ class HuntWorkflowTest(unittest.TestCase):
             )
             row = {
                 "hunt_id": "H.manifest",
-                "hunt_description": "hunt without group marker",
+                "hunt_description": "case-test hunt without group marker",
             }
             with mock.patch.object(
                 module.generic,
@@ -1931,6 +1984,7 @@ class HuntWorkflowTest(unittest.TestCase):
                     hunt_id=None,
                     group="DR-manifest",
                     case_root=case_root,
+                    investigation_id="case-test",
                 )
 
         self.assertEqual(len(rows), 1)
@@ -2051,11 +2105,15 @@ class HuntWorkflowTest(unittest.TestCase):
             pass
 
         rows = [
-            {"hunt_id": "H.1", "hunt_description": "x dfir-group=DR-one"},
-            {"hunt_id": "H.2", "hunt_description": "x dfir-group=DR-two"},
+            {"hunt_id": "H.1", "hunt_description": "IR1234 dfir-group=DR-one"},
+            {"hunt_id": "H.2", "hunt_description": "IR1234 dfir-group=DR-two"},
+            {"hunt_id": "H.3", "hunt_description": "IR1234 dfir-group=DR-two-extra"},
+            {"hunt_id": "H.4", "hunt_description": "IR4321 dfir-group=DR-two"},
+            {"hunt_id": "H.5", "hunt_description": "IR1234 dfir-group=DR-two dfir-group=DR-one"},
+            {"hunt_id": "H.6", "hunt_description": "dfir-group=DR-two"},
         ]
         with mock.patch.object(module.generic, "query_hunts", return_value=rows):
-            result = module.discover_hunt_rows(FakeApi(), hunt_id=None, group="DR-two")
+            result = module.discover_hunt_rows(FakeApi(), hunt_id=None, group="DR-two", investigation_id="IR1234")
         self.assertEqual([item["hunt_id"] for item in result], ["H.2"])
 
     def test_run_without_group_reuses_best_exact_match_group(self):

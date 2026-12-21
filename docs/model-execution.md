@@ -406,7 +406,8 @@ Host, hunt, Autoruns and snapshot analysis accept the same optional settings:
 | Option | This invocation only |
 | --- | --- |
 | `--ai-config-file PATH` | Select an analyst configuration file. |
-| `--execution-profile NAME` | Select a saved AI profile, separate from artifact/task profiles. |
+| `--execution-profile NAME` | Select the default AI profile for this invocation. |
+| `--route-profile ROUTE=PROFILE` | Bind a named analysis route to a saved AI profile. Repeat for additional routes. |
 | `--model ID` | Override model ID / deployment name. |
 | `--reasoning-effort EFFORT` | Override the model's reasoning effort. |
 | `--max-input-tokens TOKENS\|max` | Set input or fill remaining context within the standard-price ceiling. |
@@ -429,6 +430,75 @@ allowed range fail before opening an API connection. Planning and execution shar
 the resolved limits, including downstream Autoruns review. CLI overrides take
 precedence over environment, profile and shared defaults, and never write TOML
 or dotenv files. Without overrides, existing runtime resolution is unchanged.
+
+### Analysis route profiles
+
+Model routing is automatic. Each stage uses its configured profile or the
+selected execution profile (`selection.default_profile` unless overridden).
+With no bindings, all four roles use that one profile. No switch is required.
+For example, given profiles named `triage` and `review`, use these bindings
+in the analyst TOML to separate chunk triage from prioritisation and final synthesis.
+
+```toml
+[routing]
+high-volume = "triage"
+reasoning = "review"
+synthesis = "review"
+```
+
+| Route | Model work |
+| --- | --- |
+| `high-volume` | Direct artifact and chunk review, chunk repair, Autoruns classification and the first stack pass. With split triage, it emits flags, references and notes. |
+| `reasoning` | Assessment of flagged evidence in split triage, artifact synthesis, specialized finding consolidation, group specialists, focused Autoruns review, stack field recommendations and the second stack pass. |
+| `synthesis` | Final host and hunt synthesis, including synthesis of saved candidates. |
+| `planner` | Next action for the optional [Deep Agents investigation planner](../docs/contracts/investigation-run.md#deep-agents-cli). |
+
+For each route, a repeatable `--route-profile ROUTE=PROFILE` binding takes
+precedence over `AI_SKILLS_ROUTE_<ROUTE>_PROFILE`, then the TOML binding.
+For `high-volume`, use `AI_SKILLS_ROUTE_HIGH_VOLUME_PROFILE`. In this example,
+`review` handles flag assessment and final synthesis. The planner uses the
+selected profile. To send it to `review` too, set `planner = "review"`.
+During routed execution, a request with a missing or unknown route logs a warning
+and uses the selected profile directly. Unknown route names and missing profile names fail configuration
+validation. Global overrides such as `--model` still apply across profiles.
+
+For `vraptor investigate run`, the planner requires an OpenAI or Azure OpenAI
+Responses profile with API key authentication. Set `--planner-profile NAME`
+to override only `planner` for this invocation. A separate planner profile
+leaves chunk review, reasoning and synthesis unchanged. Independent escalation
+review uses the explicit `--review-profile` supplied to `vraptor reassess --escalate`.
+
+Use `planner` in the TOML table, `--route-profile planner=PROFILE` on commands
+that accept route overrides, or `AI_SKILLS_ROUTE_PLANNER_PROFILE` in the
+environment.
+
+```sh
+vraptor ai config --format json --route-profile reasoning=review
+vraptor analyze --id CASE --request-id REQUEST --route-profile synthesis=review
+vraptor logs usage --id CASE --group-by route --group-by stage --json
+```
+
+`vraptor ai config --format summary` shows the contract for new work, configured
+roles and the effective model for each stage. In JSON, `analysis_routing.contract`
+names the contract, `analysis_routing.bindings` lists explicit bindings after
+overrides and `analysis_routing.profiles` includes all four roles.
+Set an optional `region` in each `[profiles.<name>]` table to record the deployment
+region. Different declared regions in the selected set, including the default
+execution, fail validation before model calls. Omitted regions are unspecified.
+
+An operation resolves its route bindings once and opens each profile's runner
+on first use. Set `max_input_tokens`, `max_analysis_item_tokens` (evidence)
+and `max_output_tokens` in each profile to bound its stages.
+Routes sharing a profile share its concurrency and in-flight token limits.
+Distinct profiles can run concurrently up to their respective limits.
+
+New analyses default to `triage-assessment`. The `high-volume` model flags
+evidence and the `reasoning` model reviews those flags and assigns priority.
+The same model can perform both passes. Set `AI_SKILLS_ANALYSIS_CONTRACT=legacy`
+to use the earlier review protocol. Leave the variable unset to resume saved
+work with its original contract. Routing applies with either contract.
+See [triage and assessment](../docs/reference/analysis-synthesis.md#triage-and-assessment)
+and [stage reuse](../docs/reference/analysis-synthesis.md#stage-routing-and-cache-reuse).
 
 ### Shared fallback table
 
@@ -651,13 +721,23 @@ reported as `context_window_exceeded` and a safety refusal as `refusal`. Validat
 inputs. Host, hunt and standalone
 analysis use the bounded envelope; runtime admission checks remain the final guard.
 
-The shared `MAX_CONCURRENCY` remains a scope ceiling, not an organisation-wide
-quota. `READ_TIMEOUT_SECONDS` controls stream idle/read time,
+Each profile's `max_concurrency` bounds its active calls in the analysis scope.
+`AI_SKILLS_ANALYST_AGENT_MAX_CONCURRENCY` overrides that setting for each profile.
+`READ_TIMEOUT_SECONDS` controls stream idle/read time,
 bounded by total `TIMEOUT_SECONDS`. Retries, safe error classification and output
 publication remain shared. Failed/incomplete/truncated outputs are not successful.
 
-`ai config` is offline. `ai doctor` checks configuration and installed
-dependencies and distinguishes credentials configured from authentication verified.
+Repeated HTTP 429 responses lower the effective concurrency of the provider
+gate shared by workers on the same event loop and route. The gate pauses new
+requests during cooldown, honors longer provider retry delays, and gradually
+restores capacity after successful requests. The configured concurrency ceiling
+and per-request retry budget still apply. Provider attempt diagnostics include
+`provider_effective_concurrency` and, on throttling, `provider_cooldown_seconds`.
+
+`ai config` is offline. `ai doctor` checks local configuration, credential
+presence and installed dependencies. With route bindings, it checks each distinct
+profile reachable through a route or the default fallback. Issues identify which
+profile and routes need configuration.
 `ai doctor --live` and `ai models` request account/model metadata, not inference.
 For Claude these commands use `claude auth status --json` with a ten-second
 timeout, returning only authentication status, never account details or raw

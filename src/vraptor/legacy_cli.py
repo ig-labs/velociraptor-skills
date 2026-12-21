@@ -65,9 +65,12 @@ HUNT_COMMAND_ROUTES = {
     "analyze": CommandRoute("hunt_workflow"),
     "analyze-saved": CommandRoute("hunt_analysis", strip_command=True),
     "native": CommandRoute("hunting", strip_command=True),
+    "monitor": CommandRoute("hunt_workflow"),
     "retry-missing": CommandRoute("hunt_workflow"),
     "run": CommandRoute("hunt_workflow"),
+    "resume": CommandRoute("hunt_workflow"),
     "snapshot": CommandRoute("hunt_workflow"),
+    "save-flags": CommandRoute("snapshot_flags", strip_command=True),
     "status": CommandRoute("hunt_workflow"),
 }
 
@@ -80,6 +83,9 @@ def invoke_route(route: CommandRoute, args: list[str]) -> int:
         return collection_analysis_cli.main(forwarded)
     if route.target == "hydrate_exports":
         return hydrate_exports.main(forwarded)
+    if route.target == "snapshot_flags":
+        from vraptor.hunt import snapshot_flags
+        return snapshot_flags.main(forwarded)
     if route.target == "hunt_analysis":
         return hunt_analysis.main(forwarded)
     if route.target == "hunt_workflow":
@@ -155,10 +161,13 @@ def _dispatch(args: list[str]) -> int:
         if not args or args[0] in {"-h", "--help", "help"}:
             print(
                 "Usage: vraptor mapped "
-                "<add-remote|status> [args]"
+                "<add-remote|status|server> [args]"
             )
             return 0
         command = args.pop(0)
+        if command == "server":
+            from vraptor import server_mapping
+            return server_mapping.main(args)
         if command == "add-remote":
             return run_bootstrap("add_remote_mapped_client.sh", args)
         if command == "status":

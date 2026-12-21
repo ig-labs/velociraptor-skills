@@ -31,6 +31,9 @@ from vraptor.collect import catalog as collection_catalog
 from vraptor.resources import resource_root
 assert artifact_policy.load_artifact_policy()
 assert collection_catalog.load_collection_policy()
+from vraptor.artifacts.linux import DISK_REVIEW_ARTIFACTS
+for name in DISK_REVIEW_ARTIFACTS.values():
+    assert (resource_root() / "artifacts" / (name + ".yaml")).is_file()
 assert autoruns_regex_db.load(resource_root()/"golden/autoruns-golden.sqlite")
 from vraptor.agent.profiles import load_agent_profile_config
 assert load_agent_profile_config()
@@ -125,7 +128,12 @@ def validate_install(root: Path):
         ["--help"], ["ai", "config", "--view", "defaults"],
         ["tools", "prep", "--help"], ["query", "--help"], ["clients", "--help"],
         ["artifacts", "--help"], ["collect", "--help"], ["analyze", "--help"],
-        ["hunt", "--help"], ["export", "--help"],
+        ["hunt", "--help"], ["hunt", "resume", "--help"], ["reports", "hunts", "--help"],
+        ["hunt", "status", "--help"], ["hunt", "native", "lookup", "--help"],
+        ["analysis-results", "--flagged", "--help"],
+        ["export", "--help"], ["export", "uploads", "--help"],
+        ["reports", "render", "--help"], ["investigate", "--help"], ["investigate", "catalogue"],
+        ["investigate", "run", "--help"], ["investigate", "answer", "--help"],
         ["setup", "init", "--id", "fixture", "--case-root", str(work / "investigations")],
     ]
     for entrypoint in ("vraptor", "dfir"):

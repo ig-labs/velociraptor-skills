@@ -2,8 +2,58 @@
   "schema_version": 1,
   "canonical_skill": "velociraptor-host-analysis",
   "source_of_truth": "Connected Velociraptor server artifact inventory and saved client flows",
+  "mapped_log_filter": "(?i)(^\\s*Defaults\\b|password|\\bpasswd\\b|passphrase|secret|token|api[_-]?key|private[_-]?key|credential|authorization:|bearer\\s+|://[^/\\s]+@|\\s-(p|u)\\s+|^\\s*([@0-9*]|Exec).*\\s[A-Z_][A-Z0-9_]*=|.{513})",
+  "disk_timeline": {
+    "mode": {
+      "required_capabilities": ["disk_timeline"],
+      "optional_capabilities": ["journal", "recent_logins"],
+      "requires_time_bounds": true,
+      "requires_focus": false
+    },
+    "capability": {
+      "mapped_only": true,
+      "purpose": "Correlate file modification, access and inode change times independently",
+      "mapped_scope": "FileFinder collects metadata for every match under the requested path without hashes or uploads. Analysis applies the open time interval separately to mtime, atime and ctime. The artifact omits birth time.",
+      "selection": "first_available",
+      "required_inputs": ["path_glob", "date_after", "date_before"],
+      "candidates": [
+        {
+          "artifact": "Linux.Search.FileFinder",
+          "parameter_map": {"path_glob": "SearchFilesGlob"},
+          "fixed_env": {
+            "SearchFilesGlobTable": "Glob\n",
+            "Calculate_Hash": "N",
+            "Upload_File": "N",
+            "LocalFilesystemOnly": "Y",
+            "DoNotFollowSymlinks": "Y"
+          }
+        }
+      ],
+      "volatility": "historical",
+      "limitations": "Only directory entries visible to the mapped file accessor are in scope. Device filters and symlink restrictions limit recursion. Access times depend on mount policy. Inode changes do not establish file creation."
+    }
+  },
+  "disk_review": {
+    "monitoring": {
+      "purpose": "Identify configured monitoring checks and schedules",
+      "mapped_scope": "Inspect selected OP5, Nagios, Naemon and NRPE configuration files for static identifiers and schedule fields.",
+      "limitations": "Templates, dynamic configuration and omitted arguments limit coverage. A configured check does not prove execution or explain a connection."
+    },
+    "persistence": {
+      "purpose": "Review PAM references, preload libraries and systemd timer configuration",
+      "mapped_scope": "Extract selected module and library basenames and timer settings from fixed configuration paths.",
+      "limitations": "Links, omitted arguments and unresolved drop-in precedence limit coverage. Configuration alone cannot establish enablement or execution."
+    },
+    "package-history": {
+      "purpose": "Review retained RPM package transactions",
+      "mapped_scope": "Inspect package metadata and extract recognised package actions from selected plain-text dnf.rpm.log and yum.log files.",
+      "limitations": "Retention, compression, size limits and unsupported formats can hide transactions. Preserve source timestamps and corroborate missing years and offsets."
+    }
+  },
   "modes": {
     "triage": {
+      "recommended_capabilities": ["autoruns"],
+      "mapped_capabilities": ["disk_identity"],
       "required_capabilities": [
         "identity",
         "users",
@@ -22,6 +72,8 @@
       "requires_focus": false
     },
     "standard": {
+      "recommended_capabilities": ["autoruns"],
+      "mapped_capabilities": ["disk_identity", "disk_sudoers", "disk_cron", "disk_systemd"],
       "required_capabilities": [
         "identity",
         "users",
@@ -47,6 +99,7 @@
       "requires_focus": false
     },
     "deep": {
+      "mapped_capabilities": ["disk_identity"],
       "required_capabilities": [
         "identity",
         "users"
@@ -70,6 +123,8 @@
   },
   "focuses": {
     "persistence": {
+      "recommended_capabilities": ["autoruns"],
+      "mapped_capabilities": ["disk_sudoers", "disk_cron", "disk_systemd"],
       "required_capabilities": [
         "cron",
         "services",
@@ -144,7 +199,72 @@
     }
   },
   "capabilities": {
+    "disk_identity": {
+      "mapped_only": true,
+      "purpose": "Hostname and operating system release fields on the mapped disk",
+      "selection": "first_available",
+      "candidates": [
+        {
+          "artifact": "Linux.Sys.LogHunter",
+          "fixed_env": {
+            "TargetFiles": "/{etc/hostname,etc/os-release,usr/lib/os-release,etc/redhat-release}",
+            "SearchRegex": "^([A-Za-z0-9][A-Za-z0-9_.-]{0,252}|(NAME|PRETTY_NAME|ID|ID_LIKE|VERSION|VERSION_ID|VERSION_CODENAME|VARIANT|VARIANT_ID|BUILD_ID)=.{1,240}|[A-Za-z][A-Za-z0-9 ._-]{0,80} release [0-9][A-Za-z0-9 ._()-]{0,80})$"
+          }
+        }
+      ],
+      "volatility": "snapshot",
+      "limitations": "Compare disk hostname and release files with the image binding. The mapper architecture and uptime describe the helper."
+    },
+    "disk_sudoers": {
+      "mapped_only": true,
+      "purpose": "Local sudo rules, aliases and includes",
+      "selection": "first_available",
+      "candidates": [
+        {
+          "artifact": "Linux.Sys.LogHunter",
+          "fixed_env": {
+            "TargetFiles": "/etc/{sudoers,sudoers.d/*}",
+            "SearchRegex": "^\\s*([@#]include(dir)?\\s+[^\\s#]|(User|Host|Runas|Cmnd)_Alias\\s+[A-Z]|[^#;@=\\s]+\\s+[^#;=\\s]+\\s*=)"
+          }
+        }
+      ],
+      "volatility": "snapshot",
+      "limitations": "Correlate with disk groups and users. Continuations, Defaults and external includes can affect effective privileges."
+    },
+    "disk_cron": {
+      "mapped_only": true,
+      "purpose": "Local cron schedule entries without script uploads",
+      "selection": "first_available",
+      "candidates": [
+        {
+          "artifact": "Linux.Sys.LogHunter",
+          "fixed_env": {
+            "TargetFiles": "/{etc/crontab,etc/cron.d/*,var/spool/cron/*,var/spool/cron/crontabs/*}",
+            "SearchRegex": "(?i)^\\s*(@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)|[-0-9*,/]+\\s+[-0-9*,/]+\\s+[-0-9*,/?LW]+\\s+[-0-9*,/A-Z]+\\s+[-0-9*,/#?A-Z]+)\\s+[^#\\s]"
+          }
+        }
+      ],
+      "volatility": "snapshot",
+      "limitations": "Review only schedule lines. Cron environment declarations, referenced scripts and proof of execution require separate evidence."
+    },
+    "disk_systemd": {
+      "mapped_only": true,
+      "purpose": "Local systemd service and timer directives",
+      "selection": "first_available",
+      "candidates": [
+        {
+          "artifact": "Linux.Sys.LogHunter",
+          "fixed_env": {
+            "TargetFiles": "/etc/systemd/system/*.{service,timer}",
+            "SearchRegex": "^\\s*(Exec(Start(Pre|Post)?|Stop(Post)?|Reload|Condition)|User|Group|WorkingDirectory|OnCalendar|OnActiveSec|OnBootSec|OnStartupSec|OnUnit(Active|Inactive)Sec|Unit|WantedBy|RequiredBy|Persistent)\\s*=\\s*\\S"
+          }
+        }
+      ],
+      "volatility": "snapshot",
+      "limitations": "Top-level local service and timer files only. Drop-ins, vendor units and linked files may be absent. Configuration alone cannot prove activation or execution."
+    },
     "identity": {
+      "mapped_exclusion": "Client system information and interfaces describe the mapper. Verify disk identity using the mapping record and the image's /etc/hostname.",
       "purpose": "System, OS, interface, and client identity",
       "selection": "first_available",
       "candidates": [
@@ -178,11 +298,18 @@
       "limitations": "Correlate privileged groups with account and authentication evidence."
     },
     "recent_logins": {
+      "mapped_scope": "WTMP covers all supported session types without username exclusions. The 100000-day lookback uses the mapper clock. Only the first 10000 records per file are parsed. Check retention and rotation before assessing coverage.",
       "purpose": "WTMP-backed login and logout history",
       "selection": "first_available",
       "candidates": [
         {
-          "artifact": "Linux.Sys.LastUserLogin"
+          "artifact": "Linux.Sys.LastUserLogin",
+          "mapped_env": {
+            "LoginType": "All Sessions",
+            "recent_x_days": "100000",
+            "excluded_users": "a^",
+            "MaxCount": "10000"
+          }
         }
       ],
       "volatility": "historical",
@@ -200,11 +327,15 @@
       "limitations": "Auth-log parsing is format and retention dependent and has no native time-bound parameter; deterministically post-filter bounded investigations and treat zero rows as no proof of no SSH activity."
     },
     "authorized_keys": {
+      "mapped_scope": "Review authorized_keys files under /root and /home/* without uploading them. Nonstandard home directories may be outside scope.",
       "purpose": "SSH authorized-key persistence and access review",
       "selection": "first_available",
       "candidates": [
         {
           "artifact": "Linux.Ssh.AuthorizedKeys",
+          "mapped_env": {
+            "sshKeyFilesGlob": "/{root,home/*}/.ssh/authorized_keys*"
+          },
           "fixed_env": {
             "AlsoUpload": "N"
           }
@@ -214,6 +345,8 @@
       "limitations": "A key is not unauthorized without owner, scope, provenance, and expected-use context."
     },
     "private_keys": {
+      "mapped_exclusion": "Sensitive private-key inspection is outside the reviewed disk profile.",
+      "explicit_only": true,
       "purpose": "Targeted SSH private-key exposure review",
       "selection": "first_available",
       "candidates": [
@@ -236,6 +369,8 @@
       "limitations": "History may be disabled, truncated, edited, shell-specific, or missing timestamps."
     },
     "cron": {
+      "mapped_exclusion": "The artifact uploads raw cron files and scripts. Review any schedule lines selected by LogHunter separately.",
+      "explicit_only": true,
       "purpose": "Cron and at persistence",
       "selection": "first_available",
       "candidates": [
@@ -244,7 +379,7 @@
         }
       ],
       "volatility": "snapshot",
-      "limitations": "Validate commands, owners, included scripts, symlinks, and package provenance."
+      "limitations": "The artifact uploads cron files and scripts. Obtain explicit authorisation for raw file uploads. Validate commands, owners, included scripts, symlinks, and package provenance."
     },
     "services": {
       "purpose": "Systemd service state",
@@ -257,7 +392,23 @@
       "volatility": "live",
       "limitations": "Systemctl output is live and may not cover non-systemd init systems or disabled unit files."
     },
+    "autoruns": {
+      "purpose": "Linux autostart and persistence registrations on a verified live client",
+      "selection": "first_available",
+      "candidates": [
+        {
+          "artifact": "Linux.Sysinternals.Autoruns",
+          "fixed_env": {
+            "All": "Y",
+            "CalculateHashes": "Y"
+          }
+        }
+      ],
+      "volatility": "live",
+      "limitations": "Runs a tool with EXECVE and FILESYSTEM_WRITE on the live host. The bundled amd64/arm64 build requires glibc 2.28+ and xz_decompress() or xz. Verify the server tool and permissions. Registration does not prove execution. Record unsupported categories and partial scan diagnostics as coverage gaps."
+    },
     "suid": {
+      "mapped_scope": "The default setuid/setgid search covers /usr/** only.",
       "purpose": "Setuid and setgid executable review",
       "selection": "first_available",
       "candidates": [
@@ -269,6 +420,7 @@
       "limitations": "Compare against distro/package baselines; SUID presence alone is not malicious."
     },
     "immutable_files": {
+      "mapped_exclusion": "The raw ext4 accessor cannot assume the filesystem mapping used by the file accessor.",
       "purpose": "Targeted immutable-file review",
       "selection": "first_available",
       "required_inputs": [
@@ -290,6 +442,7 @@
       "limitations": "Ext4-specific low-level parsing and bounded paths are required."
     },
     "root_users": {
+      "mapped_exclusion": "The artifact runs id on the mapper. Use disk account and group records, and verify sudoers separately.",
       "purpose": "Sudo-group account review",
       "selection": "first_available",
       "candidates": [
@@ -356,6 +509,7 @@
       "limitations": "Current local-neighbor cache only."
     },
     "packages": {
+      "mapped_exclusion": "The package artifacts execute commands or use a local service socket on the mapper.",
       "purpose": "Distro-specific installed package inventory",
       "selection": "first_applicable",
       "candidates": [
@@ -376,6 +530,7 @@
       "limitations": "Select only the target distro; package presence is not execution evidence."
     },
     "journal": {
+      "mapped_scope": "Only persistent /var/log/journal files are in scope. Volatile /run data is excluded.",
       "purpose": "Time-bounded systemd journal review",
       "selection": "first_available",
       "required_inputs": [
@@ -385,6 +540,9 @@
       "candidates": [
         {
           "artifact": "Linux.Forensics.Journal",
+          "mapped_env": {
+            "JournalGlob": "/var/log/journal/*/*.journal{,~}"
+          },
           "parameter_map": {
             "date_after": "DateAfter",
             "date_before": "DateBefore"
@@ -408,6 +566,9 @@
       "candidates": [
         {
           "artifact": "Linux.Search.FileFinder",
+          "mapped_env": {
+            "SearchFilesGlobTable": "Glob\n"
+          },
           "parameter_map": {
             "date_after": "MoreRecentThan",
             "date_before": "ModifiedBefore",
@@ -433,6 +594,9 @@
       "candidates": [
         {
           "artifact": "Linux.Search.FileFinder",
+          "mapped_env": {
+            "SearchFilesGlobTable": "Glob\n"
+          },
           "parameter_map": {
             "path_glob": "SearchFilesGlob",
             "date_after": "MoreRecentThan",
@@ -467,6 +631,7 @@
       "limitations": "Anomaly criteria are broad leads; never treat hidden or large files as malicious by default."
     },
     "yara_process": {
+      "explicit_only": true,
       "purpose": "Targeted process-memory YARA follow-up",
       "selection": "first_available",
       "required_inputs": [
@@ -519,6 +684,9 @@
       "candidates": [
         {
           "artifact": "Linux.Search.FileFinder",
+          "mapped_env": {
+            "SearchFilesGlobTable": "Glob\n"
+          },
           "parameter_map": {
             "log_glob": "SearchFilesGlob"
           },
@@ -544,6 +712,9 @@
       "candidates": [
         {
           "artifact": "Linux.Search.FileFinder",
+          "mapped_env": {
+            "SearchFilesGlobTable": "Glob\n"
+          },
           "parameter_map": {
             "web_root": "SearchFilesGlob",
             "date_after": "MoreRecentThan",

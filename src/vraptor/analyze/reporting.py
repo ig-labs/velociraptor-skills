@@ -236,6 +236,7 @@ def run_with_policy(argv, dispatch):
         ["hunt", "run"],
         ["hunt", "analyze-saved"],
         ["collect", "analyze"],
+        ["investigate", "act"],
     )
     if not report_override and not render_command:
         return dispatch(forwarded)

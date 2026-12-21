@@ -3,11 +3,16 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from vraptor.artifacts import linux as linux_host_profile
+from vraptor.artifacts.linux_inventory import validate_inventory
+from vraptor.common.hashing import sha256_json
 
 
 class LinuxHostProfileTest(unittest.TestCase):
@@ -27,6 +32,7 @@ class LinuxHostProfileTest(unittest.TestCase):
                 seen.add(artifact)
                 parameters = sorted(
                     set(candidate.get("fixed_env", {}))
+                    | set(candidate.get("mapped_env", {}))
                     | set(candidate.get("parameter_map", {}).values())
                 )
                 rows.append(
@@ -115,6 +121,326 @@ class LinuxHostProfileTest(unittest.TestCase):
             "live_process",
             {item["capability"] for item in plan["selected"]},
         )
+
+    def test_autoruns_only_on_applicable_live_profiles(self):
+        for target, mode, focuses, expected in (
+            ("live", "triage", [], True),
+            ("live", "standard", [], True),
+            ("live", "deep", ["persistence"], True),
+            ("live", "deep", ["authentication"], False),
+            (None, "standard", [], False),
+            ("mapped-disk", "triage", [], False),
+            ("mapped-disk", "standard", [], False),
+            ("mapped-disk", "deep", ["persistence"], False),
+        ):
+            with self.subTest(target=target, mode=mode, focuses=focuses):
+                result = linux_host_profile.build_plan(
+                    inventory_rows=self.inventory_rows(), inventory_sha256="abc",
+                    mode=mode, target_mode=target, focuses=focuses,
+                )
+                selected = {item["capability"]: item for item in result["selected"]}
+                self.assertEqual(result["status"], "ready")
+                self.assertEqual("autoruns" in selected, expected)
+                if expected:
+                    item = selected["autoruns"]
+                    self.assertEqual(item["artifact"], "Linux.Sysinternals.Autoruns")
+                    self.assertEqual(item["env"], {"All": "Y", "CalculateHashes": "Y"})
+                    self.assertFalse(item["required"])
+                if target == "mapped-disk":
+                    self.assertIn("autoruns", result["not_applicable"])
+                    self.assertIn("services", result["not_applicable"])
+                    self.assertTrue(all(item["volatility"] != "live" for item in selected.values()))
+
+    def test_disk_omits_helper_identity_commands_and_uploads_before_inventory_lookup(self):
+        omitted = {"Generic.Client.Info", "Linux.Users.RootUsers", "Linux.Sys.Crontab",
+                   "Linux.Sys.Services", "Linux.Sysinternals.Autoruns", "Linux.Mounts"}
+        for mode, focuses in (("triage", []), ("standard", []), ("deep", ["authentication", "persistence"])):
+            with self.subTest(mode=mode):
+                plan = linux_host_profile.build_plan(
+                    inventory_rows=self.inventory_rows(omit=omitted), inventory_sha256="abc",
+                    mode=mode, focuses=focuses, target_mode="mapped-disk", include_optional=["all"],
+                )
+                self.assertEqual(plan["status"], "ready")
+                self.assertIn("identity", plan["not_applicable"])
+                if mode != "triage":
+                    self.assertIn("root_users", plan["not_applicable"])
+                notes = " ".join(plan["selection_notes"])
+                self.assertIn("/etc/hostname", notes)
+                self.assertIn("WTMP", notes)
+                selected = {item["artifact"]: item for item in plan["selected"]}
+                self.assertTrue(set(selected).isdisjoint(omitted))
+                self.assertTrue(all("ensure_command" not in row and "check_command" not in row
+                                    for row in selected.values()))
+                self.assertEqual(selected["Linux.Sys.LastUserLogin"]["env"], {
+                    "LoginType": "All Sessions", "recent_x_days": "100000",
+                    "excluded_users": "a^", "MaxCount": "10000",
+                })
+
+    def test_disk_blocked_explicit_sources_never_fall_back_to_live(self):
+        for mode, focuses, capability in (
+            ("standard", [], "packages"), ("deep", ["authentication"], "root_users"),
+            ("deep", ["authentication"], "private_keys"), ("deep", ["persistence"], "immutable_files"),
+        ):
+            with self.subTest(capability=capability):
+                plan = linux_host_profile.build_plan(
+                    inventory_rows=self.inventory_rows(), inventory_sha256="abc", mode=mode,
+                    focuses=focuses, target_mode="mapped-disk", include_optional=[capability], distro="rhel",
+                )
+                self.assertEqual(plan["status"], "incomplete")
+                self.assertIn(capability, plan["not_applicable"])
+                self.assertNotIn(capability, {item["capability"] for item in plan["selected"]})
+                self.assertTrue(any(reason.startswith(capability + ":") for reason in plan["blockers"]))
+
+    def test_live_selection_retains_identity_and_existing_defaults(self):
+        plan = linux_host_profile.build_plan(
+            inventory_rows=self.inventory_rows(), inventory_sha256="abc", mode="standard",
+            target_mode="live", include_optional=["packages"], distro="rhel",
+        )
+        self.assertEqual(plan["status"], "ready")
+        selected = {item["artifact"]: item["env"] for item in plan["selected"]}
+        self.assertIn("Generic.Client.Info", selected)
+        self.assertIn("Linux.Users.RootUsers", selected)
+        self.assertIn("Linux.RHEL.Packages", selected)
+        self.assertEqual(selected["Linux.Sys.LastUserLogin"], {})
+        self.assertEqual(selected["Linux.Ssh.AuthorizedKeys"], {"AlsoUpload": "N"})
+
+    def test_disk_execution_keeps_history_without_inventing_or_ignoring_dates(self):
+        options = dict(inventory_rows=self.inventory_rows(), inventory_sha256="abc", mode="deep",
+                       focuses=["execution"])
+        plan = linux_host_profile.build_plan(**options, target_mode="mapped-disk")
+        self.assertEqual(plan["status"], "ready")
+        self.assertEqual({item["capability"] for item in plan["selected"]}, {"users", "bash_history", "disk_identity"})
+        self.assertIn("journal: omitted", " ".join(plan["optional_gaps"]))
+        self.assertEqual(linux_host_profile.build_plan(**options, target_mode="live")["status"], "incomplete")
+        inputs = {"date_after": "2026-08-01T10:00:00Z"}
+        partial = linux_host_profile.build_plan(**options, target_mode="mapped-disk", inputs=inputs)
+        self.assertEqual(partial["status"], "incomplete")
+        inputs["date_before"] = "2026-08-02T10:00:00Z"
+        bounded = linux_host_profile.build_plan(**options, target_mode="mapped-disk", inputs=inputs)
+        self.assertEqual(bounded["status"], "ready")
+        journal = next(item for item in bounded["selected"] if item["capability"] == "journal")
+        self.assertEqual(journal["env"]["JournalGlob"], "/var/log/journal/*/*.journal{,~}")
+        self.assertEqual(journal["env"]["AlsoUpload"], "N")
+
+    def test_disk_file_search_keeps_only_requested_globs(self):
+        plan = linux_host_profile.build_plan(
+            inventory_rows=self.inventory_rows(), inventory_sha256="abc", mode="deep",
+            focuses=["filesystem"], target_mode="mapped-disk", inputs={"path_glob": "/etc/systemd/**"},
+        )
+        self.assertEqual(plan["status"], "ready")
+        search = next(item for item in plan["selected"] if item["capability"] == "file_search")
+        self.assertEqual(search["env"]["SearchFilesGlobTable"], "Glob\n")
+        self.assertEqual(search["env"]["SearchFilesGlob"], "/etc/systemd/**")
+        self.assertEqual(search["env"]["Upload_File"], "N")
+
+    def test_disk_configuration_searches_are_scoped_and_skip_sensitive_lines(self):
+        plan = linux_host_profile.build_plan(
+            inventory_rows=self.inventory_rows(), inventory_sha256="abc", mode="standard",
+            target_mode="mapped-disk",
+        )
+        queries = {row["capability"]: row["env"] for row in plan["selected"]
+                   if row["artifact"] == "Linux.Sys.LogHunter"}
+        cases = {
+            "disk_identity": (
+                "/{etc/hostname,etc/os-release,usr/lib/os-release,etc/redhat-release}",
+                ["example-node", "ID=rocky", "Rocky Linux release 8.10 (Green Obsidian)"],
+                ["HOME_URL=https://example.org", "PRETTY_NAME=token=example"],
+            ),
+            "disk_sudoers": (
+                "/etc/{sudoers,sudoers.d/*}",
+                ["%ops ALL=(ALL) NOPASSWD: /bin/true", "root ALL=(ALL:ALL) ALL", "#includedir /etc/sudoers.d"],
+                ["# comment", "Defaults secure_path = /bin", "%ops ALL=(ALL) /bin/task --passwd=example"],
+            ),
+            "disk_cron": (
+                "/{etc/crontab,etc/cron.d/*,var/spool/cron/*,var/spool/cron/crontabs/*}",
+                ["*/10 * * * * root /bin/task", "@reboot /bin/task"],
+                ["MAILTO=root", "# * * * * * /bin/task", "@hourly /bin/task --api-key example",
+                 "* * * * * root ENV_VAR=example /bin/task", "* * * * * root /bin/task " + "x" * 500],
+            ),
+            "disk_systemd": (
+                "/etc/systemd/system/*.{service,timer}",
+                ["ExecStart=/bin/task", "ExecStartPre=/bin/task", "OnCalendar=hourly", "User=root"],
+                ["Environment=VAR=example", "EnvironmentFile=/tmp/config", "ExecStart=/bin/task --password abc"],
+            ),
+        }
+        self.assertEqual(set(queries), set(cases))
+        for capability, (glob, expected, excluded) in cases.items():
+            with self.subTest(capability=capability):
+                env = queries[capability]
+                self.assertEqual(env["TargetFiles"], glob)
+                lines = [line for line in expected + excluded if re.search(env["SearchRegex"], line)
+                         and not re.search(env["FilterRegex"], line)]
+                self.assertEqual(lines, expected)
+
+    def test_missing_disk_configuration_searches_degrade_without_live_fallback(self):
+        for mode, focus, expected in (
+            ("triage", [], {"disk_identity"}),
+            ("deep", ["persistence"], {"disk_identity", "disk_cron", "disk_systemd", "disk_sudoers"}),
+        ):
+            with self.subTest(mode=mode):
+                plan = linux_host_profile.build_plan(
+                    inventory_rows=self.inventory_rows(omit={"Linux.Sys.LogHunter"}), inventory_sha256="abc",
+                    mode=mode, target_mode="mapped-disk", focuses=focus,
+                )
+                self.assertEqual(plan["status"], "ready")
+                self.assertEqual({gap.partition(":")[0] for gap in plan["optional_gaps"]}, expected)
+                selected = {row["capability"] for row in plan["selected"]}
+                self.assertIn("users", selected)
+                self.assertFalse({"identity", "cron", "root_users", "services", "autoruns"} & selected)
+
+    def test_missing_or_incompatible_autoruns_is_a_gap_unless_required(self):
+        missing = self.inventory_rows(omit={"Linux.Sysinternals.Autoruns"})
+        for extra in ([], [{"name": "Linux.Sysinternals.Autoruns", "parameter_names": ["All"]}]):
+            for required in (False, True):
+                with self.subTest(extra=extra, required=required):
+                    result = linux_host_profile.build_plan(
+                        inventory_rows=missing + extra, inventory_sha256="abc",
+                        mode="triage", target_mode="live",
+                        include_optional=["autoruns"] if required else [],
+                    )
+                    self.assertEqual(result["status"], "incomplete" if required else "ready")
+                    self.assertIn("autoruns:", " ".join(result["blockers" if required else "optional_gaps"]))
+                    self.assertNotIn("autoruns", {item["capability"] for item in result["selected"]})
+
+    def test_explicit_autoruns_cannot_override_target_mode(self):
+        result = linux_host_profile.build_plan(
+            inventory_rows=self.inventory_rows(), inventory_sha256="abc",
+            mode="triage", target_mode="mapped-disk", include_optional=["autoruns"],
+        )
+        self.assertEqual(result["status"], "incomplete")
+        self.assertIn("autoruns", result["not_applicable"])
+        self.assertNotIn("Linux.Sysinternals.Autoruns", json.dumps(result["selected"]))
+
+    def test_autoruns_alternate_root_defaults_block_preview_and_live_preflight(self):
+        name = "Linux.Sysinternals.Autoruns"
+        rows = self.inventory_rows()
+        exported = next(row for row in rows if row["name"] == name)
+        exported["parameter_names"].append("Root")
+        parameters = [{"name": key} for key in exported["parameter_names"]]
+        parameters[-1]["default"] = "/mnt/alternate"
+        exported["parameters_json"] = json.dumps(parameters)
+        plan = linux_host_profile.build_plan(
+            inventory_rows=rows, inventory_sha256="abc", mode="triage", target_mode="live",
+        )
+        self.assertEqual(plan["status"], "ready")
+        self.assertIn("Root default", " ".join(plan["optional_gaps"]))
+        self.assertNotIn(name, {row["artifact"] for row in plan["selected"]})
+
+        # Live preflight checks the server again even when the saved plan omitted Root.
+        api = Mock()
+        api.query.return_value = [{"name": name, "parameters": parameters}]
+        specs = [SimpleNamespace(artifact=name, env={"All": "Y", "CalculateHashes": "Y"})]
+        self.assertIn(name, validate_inventory(api, specs, recommended=[name]))
+        with self.assertRaisesRegex(RuntimeError, "Root default"):
+            validate_inventory(api, specs)
+        parameters[-1]["default"] = ""
+        api.query.return_value[0]["tools"] = [
+            {"name": "AutorunsLinux_" + arch, "expected_hash": "b" * 64} for arch in ("amd64", "arm64")
+        ]
+        self.assertFalse(validate_inventory(api, specs))
+
+    def test_bulk_selection_does_not_opt_in_to_sensitive_deep_sources(self):
+        result = linux_host_profile.build_plan(
+            inventory_rows=self.inventory_rows(), inventory_sha256="abc",
+            mode="deep", target_mode="live", focuses=["authentication", "execution"],
+            include_optional=["all"],
+            inputs={"date_after": "2026-09-10T12:00:00Z", "date_before": "2026-09-10T13:00:00Z"},
+        )
+        self.assertEqual(result["status"], "ready")
+        self.assertFalse({"private_keys", "yara_process"} & set(result["included_optional_capabilities"]))
+        self.assertIn("live_process", result["included_optional_capabilities"])
+
+    def test_cron_uploads_require_explicit_scope_in_tracked_plans(self):
+        for mode, focus in (("triage", []), ("standard", []), ("deep", ["persistence"])):
+            for target in ("live", "mapped-disk"):
+                with self.subTest(mode=mode, target=target):
+                    options = dict(
+                        mode=mode, target_mode=target, focuses=focus,
+                        inventory_rows=self.inventory_rows(), inventory_sha256="abc",
+                    )
+                    result = linux_host_profile.build_plan(**options)
+                    self.assertEqual(result["status"], "ready")
+                    self.assertIn("raw cron files", " ".join(result["selection_notes"]))
+                    self.assertNotIn("cron", {item["capability"] for item in result["selected"]})
+                    explicit = linux_host_profile.build_plan(**options, include_optional=["cron"])
+                    if target == "mapped-disk":
+                        self.assertEqual(explicit["status"], "incomplete")
+                        self.assertIn("cron", explicit["not_applicable"])
+                        self.assertNotIn("cron", {item["capability"] for item in explicit["selected"]})
+                        continue
+                    cron = next(item for item in explicit["selected"] if item["capability"] == "cron")
+                    self.assertTrue(cron["required"])
+        bulk = linux_host_profile.build_plan(
+            inventory_rows=self.inventory_rows(), inventory_sha256="abc", mode="triage",
+            target_mode="live", include_optional=["all"],
+        )
+        self.assertNotIn("cron", {item["capability"] for item in bulk["selected"]})
+
+    def test_validated_plan_rebuilds_selection_and_checks_binding_and_inventory(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            inventory = folder / "artifact_definitions_inventory.json"
+            inventory.write_text(json.dumps(self.inventory_rows()))
+            summary = folder / "artifact_definitions_inventory_summary.json"
+            binding = {"org_id": "root", "api_client_fingerprint": "sha256:" + "a" * 64}
+            summary.write_text(json.dumps({"org_id": "root", "cache_identity": binding}))
+            output = folder / "triage.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = linux_host_profile.main([
+                    "--inventory", str(inventory), "--id", "IR1234", "--client-id", "C.1234",
+                    "--target-mode", "live", "--mode", "triage", "--output", str(output),
+                    "--include-optional", "live_network",
+                ])
+            self.assertEqual(code, 0)
+            original = output.read_text()
+            load = linux_host_profile.load_validated_plan
+            scope = {"investigation_id": "IR1234", "client_id": "C.1234"}
+            plan = load(output, **scope)
+            self.assertEqual(plan, json.loads(original))
+            self.assertEqual(plan["inventory_binding"], binding)
+            for mismatch in ({"client_id": "C.5678"}, {"investigation_id": "IR5678"}):
+                with self.assertRaisesRegex(RuntimeError, "same exact"):
+                    load(output, **(scope | mismatch))
+
+            # Even recomputing the digest cannot introduce a parameter outside the installed policy.
+            autoruns = next(item for item in plan["selected"] if item["capability"] == "autoruns")
+            autoruns["env"]["Root"] = "/mnt/evidence"
+            output.write_text(json.dumps(plan))
+            with self.assertRaisesRegex(RuntimeError, "hash mismatch"):
+                load(output, **scope)
+            del plan["plan_file"], plan["plan_sha256"]
+            plan["plan_sha256"] = sha256_json(plan)
+            output.write_text(json.dumps(plan))
+            with self.assertRaisesRegex(RuntimeError, "differs"):
+                load(output, **scope)
+
+            output.write_text(original)
+            summary.unlink()
+            with self.assertRaisesRegex(RuntimeError, "differs"):
+                load(output, **scope)
+            summary.write_text(json.dumps({"org_id": "root", "cache_identity": binding}))
+            inventory.write_text(json.dumps(self.inventory_rows(omit={"Linux.Sys.Users"})))
+            with self.assertRaisesRegex(RuntimeError, "differs"):
+                load(output, **scope)
+
+    def test_legacy_or_blocked_plans_cannot_be_submitted_as_a_group(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            inventory = Path(tmpdir) / "inventory.json"
+            output = Path(tmpdir) / "plan.json"
+            for extra, omit, reason in (
+                ([], set(), "target-mode"),
+                (["--target-mode", "live"], {"Linux.Sys.Users"}, "incomplete"),
+            ):
+                inventory.write_text(json.dumps(self.inventory_rows(omit=omit)))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    linux_host_profile.main([
+                        "--inventory", str(inventory), "--id", "IR1234",
+                        "--client-id", "C.1234", "--mode", "triage", "--output", str(output), *extra,
+                    ])
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    linux_host_profile.load_validated_plan(
+                        output, investigation_id="IR1234", client_id="C.1234",
+                    )
 
     def test_missing_required_inventory_capability_fails_closed(self):
         plan = linux_host_profile.build_plan(

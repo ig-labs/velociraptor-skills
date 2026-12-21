@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import json
 import os
@@ -180,11 +181,15 @@ def test_claude_sdk_uses_real_options_with_mocked_execution(effort, monkeypatch)
         "claude"  # Exercise argument generation without a login/process.
     )
     command = transport._build_command()
-    assert command[command.index("--tools") + 1] == ""
-    assert "--setting-sources=" in command and "--strict-mcp-config" in command
-    assert "--no-session-persistence" in command
-    if effort:
-        assert command[command.index("--effort") + 1] == effort
+    # SDK releases use both "--flag value" and "--flag=value".
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--tools", required=True)
+    parser.add_argument("--setting-sources", required=True)
+    parser.add_argument("--effort")
+    flags, _ = parser.parse_known_args(command[1:])
+    assert flags.tools == "" and flags.setting_sources == ""
+    assert flags.effort == (effort or None)
+    assert "--strict-mcp-config" in command and "--no-session-persistence" in command
 
 
 def test_anthropic_api_still_hydrates_inherited_key():

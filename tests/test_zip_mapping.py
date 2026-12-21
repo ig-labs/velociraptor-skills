@@ -123,3 +123,29 @@ def test_rejects_results_only_and_non_windows_zips(tmp_path):
     with pytest.raises(ValueError, match='Unsupported accessor, drive'):
         prepare(linux, tmp_path / 'runtime/remapping.yaml', str(BINARY), 'zip-test')
     assert not (tmp_path / 'runtime').exists()
+
+
+@native
+def test_zip_mapping_large_inventory_device_and_auto_mounts(tmp_path):
+    source = tmp_path / "collection.zip"
+    drive = r"\\.\C:"
+    index = []
+    with zipfile.ZipFile(source, "w", compression=zipfile.ZIP_DEFLATED) as archive_file:
+        def add(parts, member):
+            archive_file.writestr(member, b"A")
+            index.append(dict(_Components=parts, file_size=1, uploaded_size=1))
+
+        add(["uploads", "ntfs", drive, "$Boot"], "uploads/ntfs/%5C%5C.%5CC%3A/$Boot")
+        # Exceed the native materialization spill threshold of 1,000 rows.
+        for i in range(2300):
+            name = "evidence" * 20 + str(i)
+            add(["uploads", "auto", "C:", "Windows", name], "uploads/auto/C%3A/Windows/" + name)
+        archive_file.writestr("uploads.json", "\n".join(map(json.dumps, index)))
+
+    remap = tmp_path / "runtime/remapping.yaml"
+    saved = prepare(source, remap, str(BINARY), "offline-zip-test")
+    assert saved["files"] == len(index)
+    import yaml
+    rules = yaml.safe_load(remap.read_text())["remappings"]
+    assert {(m["on"]["accessor"], m["on"]["prefix"]) for m in rules if m["type"] == "mount"} == {
+        ("ntfs", drive), ("auto", "C:")}

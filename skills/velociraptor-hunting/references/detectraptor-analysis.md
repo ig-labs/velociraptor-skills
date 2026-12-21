@@ -58,30 +58,31 @@ Single-host DetectRaptor collection analysis belongs to
   columns are `_SourceRef`, `Detection`, `OccurrenceCount`, `FirstSeen`,
   `LastSeen`, `PayloadField`, and trailing `Payload`. Use standard CSV quoting;
   commas, quotes, literal tabs, and embedded newlines in `Payload` must round-trip.
-- Use the normal sparse `reference-line-v3` response. Return findings only for
-  reportable groups and `RESULT<TAB>no_reportable_findings` for a clean chunk.
-  Do not require a benign or expected assessment for every group. Python owns
-  group, represented-row, and review accounting.
+- Use the [shared DetectRaptor contract](../../../docs/reference/detectraptor-analysis-contract.md)
+  for the selected review mode. Both protocols permit a reviewed chunk with zero
+  flags or findings. Python owns group, represented-row and review accounting.
 - Batch-query original timestamp and machine context only for `_SourceRef`
-  values returned in findings. Attach those rows to the accepted finding; do
-  not run a preview pass, another semantic AI pass, or a rescan of unselected
-  payloads.
+  values returned in findings. Attach those rows to the accepted finding.
 - Direct EVTX review transports full PowerShell Evidence. Exact-stack review
   requeries selected groups; use extraction only when that follow-up is
   insufficient.
 - EVTX detection-partition analysis is full-run only; reject `--update` rather
   than mixing incremental flow batches with detection partition identities.
+- Use the ordinary exhaustive `hunt_results()` discovery path for EVTX.
+  Reserve [paged discovery](../../../docs/reference/detectraptor-analysis-contract.md#controlled-evtx-paging-pilot)
+  for an explicitly authorized controlled pilot. A missing source object
+  leaves discovery incomplete even if every requested page returned a response.
+  Reconcile the source before replay. Never drop a flow or assume it was empty.
 - Execute each EVTX detection in an isolated scheduler/result namespace. On a
   retryable read-only transport reset, reconnect and replay only that detection
-  from its beginning, discarding partial chunks and accepted results from the
-  failed attempt. Reuse compact completed-detection outputs when resuming an
-  unfinished compatible run; do not requery or reanalyse them.
+  from its beginning. Rebuild the chunk stream against the source and reuse
+  compatible accepted decisions. Reuse compact completed-detection outputs
+  when resuming an unfinished compatible run.
 - Run detection namespaces concurrently through unique fair lanes in one
-  scope-owned analyst queue. Derive the active detection-partition ceiling from
-  `AI_SKILLS_ANALYST_AGENT_MAX_CONCURRENCY`, the same value used for provider
-  requests and model work. Keep census/context queries off the
-  event loop, enforce the one global model concurrency ceiling for chunk and
-  synthesis calls, and let each producer await only its own futures. A failed
+  scope-owned analyst queue. Bound concurrent detection partitions using
+  both analyst concurrency and the server bulk-reader limit. Keep census/context queries off the event loop and
+  let each producer await only its own futures. Chunk and synthesis calls
+  use the concurrency limit of their bound model profile. A failed
   partition must not cancel or discard successful peer checkpoints.
 - Give each DetectRaptor VQL call a 900-second absolute deadline by default;
   `AI_SKILLS_DETECTRAPTOR_QUERY_TIMEOUT_SECONDS` may set another positive value.
@@ -133,7 +134,7 @@ Return:
 
 Grouped runs write `analysis/detectraptor-interesting-context.json` for
 timestamped events associated with reportable source references. Clean groups
-produce no model record. The model may return sparse `UPLIFT` records only for
+produce no model record. The legacy high-volume model may return sparse `UPLIFT` records only for
 high-confidence reusable benign candidates with `global` or `site` scope; Python
 writes the complete exact payload as the final CSV field in
 `analysis/detectraptor_whitelist_candidates.csv`. This is a simple review input

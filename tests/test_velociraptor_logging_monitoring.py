@@ -19,6 +19,34 @@ from vraptor.logging import command as operation_log_cli
 
 
 class LoggingMonitoringTests(unittest.TestCase):
+    def test_host_handoff_records_a_single_partial_operation_for_each_cli_exit_code(self):
+        for action, exit_code in (("poll", 0), ("analyze", 2)):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / operation_log.LOG_FILENAME
+
+                def handoff(_args):
+                    operation_log.finalize_partial(exit_code=exit_code)
+                    return exit_code
+
+                result = operation_log.run_operation(["collect", action, "--log-file", str(path)], handoff)
+                self.assertEqual(result, exit_code)
+                lines = operation_log.validate_log(path)
+                record, = operation_log_cli._operation_status(lines)
+                self.assertEqual(record["state"], "partial")
+                terminal = [line for line in lines if "Command partial" in line]
+                self.assertEqual(len(terminal), 1)
+                self.assertIn(f"exit_code={exit_code}", terminal[0])
+                self.assertIn("INFO", terminal[0])
+                self.assertFalse(any("Command failed" in line or "Command completed" in line for line in lines))
+
+    def test_unrelated_exit_two_remains_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / operation_log.LOG_FILENAME
+            result = operation_log.run_operation(["collect", "analyze", "--log-file", str(path)], lambda _: 2)
+            self.assertEqual(result, 2)
+            record, = operation_log_cli._operation_status(operation_log.validate_log(path))
+            self.assertEqual(record["state"], "failed")
+
     def test_native_messages_and_batch_are_useful_without_duplicate_transport_lines(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / operation_log.LOG_FILENAME

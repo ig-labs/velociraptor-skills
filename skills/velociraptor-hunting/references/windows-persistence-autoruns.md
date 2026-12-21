@@ -60,8 +60,11 @@ scope compatibility, not the retired analysis tag; existing evidence and output
 directories are not rewritten. Existing exports and caches remain historical
 evidence, and earlier experimental exports must meet the production fingerprint
 contract before AI reuse. The current source
-contract is `autoruns-pre-golden-count-v1`, classification contract is
-`autoruns-dedup-ai-v2`, and publication schema is `autoruns-review-v4`.
+contract is `autoruns-pre-golden-count-v1` and publication schema is
+`autoruns-review-v4`. The legacy classification contract is `autoruns-dedup-ai-v2`.
+With [split triage and assessment](../../../docs/reference/analysis-synthesis.md#triage-and-assessment),
+`autoruns-dedup-triage-assessment-v1` sends suspicious identities to reasoning
+for priority or dismissal. Potential GoldenDB identities stay in the curation queue.
 The threshold is bound to the query fingerprint and classification cache key;
 old exports cannot be reused as current source exports. Historical reports retain
 their original AI-only cutoff and complete-CSV semantics.
@@ -203,8 +206,19 @@ Progress follows `hunt_preflight`, `source_query`, `source_validation`,
 `residual_csv_published`, `classification_cache`, `ai_review` and `reporting`.
 Only completed classifications from the latest canonical state are reusable.
 The key binds rows/counts, database/matching contract, prompt, model route and
-limits. Host samples are excluded; a hit joins fresh hosts locally. Skipping AI
-does not reuse classifications. Partial AI work is not checkpointed.
+limits. Host samples are excluded and a hit joins fresh hosts locally. In split
+review, a reasoning-only change can reuse validated triage from the last completed
+classification. `--skip-ai` produces a prepared result.
+
+Use `--debug-chunk-prompts 0` for every rendered classification part, or a
+positive N for the first N parts. Each part retains its initial attempt and any retry. Use
+`--keep-failed-chunk-evidence` to export both attempts of exhausted parts.
+A cache hit produces zero fresh messages. Add `--fresh-autoruns-review` to
+bypass the cache for a diagnostic run against the current existing hunt. The run
+reads the local GoldenDB, honors the same cutoff options and preserves the
+canonical checkpoint, CSVs, harness report and caller assessment. The capture
+manifest reports saved versus total parts, source hashes and attempt outcomes.
+See the [prompt export contract](../../../docs/reference/chunk-prompt-debug.md#specialized-autoruns-parts).
 
 Use `--debug-chunk-prompts 0` for every rendered classification part, or a
 positive N for the first N parts. Each part retains its initial attempt and any retry. Use
@@ -284,11 +298,16 @@ review. Run focused scopes independently against the complete hunt when their
 detection coverage is required. Focused scopes bypass GoldenDB.
 
 LOLBIN and unverified passes use the same streamed stack, bounded analyst pool,
-validated identity reconstruction and live drill-down method. They write no
-stack, suspicious, context, scope or part files.
+validated identity reconstruction and live drill-down method. In split review,
+triage emits only `SUSPICIOUS` with a reference and notes. Split review saves
+each flagged identity before reasoning. Reasoning assigns priority to each
+reportable finding and preserves its full single-line explanation within the
+configured model output budget. Use the [saved item](../../../docs/reference/analysis-synthesis.md#reassess-selected-flagged-items)
+for a follow-up question.
 
 RMM technical triage remains streamed, but business authorization cannot be
-inferred safely from stack evidence alone. RMM questions use the canonical
+inferred safely from stack evidence alone. The RMM scope selects pending review
+items deterministically. Its advisory review uses the reasoning route. RMM questions use the canonical
 metadata-only `analysis/review-items.json` manifest rather than an editable CSV.
 
 ### LOLBins

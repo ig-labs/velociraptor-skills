@@ -46,7 +46,7 @@ LOG_LINE_RE = re.compile(
     r"(?:DEBUG|INFO|WARNING|ERROR) \[op-v1-[0-9a-f]{16}\] .+$"
 )
 LEVELS = {"debug": 10, "info": 20, "warning": 30, "error": 40}
-TERMINAL_EVENTS = {"command_completed", "command_failed", "command_interrupted"}
+TERMINAL_EVENTS = {"command_completed", "command_failed", "command_interrupted", "command_partial"}
 PROTECTED_EVENTS = TERMINAL_EVENTS | {"operation_summary"}
 TRUE_VALUES = {"1", "true", "yes", "on"}
 FALSE_VALUES = {"", "0", "false", "no", "off"}
@@ -128,8 +128,10 @@ IDENTIFIER_FIELDS = {
     "status",
     "target_mode",
     "task_id",
+    "work_unit",
 }
 INTEGER_FIELDS = {
+    "provider_effective_concurrency",
     "pid",
     "log_schema",
     "matched_rows",
@@ -201,8 +203,11 @@ INTEGER_FIELDS |= {
 IDENTIFIER_FIELDS |= {"error_code"}
 
 FLOAT_FIELDS = {
+    "provider_cooldown_seconds",
     "source_acquisition_seconds",
     "model_execution_seconds",
+    "api_queue_ms",
+    "max_response_wait_ms",
     "first_batch_ms",
     "consumer_pause_ms",
     "duration_ms",
@@ -269,6 +274,8 @@ NORMAL_FIELD_ORDER = (
     "debug",
     "status",
     "attempt",
+    "work_unit",
+    "submitted",
     "completed",
     "total",
     "active",
@@ -323,7 +330,7 @@ NORMAL_FIELD_ORDER = (
     "usage_records_dropped",
 )
 DEBUG_FIELD_ORDER = (
-    "first_batch_ms", "consumer_pause_ms", "identity_reference",
+    "first_batch_ms", "consumer_pause_ms", "api_queue_ms", "max_response_wait_ms", "identity_reference",
     "omitted_identities", "source_rows", "residual_rows", "populated_rows", "group_count",
     "component",
     "scope",
@@ -349,6 +356,8 @@ DEBUG_FIELD_ORDER = (
     "retention_pruned",
     "regenerate",
     "retryable",
+    "provider_effective_concurrency",
+    "provider_cooldown_seconds",
     "retry_after_seconds",
     "retry_delay_seconds",
     "provider_status",
@@ -364,6 +373,8 @@ EVENT_MESSAGES = {
     "api_connect_completed": "Connected to the Velociraptor API",
     "api_connection_closed": "Closed the Velociraptor API connection",
     "api_reconnect_started": "Reconnecting to the Velociraptor API",
+    "api_query_queued": "Waiting for a Velociraptor bulk reader",
+    "api_query_probe": "Checking recovery with one Velociraptor result stream",
     "api_query_started": "Velociraptor query started",
     "api_query_batch": "Velociraptor query returned a batch",
     "api_query_completed": "Velociraptor query completed",
@@ -379,6 +390,7 @@ EVENT_MESSAGES = {
     "command_completed": "Command completed",
     "command_failed": "Command failed",
     "command_interrupted": "Command interrupted",
+    "command_partial": "Command partial",
     "command_context": "Command scope selected",
     "credential_validated": "Velociraptor API credential validated",
     "log_truncated": "Progress log limit reached; further details were dropped",
@@ -768,6 +780,7 @@ class OperationLogger(AbstractContextManager["OperationLogger"]):
         self._events_dropped = 0
         self._truncation_written = False
         self._finalized = False
+        self.shadow_capture = None
         self._token: contextvars.Token[OperationLogger | None] | None = None
         self._retention_pruned = 0
         self._query_sequence = 0
@@ -812,23 +825,40 @@ class OperationLogger(AbstractContextManager["OperationLogger"]):
             server_message_mode="sanitized_text",
             status="running",
         )
+        try:
+            self.shadow_capture_for_write(force=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.record_exception(exc, stage="shadow_capture")
+            self.finalize(status="failed", exit_code=1)
+            raise
         self._token = _ACTIVE_SESSION.set(self)
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        if exc is not None and not self._finalized:
-            if isinstance(exc, SystemExit):
-                code = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
-                self.finalize(status="complete" if code == 0 else "failed", exit_code=code)
-            else:
-                status = "interrupted" if isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError)) else "failed"
-                self.record_exception(exc, stage="runtime", status=status)
-                self.finalize(status=status, exit_code=130 if status == "interrupted" else 1)
-        elif not self._finalized:
-            self.finalize(status="complete", exit_code=0)
-        if self._token is not None:
-            _ACTIVE_SESSION.reset(self._token)
-            self._token = None
+        try:
+            if exc is not None and not self._finalized:
+                if isinstance(exc, SystemExit):
+                    code = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
+                    self.finalize(status="complete" if code == 0 else "failed", exit_code=code)
+                else:
+                    status = "interrupted" if isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError)) else "failed"
+                    self.record_exception(exc, stage="runtime", status=status)
+                    self.finalize(status=status, exit_code=130 if status == "interrupted" else 1)
+            elif not self._finalized:
+                self.finalize(status="complete", exit_code=0)
+        finally:
+            if self._token is not None:
+                _ACTIVE_SESSION.reset(self._token)
+                self._token = None
+
+    def shadow_capture_for_write(self, *, force: bool = True):
+        """Bind the capture once, including P2 contracts inherited after CLI startup."""
+        from vraptor.analyze import shadow_capture
+
+        with self._lock:
+            if self.shadow_capture is None and not self._finalized:
+                self.shadow_capture = shadow_capture.start_operation(self.operation_id, self.command, force=force)
+            return self.shadow_capture
 
     @property
     def is_bound(self) -> bool:
@@ -955,6 +985,7 @@ class OperationLogger(AbstractContextManager["OperationLogger"]):
         usage: Mapping[str, int],
         usage_status: str,
         stage: str = "",
+        route: str = "unknown",
         correction_attempt: int = 0,
     ) -> None:
         """Commit one dispatched request attempt without retaining model payloads."""
@@ -969,6 +1000,7 @@ class OperationLogger(AbstractContextManager["OperationLogger"]):
                 "model": model,
                 "protocol": protocol,
                 "stage": stage,
+                "route": route,
                 "status": status,
             }
             # Apply credential scrubbing before the existing identifier policy.
@@ -1250,9 +1282,18 @@ class OperationLogger(AbstractContextManager["OperationLogger"]):
             if self._finalized:
                 return
             self._finalized = True
+            capture_error = None
+            if self.shadow_capture is not None:
+                try:
+                    self.shadow_capture.finish(status=status)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    status, exit_code = "failed", 1
+                    self.record_exception(exc, stage="shadow_capture")
+                    capture_error = exc
             if self.options.persist:
                 self._append_token_usage({
                     **self.token_usage_summary(),
+                    "routing_groups": self._token_usage.routing_groups(),
                     "status": _safe_identifier(status),
                     "exit_code": exit_code,
                     "elapsed_seconds": round(time.monotonic() - self.started_monotonic, 6),
@@ -1272,13 +1313,14 @@ class OperationLogger(AbstractContextManager["OperationLogger"]):
                     )
                 except (OSError, ValueError):
                     pass
-            event = (
-                "command_interrupted"
-                if status == "interrupted"
-                else "command_completed"
-                if exit_code == 0
-                else "command_failed"
-            )
+            if status == "partial":
+                event = "command_partial"
+            elif status == "interrupted":
+                event = "command_interrupted"
+            elif exit_code == 0:
+                event = "command_completed"
+            else:
+                event = "command_failed"
             self.emit(
                 "operation_summary",
                 level="info",
@@ -1290,7 +1332,7 @@ class OperationLogger(AbstractContextManager["OperationLogger"]):
             )
             self.emit(
                 event,
-                level="info" if exit_code == 0 else "error",
+                level="info" if exit_code == 0 or status == "partial" else "error",
                 component="cli",
                 command=self.command,
                 status=status,
@@ -1298,10 +1340,19 @@ class OperationLogger(AbstractContextManager["OperationLogger"]):
                 elapsed_seconds=time.monotonic() - self.started_monotonic,
                 events_dropped=self._events_dropped,
             )
+            if capture_error is not None:
+                raise capture_error
 
 
 def current_session() -> OperationLogger | None:
     return _ACTIVE_SESSION.get()
+
+
+def finalize_partial(*, exit_code: int) -> None:
+    """Record a successful handoff of unfinished work before returning to the caller."""
+    session = current_session()
+    if session is not None:
+        session.finalize(status="partial", exit_code=exit_code)
 
 
 def current_operation_id() -> str:
@@ -1344,21 +1395,23 @@ def cli_option(args: list[str], *names: str) -> str:
     return ""
 
 
-def _checkpoint_case(path: str) -> Path | None:
-    """Infer case ownership only from an existing canonical checkpoint layout."""
+def _analysis_input_case(path: str, *, flagged_store: bool = False) -> Path | None:
+    """Infer case ownership from a canonical checkpoint file or flagged-item directory."""
     try:
         candidate = Path(path).expanduser().absolute()
         canonical = candidate.resolve()
     except (OSError, RuntimeError, ValueError):
         return None
-    if canonical != candidate or not candidate.is_file():
+    if canonical != candidate or not (candidate.is_dir() if flagged_store else candidate.is_file()):
         return None
     parts = candidate.parts
-    if (len(parts) >= 8 and parts[-1] == "request-analysis.json"
+    host_input = "flagged-items" if flagged_store else "request-analysis.json"
+    hunt_input = "flagged-items" if flagged_store else "hunt-analysis-state.json"
+    if (len(parts) >= 8 and parts[-1] == host_input
             and parts[-2] == "analysis" and parts[-4] == "requests"
             and parts[-5] == "collection" and parts[-7] == "systems"):
         case = candidate.parents[6]
-    elif (len(parts) >= 5 and parts[-1] == "hunt-analysis-state.json"
+    elif (len(parts) >= 5 and parts[-1] == hunt_input
           and parts[-2] == "analysis" and parts[-4] == "hunts"):
         case = candidate.parents[3]
     else:
@@ -1369,6 +1422,9 @@ def _checkpoint_case(path: str) -> Path | None:
 def bind_cli_destination(args: list[str]) -> Path | None:
     """Choose the operation destination before inference, with no raw argv retention."""
     logger = current_session()
+    if logger is not None and logger.shadow_capture is None:
+        # Root CLI settings and dotenv may become active after the logger opens.
+        logger.shadow_capture_for_write(force=False)
     if logger is None or logger.is_bound or not logger.options.persist:
         return logger.path if logger else None
     if logger.options.explicit_path is not None:
@@ -1389,8 +1445,9 @@ def bind_cli_destination(args: list[str]) -> Path | None:
 
         case_root = cli_option(args, "--case-root") or settings.active_value("case_root")
         return logger.bind_case(resolve_case_root(case_root, repository_root()), engagement_id)
-    checkpoint = cli_option(args, "--checkpoint")
-    case = _checkpoint_case(checkpoint) if checkpoint else None
+    replay = args[:1] == ["reassess"]
+    source = cli_option(args, "--from" if replay else "--checkpoint")
+    case = _analysis_input_case(source, flagged_store=replay) if source else None
     if case is not None:
         return logger.bind_case(case.parent, case.name)
     return logger.bind_path(user_log_directory() / LOG_FILENAME)
@@ -1399,8 +1456,12 @@ def bind_cli_destination(args: list[str]) -> Path | None:
 def run_operation(
     argv: list[str], dispatch: Callable[[list[str]], int], *,
     command: str | None = None, defer_binding: bool = False,
+    fallback_binding: Callable[[list[str]], Any] | None = None,
 ) -> int:
-    """Own one CLI lifecycle, or borrow the caller's existing operation."""
+    """Own one CLI lifecycle, or borrow the caller's existing operation.
+
+    ``fallback_binding`` replaces ``bind_cli_destination`` for a record still unbound at the end.
+    """
     try:
         args, options = extract_global_options(argv)
     except ValueError as exc:
@@ -1408,7 +1469,10 @@ def run_operation(
         return 2
     if current_session() is not None:
         return dispatch(args)
-    if not args or args[0] in {"help", "-h", "--help", "logs"} or args[:2] == ["config", "help"] or any(arg in {"-h", "--help"} for arg in args):
+    if (not args or args[0] in {"help", "-h", "--help", "logs"}
+            or args[:2] in (["config", "help"], ["reports", "recovery"], ["reports", "hunts"])
+            or (args[:1] == ["analysis-results"] and "--flagged" in args)
+            or any(arg in {"-h", "--help"} for arg in args)):
         return dispatch(args)
     if command is None:
         words = []
@@ -1426,7 +1490,7 @@ def run_operation(
             # Parse/configuration failures still get a terminal operation record.
             if not logger.is_bound:
                 try:
-                    bind_cli_destination(args)
+                    (fallback_binding or bind_cli_destination)(args)
                 except (OSError, RuntimeError, ValueError):
                     logger._persistence_error = True
         logger.finalize(status="complete" if result == 0 else "failed", exit_code=result)

@@ -4,6 +4,8 @@
 
 - Capability-aware IR bundles
 - IR evidence groups
+- Lightweight urgent candidates
+- Fast live follow-ups
 - Resolution and coverage semantics
 - Legacy Windows baseline
 - Focused collection types
@@ -17,6 +19,8 @@ Use the versioned IR policy for new Windows incident-response collection:
 - `ir-standard-live` selects all eight evidence groups for a running endpoint.
 - `ir-standard-disk` selects the disk-applicable portions of the same groups and
   records volatile-only sources as `not_applicable`.
+- `ir-fast-live` covers all eight evidence groups, submits volatile state and
+  execution history first, and leaves five targeted sources for follow-up.
 
 Resolve the collection against the connected server without finding, queueing,
 or persisting any flows:
@@ -74,6 +78,61 @@ Every candidate has a selection and interpretation profile in
 `preferred-artifacts.json`; field projections remain conservative where no
 representative server schema has been validated.
 
+## Lightweight urgent candidates
+
+Use `--urgent-artifact` for the smallest set of live Windows checks that can
+answer the immediate question. These candidates are based on collection policy
+cost and scope. Actual runtime depends on the endpoint and artifact parameters.
+Urgent flows can run concurrently beyond the normal endpoint limit.
+
+Named profiles automatically mark the relevant sources from the policy's
+`urgent_sources` list. Use `collect plan` to see the exact `urgent_artifacts`
+for the target. Context-specific candidates that require narrowing remain
+explicit selections. An explicit artifact list uses normal priority unless
+the request specifies `--urgent-artifact`. Use that flag explicitly when
+an artifact has custom `--env` parameters.
+
+| Evidence group | First-pass candidates | Keep at normal priority |
+| --- | --- | --- |
+| `volatile-state` | `Windows.Network.NetstatEnriched`, `Windows.System.Pslist`, `Windows.System.DNSCache`. Add `Windows.Sys.LoggedInUsers` when active sessions matter. | — |
+| `execution-history` | `Windows.Forensics.Prefetch`, `Windows.Forensics.Bam`, `Windows.Detection.Amcache` or the resolved `DetectRaptor.Windows.Detection.Amcache`. For a specific execution question, add `Windows.Registry.UserAssist`, `Windows.System.AppCompatPCA`, or `Windows.Forensics.RecentFileCache` as applicable. | `Windows.Forensics.SRUM` and `Windows.Forensics.Timeline`. |
+| `signal-triage` | `DetectRaptor.Windows.Detection.Webhistory` for a browser lead, `DetectRaptor.Windows.Detection.LolRMM` for remote tooling, or `DetectRaptor.Generic.Detection.BrowserExtensions` for an extension lead. Use `DetectRaptor.Windows.Detection.Amcache` and `DetectRaptor.Windows.Detection.BinaryRename` for execution leads. Use `Windows.Detection.PublicIP` only when current public IP context matters. | Bulk EVTX, MFT and application detections, process YARA, and unbounded ZoneIdentifier. |
+| `identity-state` | `Windows.Sys.AllUsers`, `Windows.System.LocalAdmins`, and `Windows.Registry.HiddenUsers`. Reuse the volatile-state session flow when both groups select it. | — |
+| `persistence-state` | `Windows.System.Services` with hashing disabled, `Windows.System.TaskScheduler` and `Windows.Sys.StartupItems` with uploads disabled. For a targeted lead, select the resolved hidden-task artifact (`IG.Windows.Registry.HiddenTasks` or `Windows.Registry.TaskCache.HiddenTasks`) or `Windows.Persistence.PermanentWMIEvents` with a limited namespace scope. | Autoruns, wider WMI enumeration, and collections that upload or hash files. |
+| `authentication-lateral` | `Windows.Registry.MountPoints2`, or `Windows.EventLogs.RDPAuth` and `Windows.EventLogs.ExplicitLogon` with a short incident window. | Unbounded event-log scans, service-mediated execution review and broader authentication summaries. |
+| `script-execution` | `DetectRaptor.Windows.Detection.Powershell.PSReadline` for recorded command history. | Script-block and module log scans. |
+| `defense-evasion` | `Windows.EventLogs.Cleared` or `Windows.EventLogs.Modifications` with a short incident window. Use `DetectRaptor.Windows.Detection.HijackLibsEnv` for a search-path lead, or `Windows.System.Bootloaders` for a boot-change lead when available. | Driver scans and file-system searches for library hijacking. |
+
+For legacy types, the same choices apply to `network`, `execution`,
+`triage`, `detectraptor`, `persistence-expanded`, and `lateral-movement`.
+In `evtx`, PublicIP is the only lightweight candidate when relevant.
+Standalone `persistence`, `mft`, `timeline`, and `registry` stay normal.
+For `exfiltration`, Prefetch can run first when execution of a suspected
+transfer tool is the immediate question. Keep the other sources normal.
+
+Use [`collect plan`](#capability-aware-ir-bundles) to confirm the selected
+artifact names for a group or bundle. Choose time- or scope-dependent
+candidates only when the endpoint-side parameters are actually set.
+The analysis question and analysis time filters apply after collection.
+The [mixed-priority CLI example](../../../docs/dfir-cli.md#mixed-priority-host-collection)
+shows the explicit flags.
+
+## Fast live follow-ups
+
+The following sources are excluded from new `ir-fast-live` requests and still
+available through explicit `--artifact` collection. Existing saved requests
+retain their original flow lists.
+
+| Evidence lead | Follow-up artifacts |
+| --- | --- |
+| Suspicious or vulnerable driver path, load, or hash | `DetectRaptor.Windows.Detection.LolDriversMalicious`, `DetectRaptor.Windows.Detection.LolDriversVulnerable` |
+| Suspicious DLL or library search path | `DetectRaptor.Windows.Detection.HijackLibsEnv`, `DetectRaptor.Windows.Detection.HijackLibsMFT` |
+| Suspect download with a path or URL | `DetectRaptor.Windows.Detection.ZoneIdentifier` scoped with `TargetGlob` or `HostUrlRegex` |
+
+`collect plan` reports these sources as `excluded_by_bundle` in the logical
+source list. The standard bundles and custom groups retain their existing
+memberships.
+
 ## Resolution and coverage semantics
 
 - `core`: absence blocks an explicitly requested lane. In a standard bundle,
@@ -94,9 +153,9 @@ effective parameters, and timeout.
 
 ## Legacy Windows baseline
 
-`all` remains unchanged for compatibility and covers five collection scopes.
-It is not an alias for either new IR standard bundle. The analysis runtime regroups
-the returned components by source artifact before creating analyst tasks:
+`all` covers the five legacy collection scopes and a live process list
+(`Windows.System.Pslist`). The analysis runtime regroups returned components by
+source artifact before creating analyst tasks:
 
 ### triage
 
@@ -127,6 +186,7 @@ The explicit `detectraptor` bundle is:
 
 - `Windows.Network.NetstatEnriched`
 - `Windows.System.DNSCache`
+- `Windows.System.Pslist`
 
 This is live-only and not applicable to an offline or mapped-disk client.
 
