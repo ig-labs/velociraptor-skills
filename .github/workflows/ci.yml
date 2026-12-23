@@ -24,10 +24,18 @@ jobs:
       - name: Install native Velociraptor for offline VQL tests
         env:
           VELO_LOCAL_VERSION_TAG: v0.77.2
+          VELO_LINUX_AMD64_SHA256: 6c4c23c466d892788ff56ddcd3a31f844e4c0d797ade454c5e2625eb9e427077
         run: |
           export VELO_BIN="$RUNNER_TEMP/velociraptor/velociraptor"
           printf 'VELO_BIN=%s\n' "$VELO_BIN" >> "$GITHUB_ENV"
-          ./vraptor tools prep -t velociraptor
+          # Avoid anonymous release API lookups on shared runners.
+          mkdir -p "$(dirname "$VELO_BIN")"
+          curl --fail --show-error --location --retry 3 --output "$VELO_BIN" \
+            "https://github.com/Velocidex/velociraptor/releases/download/${VELO_LOCAL_VERSION_TAG}/velociraptor-${VELO_LOCAL_VERSION_TAG}-linux-amd64"
+          printf '%s  %s\n' "$VELO_LINUX_AMD64_SHA256" "$VELO_BIN" | sha256sum --check -
+          chmod 0755 "$VELO_BIN"
+          # Some offline tests discover the CLI with shutil.which().
+          dirname "$VELO_BIN" >> "$GITHUB_PATH"
           "$VELO_BIN" version
           "$VELO_BIN" query 'SELECT 1 AS Ready FROM scope()' --format jsonl
       - run: ./utils/validate-public-export.py
