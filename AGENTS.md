@@ -3,6 +3,9 @@
 This repository is the public source for reusable Velociraptor skills for
 Codex and Claude Code, and for their DFIR runtime, `vraptor`.
 
+Use the [agent handbook](docs/agents/README.md) to select the relevant module.
+Follow the [runtime instructions](src/vraptor/AGENTS.md) for package changes.
+
 ## Upstream and synchronization
 
 - Files listed in `config/sync-manifest.tsv` (`src/vraptor`, `tests/core`,
@@ -20,6 +23,8 @@ Codex and Claude Code, and for their DFIR runtime, `vraptor`.
   `held-changed` until it is ported by hand and its fingerprint recorded.
 - The sync rewrites upstream `packages/vraptor/...` paths to this layout; a
   file that differs only by those paths is converged.
+- Map shared handbook modules individually in `config/sync-manifest.tsv`.
+  Keep the index local to this checkout.
 - Repository-owned, not synchronized: this file, `CLAUDE.md`, `README.md`,
   `CONFIG.md`, `.claude-plugin/`, `.github/`, `pytest.ini`, `ruff.toml`,
   `utils/check.sh`, the skill linkers, `docs/vraptor-installation.md`,

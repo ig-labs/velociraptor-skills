@@ -79,6 +79,13 @@ config/vraptor.example.toml	config/vraptor.example.toml	file
 config/analyst-agents.example.toml	config/analyst-agents.example.toml	file
 docs/model-execution.md	docs/model-execution.md	file
 docs/agent-installation.md	docs/agent-installation.md	file
+# Shared agent guides. The index and local instructions belong to this checkout.
+docs/agents/shared/ai-agents.md	docs/agents/shared/ai-agents.md	file
+docs/agents/shared/development.md	docs/agents/shared/development.md	file
+docs/agents/shared/skills.md	docs/agents/shared/skills.md	file
+docs/agents/shared/testing.md	docs/agents/shared/testing.md	file
+docs/agents/shared/velociraptor-skills.md	docs/agents/shared/velociraptor-skills.md	file
+docs/agents/shared/vraptor.md	docs/agents/shared/vraptor.md	file
 docs/velociraptor-setup-testing.md	docs/velociraptor-setup-testing.md	file
 utils/review_evtx_csv.py	utils/review_evtx_csv.py	file
 tests/test_review_evtx_csv.py	tests/test_review_evtx_csv.py	file
