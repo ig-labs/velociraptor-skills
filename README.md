@@ -5,6 +5,9 @@ Official repository: [ig-labs/velociraptor-skills](https://github.com/ig-labs/ve
 Public, reusable Codex skills and DFIR tooling for Velociraptor setup,
 collection, hunting, and host analysis.
 
+The [agent handbook](docs/agents/README.md) maps common tasks to the owning
+skill, runtime code and tests.
+
 ## Included skills
 
 - `prep-dfir-tools`
